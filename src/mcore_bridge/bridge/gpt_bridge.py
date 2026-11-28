@@ -1069,6 +1069,11 @@ class GPTBridge:
                             member_b = {name: hf_state_dict[f'{expert}{name}.lora_B.weight'].load()
                                         for name in ('gate_proj', 'up_proj')
                                         if f'{expert}{name}.lora_B.weight' in hf_state_dict}
+                            if not member_b:
+                                # An expert that carries lora_A but no lora_B has no adapter to load;
+                                # ``next()`` below would stop on an empty dict and name nothing.
+                                raise ValueError(f'LoRA adapter expert {expert!r} carries lora_A but no lora_B member '
+                                                 '(gate_proj / up_proj)')
                             reference = next(iter(member_b.values()))
                             weight_list.append(torch.stack(
                                 [member_b['gate_proj'] if 'gate_proj' in member_b
