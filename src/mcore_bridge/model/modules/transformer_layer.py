@@ -23,7 +23,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer as Mcor
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules, get_transformer_layer_offset
 from megatron.core.utils import get_pg_rank
 
-from mcore_bridge.utils import get_logger, split_cp_inputs
+from mcore_bridge.utils import get_logger
 
 logger = get_logger()
 
@@ -405,9 +405,10 @@ class TransformerLayer(McoreTransformerLayer):
             if enable_sp:
                 hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
             mlp_kwargs.pop('padding_mask', None)
+            # The dense attention_mask is already CP-local (the data pipeline cut both of its axes
+            # with the zigzag the hidden states were cut with), so the token mask folded from it lines
+            # up with the local hidden states as is; splitting it again was a double split.
             mask = ((~kwargs['attention_mask']).sum(dim=(1, 2)) > 0).t()
-            if self.config.context_parallel_size > 1:
-                mask = split_cp_inputs(mask, None, 0)
             hidden_states = hidden_states[mask][:, None]
             if enable_sp:
                 tp_size = self.config.tensor_model_parallel_size

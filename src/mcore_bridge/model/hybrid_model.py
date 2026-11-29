@@ -76,7 +76,12 @@ class HybridModel(McoreHybridModel):
         if attention_mask is None:
             return None
         padding_mask = ~attention_mask.bool() if attention_mask.dim() == 2 else attention_mask.all(dim=(1, 2))
-        if self.config.context_parallel_size > 1:
+        if self.config.context_parallel_size > 1 and attention_mask.dim() == 2:
+            # Only a 2-D [B, S] mask arrives whole: the data pipeline (twinkle InputProcessor.split_cp)
+            # cuts a dense 4-D mask on its query and key axes with the same zigzag as input_ids, so the
+            # padding mask derived from it is CP-local already. Splitting that again (the dd87143-era cut,
+            # from when the pipeline delivered a full mask) halves an already-local sequence -- the same
+            # double split GPTModel.forward dropped.
             padding_mask = split_cp_inputs(padding_mask, None, 1)
         tp_size = self.config.tensor_model_parallel_size
         if self.config.sequence_parallel and tp_size > 1:
