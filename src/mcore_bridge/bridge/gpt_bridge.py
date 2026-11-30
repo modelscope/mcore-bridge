@@ -8,6 +8,7 @@ from typing import Callable, List, Optional, Union
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 from megatron.core import mpu
 from megatron.core.utils import unwrap_model
 from peft import PeftModel
@@ -532,6 +533,18 @@ class GPTBridge:
                 dist.broadcast(tensor, src=src_rank, group=pp_group)
         return tensor
 
+    @staticmethod
+    def _whole(tensor: torch.Tensor) -> torch.Tensor:
+        """Gather a Megatron-FSDP ``DTensor`` shard into a plain tensor; anything else passes through.
+
+        A ``DTensor`` reports the GLOBAL shape while holding only the rank's shard, so a view or
+        reshape dispatched on it lands on the shard (P16: ``lora_B``'s by-head reshape failed at the
+        first save under Megatron-FSDP). ``full_tensor`` is collective over the FSDP mesh: every rank
+        calls it for the same keys in the same order -- the master-only cut in ``_get_weight`` comes
+        after it.
+        """
+        return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
     def _get_weight(
         self,
         mg_weight: Union[torch.Tensor, List[torch.Tensor]],
@@ -546,6 +559,9 @@ class GPTBridge:
         if tensor is not None and not is_scalar:
             if not isinstance(tensor, (list, tuple)):
                 tensor = [tensor]
+            # Megatron-FSDP hands out DTensor shards: the TP all-gather, the reshape/split layout
+            # math and the HF export below are all written for whole tensors, so gather first.
+            tensor = [self._whole(t) for t in tensor]
             if self._is_nvfp4_param(tensor[0]):
                 # Dequantize per shard, before the TP all-gather below. NVFP4 storage is packed two
                 # values per byte with its own block scales, so gathering it as if it were a plain
