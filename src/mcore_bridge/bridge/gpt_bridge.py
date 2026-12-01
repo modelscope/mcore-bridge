@@ -227,6 +227,26 @@ class GPTBridge:
         for i, param in enumerate(mg_param):
             self._set_param(param, tensor_list[i], None if hf_scale_inv is None else hf_scale_inv[i])
 
+    @staticmethod
+    def _copy_into_param(param, tensor):
+        """Assign a full tensor to a parameter Megatron-FSDP may hold as an uneven ``DTensor``.
+
+        The save side gathers uneven shards into a replicated full tensor, so the load side has to
+        cut this rank's chunk back out. ``DTensor.copy_`` rejects a plain tensor outright, and
+        ``distribute_tensor`` would re-split evenly -- the very assumption that broke the save side.
+        mcore's chunk metadata carries the real offsets, including a wholly-empty local shard.
+        """
+        data = param.data
+        if isinstance(data, DTensor):
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+                gather_and_compute_chunk_metadata,
+            )
+            meta = gather_and_compute_chunk_metadata(data)
+            chunk = tuple(slice(o, o + s) for o, s in zip(meta.offsets, meta.sizes))
+            data.to_local().copy_(tensor[chunk])
+        else:
+            data.copy_(tensor)
+
     def _set_param(self, param, tensor, hf_scale_inv):
         tensor = tensor.reshape(*param.shape)
         if self._is_nvfp4_param(param):
@@ -262,7 +282,7 @@ class GPTBridge:
                 fp8_tensor._rowwise_data.copy_(tensor.view(torch.uint8))
                 self._copy_scale_inv(fp8_tensor, hf_scale_inv)
                 tensor = fp8_tensor
-            param.data.copy_(tensor)
+            self._copy_into_param(param, tensor)
 
     @staticmethod
     def _copy_scale_inv(tensor, scale_inv):
@@ -542,8 +562,21 @@ class GPTBridge:
         first save under Megatron-FSDP). ``full_tensor`` is collective over the FSDP mesh: every rank
         calls it for the same keys in the same order -- the master-only cut in ``_get_weight`` comes
         after it.
+
+        Megatron-FSDP shards by flat-buffer alignment rather than an even row split, so a small param
+        (a LoRA A of ``rank`` rows) can land wholly on one rank: locals (8, H) and (0, H) for a global
+        (8, H) over 2 ranks. torch's ``Shard._to_replicate_tensor`` assumes even chunks and all-gathers
+        to twice the logical size, so gather through mcore's uneven-aware path, which exchanges the
+        real chunk metadata first. Placements it cannot handle keep the plain gather.
         """
-        return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+        if not isinstance(tensor, DTensor):
+            return tensor
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import uneven_dtensor_to_full_tensor
+        from torch.distributed.tensor.placement_types import Replicate, Shard, _StridedShard
+
+        if all(isinstance(p, (Shard, _StridedShard, Replicate)) for p in tensor.placements):
+            return uneven_dtensor_to_full_tensor(tensor)
+        return tensor.full_tensor()
 
     def _get_weight(
         self,
