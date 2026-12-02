@@ -481,9 +481,6 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             moe_router_load_balancing_type='none',
             moe_shared_expert_intermediate_size=None,
             use_te_activation_func=True,
-            inkling_loop_start=text_config.loop_layer_index_start,
-            inkling_loop_end=text_config.loop_layer_index_end,
-            inkling_loop_num_passes=text_config.loop_num_passes,
         )
     elif llm_model_type == 'minimax_m2':
         res['add_qkv_bias'] = False

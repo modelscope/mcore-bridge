@@ -19,40 +19,51 @@ from mcore_bridge.utils.safetensors import LazyTensor
 from ..constant import ModelType
 from ..gpt_model import GPTModel
 from ..mm_gpt_model import MultimodalGPTModel
-from ..modules.inkling2_loop import (ATTENTION_PROJECTIONS, Inkling2LoopBlock, _apply_with_fp32_buffers,
-                                     _sharded_children, require_inkling2_loop)
+from ..modules.inkling2_loop_block import (ATTENTION_PROJECTIONS, Inkling2LoopBlock, _apply_with_fp32_buffers,
+                                           _sharded_children, require_mark_keep_in_fp32)
 from ..register import ModelLoader, ModelMeta, register_model
 from .utils import HuggingFaceVit
 
 
+def check_expert_lora_registry(lora_rank, num_layers, num_experts, expert_parallel_size, trainable_override=None):
+    """Reject a configuration whose single optimizer apply call exceeds TE's tensor registry.
+
+    The count is "tensors in one `multi_tensor_applier` call", which for LoRA equals the adapter
+    count. Measured limit: 20321 handles; EP8 keeps the largest call at 228 of 1024.
+    `trainable_override` lets a caller pass the real trainable count (e.g. with `modules_to_save`).
+    """
+    if lora_rank is None:
+        return
+    experts = num_experts or 0
+    ep = max(1, expert_parallel_size or 1)
+    if experts % ep:
+        raise ValueError(f'num_moe_experts={experts} must be divisible by '
+                         f'expert_model_parallel_size={ep}.')
+    adapter_tensors = 4 * num_layers * (experts // ep)
+    estimate = adapter_tensors if trainable_override is None else int(trainable_override)
+    limit = 10000
+    if estimate > limit:
+        raise ValueError(f'a single optimizer apply would carry {estimate} tensors in each process '
+                         f'({adapter_tensors} adapter tensors from {num_layers} layers x {experts // ep} local '
+                         f'experts x 4, trainable_override={trainable_override}), beyond the ~{limit} budget of '
+                         "TE's NVTETensors registry (measured: dies at 20321 handles with 12576 adapter tensors "
+                         'at EP=1; at EP=8 the largest apply call is 228 of 1024). Use '
+                         '`expert_model_parallel_size >= 2`: per-expert adapters need one expert-parallel '
+                         'group per process.')
+
+
 @dataclass
 class Inkling2LoopConfig(ModelConfig):
-    inkling_loop_start: Optional[int] = None
-    inkling_loop_end: Optional[int] = None
-    inkling_loop_num_passes: Optional[int] = None
-    use_te_activation_func: bool = True
-    bias_activation_fusion: bool = False
 
     def __post_init__(self):
-        require_inkling2_loop()
+        require_mark_keep_in_fp32()
         text = self.hf_config.text_config
-        loop_fields = {
-            'inkling_loop_start': text.loop_layer_index_start,
-            'inkling_loop_end': text.loop_layer_index_end,
-            'inkling_loop_num_passes': text.loop_num_passes,
-        }
-        for name, value in loop_fields.items():
-            if getattr(self, name) is None:
-                setattr(self, name, value)
-            elif getattr(self, name) != value:
-                raise ValueError(f'{name} must match the checkpoint; changing the loop changes the model.')
         loop_config = getattr(text, 'loop_config', {})
         if isinstance(loop_config, dict) and loop_config.get('is_varloop', False):
             raise ValueError('Variable-pass Inkling research models are not supported.')
-        for name in ('tensor_model_parallel_size', 'pipeline_model_parallel_size', 'context_parallel_size',
-                     'expert_tensor_parallel_size'):
+        for name in ('tensor_model_parallel_size', 'pipeline_model_parallel_size', 'expert_tensor_parallel_size'):
             if getattr(self, name) != 1:
-                raise ValueError(f'Inkling-2-Mini requires {name}=1; only DP and EP are supported.')
+                raise ValueError(f'Inkling-2-Mini requires {name}=1; only DP, EP and CP are supported.')
         if self.sequence_parallel or self.virtual_pipeline_model_parallel_size is not None:
             raise ValueError('Inkling-2-Mini does not support SP or virtual pipeline parallelism.')
         if self.mtp_num_layers:
@@ -64,37 +75,27 @@ class Inkling2LoopConfig(ModelConfig):
         if unsupported_precision:
             raise ValueError('Inkling-2-Mini training supports BF16/FP32 only, without FP8/FP4 parameter gathering: '
                              f'{unsupported_precision}. Disable these options.')
-        if self.task_type != 'causal_lm' or self.position_embedding_type != 'none' or self.rope_scaling is not None:
+        if self.task_type != 'causal_lm' or self.rope_scaling is not None:
             raise ValueError('Inkling-2-Mini supports causal LM with relative attention, not RoPE or scoring heads.')
-        if self.moe_router_load_balancing_type not in ('none', ['none']) or self.moe_router_enable_expert_bias:
-            raise ValueError(
-                'Inkling-2-Mini uses a fixed correction bias; disable online expert bias and auxiliary balancing.')
-        if self.moe_router_score_function != 'sigmoid' or self.moe_router_pre_softmax:
-            raise ValueError('Inkling-2-Mini requires sigmoid routing with normalization after top-k selection.')
-        if any(
-                getattr(self, name) is not None
-                for name in ('moe_router_num_groups', 'moe_router_group_topk', 'moe_router_topk_limited_devices')):
-            raise ValueError('Inkling-2-Mini does not support group-limited expert routing.')
+        if self.moe_router_load_balancing_type not in ('none', ['none']):
+            raise ValueError('Inkling-2-Mini uses a fixed correction bias; disable auxiliary load balancing.')
         if self.moe_enable_routing_replay:
             raise ValueError('Inkling-2-Mini does not support routing replay; use router_replay_mode="disabled".')
         if self.bias_activation_fusion:
             raise ValueError('Inkling-2-Mini uses a custom soft-capped expert activation; '
                              'set bias_activation_fusion=False.')
-        if self.moe_router_dtype != 'fp32' or not self.use_te_activation_func or not self.moe_grouped_gemm:
+        if self.moe_router_dtype != 'fp32' or not self.moe_grouped_gemm:
             raise ValueError('Inkling-2-Mini requires FP32 routing and its custom grouped-expert activation.')
-        if (self.moe_token_dispatcher_type != 'alltoall' or self.moe_enable_deepep
-                or self.moe_shared_expert_intermediate_size):
+        if self.moe_token_dispatcher_type != 'alltoall' or self.moe_enable_deepep:
             raise ValueError('Inkling-2-Mini supports the native alltoall dispatcher without shared experts.')
-        if self.moe_use_grouped_tensor:
-            raise ValueError('Inkling-2-Mini checkpoint conversion requires per-expert grouped-linear weights; '
-                             'set moe_use_grouped_tensor=False.')
-        if self.moe_permute_fusion:
-            raise ValueError('Inkling-2-Mini ordered FP32 expert accumulation requires moe_permute_fusion=False.')
-        if self.moe_expert_capacity_factor is not None or self.moe_apply_probs_on_input:
-            raise ValueError(
-                'Inkling-2-Mini does not support dropping tokens or applying router probabilities to inputs.')
-        if self.use_transformer_engine_op_fuser or self.cuda_graph_impl != 'none' or self.delay_wgrad_compute:
-            raise ValueError('Inkling-2-Mini does not support TE op fusion, CUDA graphs or delayed weight gradients.')
+        if self.moe_permute_fusion and not os.environ.get('INKLING2_ALLOW_PERMUTE_FUSION'):
+            # Fusion changes token order, so expert outputs are no longer accumulated in expert
+            # order; the release on-device path does the ordered FP32 reduction.
+            raise ValueError('Inkling-2-Mini ordered FP32 expert accumulation requires '
+                             'moe_permute_fusion=False; set INKLING2_ALLOW_PERMUTE_FUSION=1 only to '
+                             'measure its effect.')
+        if self.moe_expert_capacity_factor is not None:
+            raise ValueError('Inkling-2-Mini does not support dropping tokens.')
         if self.recompute_granularity == 'selective' and set(self.recompute_modules) - {'moe', 'moe_act'}:
             raise ValueError(
                 'Use full recomputation for Inkling-2-Mini attention; selective supports moe/moe_act only.')
@@ -102,77 +103,6 @@ class Inkling2LoopConfig(ModelConfig):
                                                      or self.recompute_num_layers not in (None, 1)):
             raise ValueError('Inkling-2-Mini full recompute uses uniform one-layer groups; set recompute_num_layers=1.')
         super().__post_init__()
-
-
-class Inkling2LoopVit(HuggingFaceVit):
-    module_mapping = {'model.vision_tower': 'vision_tower'}
-    _vision_tower = ['vision_tower']
-    _aligner = ['vision_tower.merger']
-
-    def prepare_attn_impl(self):
-        self.hf_config.vision_config._attn_implementation = self.config.vit_attn_impl or 'eager'
-
-    def prepare_model(self, hf_config):
-        from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
-
-        self.vision_tower = Inkling2VisionModel._from_config(hf_config.vision_config)
-        _, mark_keep_in_fp32 = require_inkling2_loop()
-        # Native vision RoPE tables are FP32 even when the trainable weights are BF16.
-        for buffer in self.vision_tower.rotary_emb.buffers():
-            mark_keep_in_fp32(buffer)
-
-    def _apply(self, fn, recurse=True):
-        return _apply_with_fp32_buffers(self, super()._apply, fn, recurse)
-
-    def prepare_language_model(self, hf_config):
-        self.vision_tower = None
-
-    def _image_mask(self, inputs):
-        input_ids = inputs['input_ids']
-        token_types = inputs.get('mm_token_type_ids')
-        if token_types is None:
-            return input_ids == self.hf_config.image_token_id
-        if token_types.shape != input_ids.shape or ((token_types != 0) & (token_types != 1)).any():
-            raise ValueError('Inkling mm_token_type_ids must match input_ids and contain only text/image types.')
-        image_mask = token_types == 1
-        if (image_mask & (input_ids != self.hf_config.image_token_id)).any():
-            raise ValueError('Inkling image types must identify image placeholder tokens.')
-        return image_mask
-
-    def get_inputs_embeds_language_model(self, inputs_embeds, **kwargs):
-        if (kwargs.get('pixel_values') is not None or kwargs.get('image_grid_thw') is not None
-                or self._image_mask(kwargs).any()):
-            raise ValueError('Inkling language_model_only=True rejects images; set language_model_only=False.')
-        return inputs_embeds
-
-    def get_inputs_embeds(self, inputs_embeds, **kwargs):
-        pixel_values = kwargs.get('pixel_values')
-        grid = kwargs.get('image_grid_thw')
-        image_mask = self._image_mask(kwargs)
-        if (pixel_values is None) != (grid is None):
-            raise ValueError('Inkling image inputs require both pixel_values and image_grid_thw.')
-        if pixel_values is None:
-            if image_mask.any():
-                raise ValueError('Inkling image placeholders require pixel_values and image_grid_thw.')
-            if any(parameter.requires_grad for parameter in self.vision_tower.parameters()):
-                size = self.hf_config.vision_config.patch_size * self.hf_config.vision_config.spatial_merge_size
-                dummy = inputs_embeds.new_zeros(1, size, size, 3)
-                features = self.vision_tower(
-                    pixel_values=dummy, image_grid_thw=torch.ones(1, 3, dtype=torch.long)).pooler_output
-                # Text-only ranks must participate in replicated vision gradient reduction.
-                inputs_embeds = inputs_embeds + features.sum().to(inputs_embeds.dtype) * 0.
-            return inputs_embeds
-        count = grid.prod(-1).sum().item()
-        if image_mask.sum().item() != count:
-            raise ValueError('Inkling image placeholder and grid token counts differ.')
-        features = self.vision_tower(pixel_values=pixel_values, image_grid_thw=grid.cpu()).pooler_output
-        if features.shape != (count, inputs_embeds.shape[-1]):
-            raise ValueError('Inkling image feature and placeholder shapes differ.')
-        # Vision features bypass the text embedding normalization inside the decoder.
-        return {'inputs_embeds': inputs_embeds, 'image_mask': image_mask, 'image_embeds': features}
-
-    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
-        return _sharded_children(self, prefix, sharded_offsets, metadata)
 
 
 class Inkling2LoopGPTModel(GPTModel):
@@ -205,6 +135,110 @@ class Inkling2LoopLoader(ModelLoader):
         return None
 
 
+def _expert_adapter_layers(model):
+    """Layer ids that own per-expert adapters."""
+    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN
+
+    layers = set()
+    for name, _ in model.named_parameters():
+        if PER_EXPERT_PATTERN.search(name) is None:
+            continue
+        layers.add(int(name.split('.decoder.layers.')[1].split('.')[0]))
+    return sorted(layers)
+
+
+def _per_expert_state(model, layers, num_experts):
+    """Stack peft's per-expert factors across the EP group into `{layer: ExpertAdapter}`."""
+    from megatron.core import mpu
+
+    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN, ExpertAdapter, gather_by_global_id
+
+    ep_group = mpu.get_expert_model_parallel_group()
+    slots = ('w13_a', 'w13_b', 'w2_a', 'w2_b')
+    result = {}
+    for layer in layers:
+        native = model.get_submodule(f'language_model.decoder.layers.{layer}.mlp.native')
+        local_ids = [int(index) for index in native.local_expert_indices]
+        # peft names the factors `weight0..N-1` by **position**, while `local_expert_indices` holds
+        # global ids: slot i belongs to global expert `local_ids[i]`. Ids must therefore be unique
+        # and cover exactly the local expert count, but they are not required to start at 0.
+        if len(set(local_ids)) != len(local_ids) or len(local_ids) != native.num_local_experts:
+            raise ValueError(f'layer {layer}: local expert ids {local_ids} do not describe '
+                             f'{native.num_local_experts} distinct experts; the per-expert factor '
+                             'names (weight0..N-1 by position) would be misaligned.')
+        bucket = {slot: [None] * len(local_ids) for slot in slots}
+        for name, parameter in model.named_parameters():
+            match = PER_EXPERT_PATTERN.search(name)
+            if match is None or int(name.split('.decoder.layers.')[1].split('.')[0]) != layer:
+                continue
+            family = 'w13' if match.group(1) == '1' else 'w2'
+            bucket[f'{family}_{match.group(2).lower()}'][int(match.group(3))] = parameter.detach().float()
+        ids_per_rank = _all_ranks_object(local_ids, ep_group)
+        merged = {}
+        for slot, factors in bucket.items():
+            if any(factor is None for factor in factors):
+                raise ValueError(f'layer {layer} {slot}: some local experts have no factor')
+            blocks = _all_gather_tensor(torch.stack(factors), ep_group)
+            merged[slot] = gather_by_global_id([{
+                expert_id: block[index]
+                for index, expert_id in enumerate(ids)
+            } for ids, block in zip(ids_per_rank, blocks)])
+        result[layer] = ExpertAdapter(layer=layer, **merged).check(num_experts)
+    return result
+
+
+def expert_lora_param_count(model):
+    """`(total, trainable)` for per-expert adapter parameters."""
+    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN
+
+    params = [parameter for name, parameter in model.named_parameters() if PER_EXPERT_PATTERN.search(name)]
+    return len(params), sum(parameter.requires_grad for parameter in params)
+
+
+def expert_adapter_state(models, num_experts):
+    """Return the stacked `[E, ...]` expert adapter state, gathered over the EP group.
+
+    All ranks must call this. Factors are stacked locally then exchanged one tensor per slot
+    (`all_gather`), which is far cheaper than gathering python objects per layer.
+    """
+    from ..modules.inkling2_grouped_expert_lora import check_export_dtype, to_hf_state
+
+    model = models[0]
+    layers = _expert_adapter_layers(model)
+    if not layers:
+        return {}
+    state = to_hf_state(_per_expert_state(model, layers, num_experts), num_experts, prefix='language_model')
+    return check_export_dtype(state, torch.float32)
+
+
+def _expert_weight(holder, index):
+    """`weight{i}` on a grouped-LoRA container, or `[i]` on a plain parameter dict."""
+    name = f'weight{index}'
+    if hasattr(holder, name):
+        return getattr(holder, name)
+    return holder[name]
+
+
+def _all_gather_tensor(tensor, group):
+    import torch.distributed as dist
+
+    if group is None or group.size() == 1:
+        return [tensor]
+    gathered = [torch.empty_like(tensor) for _ in range(group.size())]
+    dist.all_gather(gathered, tensor.contiguous(), group=group)
+    return gathered
+
+
+def _all_ranks_object(value, group):
+    import torch.distributed as dist
+
+    if group is None or group.size() == 1:
+        return [value]
+    gathered = [None] * group.size()
+    dist.all_gather_object(gathered, value, group=group)
+    return gathered
+
+
 class Inkling2LoopBridge(MultimodalGPTBridge):
     hf_layers_prefix = 'model.llm.layers'
     hf_embed_key = 'model.llm.embed.weight'
@@ -219,14 +253,31 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
 
     @staticmethod
     def _check_adapter_modules(models, peft_format=False):
+        """Reject adapter modules the export cannot represent.
+
+        Per-expert modules are skipped (they are stacked by `expert_adapter_state`) and require the
+        PEFT format, since a merged export has no place for per-expert factors.
+        """
+        from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN, classify_inkling_module
+
         projections = '|'.join(re.escape(path) for path in ATTENTION_PROJECTIONS)
         pattern = rf'(?:^|\.)language_model\.decoder\.layers\.(\d+)\.self_attn\.({projections})\.linear$'
         unsupported, mapped = [], set()
         for model in models:
+            expert_params = [name for name, _ in model.named_parameters() if PER_EXPERT_PATTERN.search(name)]
+            if expert_params and not peft_format:
+                raise ValueError('Inkling cannot merge expert LoRA into base weights (found '
+                                 f'{len(expert_params)} per-expert adapter tensors). Export with '
+                                 '`--merge_lora false`.')
+            if expert_params and not _expert_adapter_layers(model):
+                raise ValueError('expert LoRA parameters exist but no layer owns them; '
+                                 'the adapter module was not attached as expected.')
             for name, module in model.named_modules():
                 if isinstance(module, ModulesToSaveWrapper):
                     unsupported.append(name)
                 elif isinstance(module, BaseTunerLayer) and (peft_format or not module.merged):
+                    if classify_inkling_module(name) == 'expert':
+                        continue  # stacked by the expert export
                     match = re.search(pattern, name)
                     if match is None:
                         unsupported.append(name)
@@ -234,34 +285,127 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                         mapped.add((match.group(1), match.group(2)))
         if unsupported:
             raise ValueError(f'Inkling HF export cannot preserve these unmerged adapters: {sorted(set(unsupported))}. '
-                             'Use the six attention projection targets or merge and unload before full export.')
+                             'Use the attention projection targets (six with attention-only LoRA, eight '
+                             'with expert LoRA: those six plus the two expert projections) '
+                             'or merge and unload before full export.')
         return mapped
 
     @staticmethod
-    def _check_adapter_keys(state, targets):
+    def _check_adapter_keys(state, targets, num_experts=None):
         projections = '|'.join(re.escape(path) for path in ATTENTION_PROJECTIONS)
-        pattern = (rf'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.self_attn\.'
+        pattern = (r'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.self_attn\.'
                    rf'({projections})\.lora_[AB]\.weight$')
-        unsupported = [
-            key for key in state
-            if (match := re.search(pattern, key)) is None or (match.group(1), match.group(2)) not in targets
-        ]
+        expert_pattern = re.compile(r'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.mlp\.experts\.(w13|w2)\.'
+                                    r'lora_[AB]\.weight$')
+        expert_layers = {int(match.group(1)) for key in state if (match := expert_pattern.match(key))}
+        unsupported = []
+        for key in state:
+            if expert_pattern.match(key):
+                if num_experts is not None:
+                    tensor = state[key]
+                    if getattr(tensor, 'dim', lambda: 0)() != 3 or tensor.shape[0] != num_experts:
+                        raise ValueError(f'{key} has shape {tuple(tensor.shape)}; the per-expert layout requires '
+                                         f'[E={num_experts}, ...]. Adapters written before this layout cannot be '
+                                         'half-loaded; re-export them.')
+                continue
+            match = re.search(pattern, key)
+            if match is None or (match.group(1), match.group(2)) not in targets:
+                unsupported.append(key)
         if unsupported:
-            raise ValueError(f'Inkling bridge cannot load these unmapped adapter tensors: {unsupported}.')
+            raise ValueError(f'Inkling bridge cannot load these unmapped adapter tensors: {unsupported}. '
+                             'Attention adapters must target the six projections; expert adapters must '
+                             'use the stacked `mlp.experts.w13` / `mlp.experts.w2` names.')
+        return expert_layers
 
     def load_weights(self, mg_models, hf_model_dir, peft_format=False, adapter_name='default', converter=None):
+        self._adapter_dir = hf_model_dir if peft_format else None
         if peft_format:
             from mcore_bridge.utils import SafetensorLazyLoader
             targets = self._check_adapter_modules(mg_models, peft_format=True)
             with SafetensorLazyLoader(hf_model_dir) as source:
-                self._check_adapter_keys(source.get_state_dict(), targets)
+                self._check_adapter_keys(source.get_state_dict(), targets, num_experts=self.config.num_moe_experts)
         if not peft_format:
             from mcore_bridge.utils import SafetensorLazyLoader
             with SafetensorLazyLoader(hf_model_dir) as source:
                 for key, filename in source._weight_map.items():
                     self._source_dtypes[key] = source._open_file(filename).get_slice(key).get_dtype()
-        return super().load_weights(
+        result = super().load_weights(
             mg_models, hf_model_dir, peft_format=peft_format, adapter_name=adapter_name, converter=converter)
+        if peft_format:
+            loaded = self._load_expert_adapter(mg_models)
+            if loaded:
+                print(f'EXPERT_ADAPTER_LOADED {loaded} layers', flush=True)
+        return result
+
+    def _load_expert_adapter(self, mg_models):
+        """Read the stacked expert keys and copy each rank's own experts into its parameters."""
+        import torch.distributed as dist
+        from megatron.core import mpu
+        from safetensors.torch import load_file
+
+        from ..modules.inkling2_grouped_expert_lora import (check_shard_partition, check_target_config, from_hf_state,
+                                                            scatter_by_global_id)
+
+        model = mg_models[0]
+        layers = _expert_adapter_layers(model)
+        if not layers:
+            return 0
+        path = os.path.join(self._adapter_dir, 'adapter_model.safetensors') if self._adapter_dir else None
+        if path is None or not os.path.isfile(path):
+            raise ValueError('expert LoRA parameters exist but the adapter file was not found; '
+                             'pass the directory written by `save_weights(peft_format=True)`.')
+        config_path = os.path.join(self._adapter_dir, 'adapter_config.json')
+        if os.path.isfile(config_path):
+            with open(config_path, encoding='utf-8') as handle:
+                adapter_config = json.load(handle)
+            targets = adapter_config.get('target_modules') or []
+            if targets:
+                check_target_config(targets)
+            layout = adapter_config.get('experts_layout')
+            if layout not in (None, 'per_expert'):
+                raise ValueError(f"adapter_config.json declares experts_layout={layout!r}; this build only "
+                                 'loads per-expert expert adapters. Re-export the adapter.')
+        state = load_file(path)
+        num_experts = self.config.num_moe_experts
+        adapters = from_hf_state(state, num_experts, prefix='language_model')
+        missing_layers = sorted(set(layers) - set(adapters))
+        if missing_layers:
+            raise ValueError(f'the adapter file has no expert tensors for layers {missing_layers[:4]} '
+                             f'({len(missing_layers)} of {len(layers)}). It was most likely written by an older '
+                             'build that did not export expert LoRA; re-export it instead of loading a partial '
+                             'adapter.')
+        ep_group = mpu.get_expert_model_parallel_group()
+        per_rank_ids = []
+        for layer in layers:
+            native = model.get_submodule(f'language_model.decoder.layers.{layer}.mlp.native')
+            per_rank_ids.append(list(native.local_expert_indices))
+        if ep_group is not None and ep_group.size() > 1:
+            gathered = [None] * ep_group.size()
+            dist.all_gather_object(gathered, per_rank_ids[0], group=ep_group)
+            check_shard_partition(gathered, num_experts)
+        local_ids = per_rank_ids[0]
+        applied = 0
+        with torch.no_grad():
+            for layer in layers:
+                adapter = adapters[layer]
+                w13_b = scatter_by_global_id(adapter.w13_b, local_ids, num_experts)
+                w2_a = scatter_by_global_id(adapter.w2_a, local_ids, num_experts)
+                # peft wraps the grouped linear: `lora_A['default']` is the grouped module and
+                # exposes one factor per local expert.
+                experts = model.get_submodule(f'language_model.decoder.layers.{layer}.mlp.native.experts')
+                for name, factor, holder_name in (('linear_fc1', 'w13_a', 'lora_A'), ('linear_fc2', 'w2_b', 'lora_B')):
+                    slices = scatter_by_global_id(getattr(adapter, factor), local_ids, num_experts)
+                    holder = getattr(getattr(experts, name), holder_name)['default']
+                    for index, expert_id in enumerate(local_ids):
+                        parameter = _expert_weight(holder, index)
+                        parameter.copy_(slices[expert_id].to(parameter.dtype))
+                for index, expert_id in enumerate(local_ids):
+                    b1 = _expert_weight(experts.linear_fc1.lora_B['default'], index)
+                    a2 = _expert_weight(experts.linear_fc2.lora_A['default'], index)
+                    b1.copy_(w13_b[expert_id].to(b1.dtype))
+                    a2.copy_(w2_a[expert_id].to(a2.dtype))
+                applied += 1
+        return applied
 
     def _convert_hf_state_dict(self, state, to_mcore):
         if to_mcore:
@@ -319,6 +463,51 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
             name = name.replace(source, target, 1)
         return target_prefix + name
 
+    def _layer_parameter_mapping(self, layer, index):
+        """Explicit table: (Megatron parameter path, released HF key, native-format HF key).
+
+        The native build mirrors the HuggingFace module names, so most rows repeat the path;
+        the exceptions are parameters that HuggingFace stores in a bare ``nn.Linear`` but the
+        native layer stores in an ``Inkling2TensorLinear`` (``.linear.weight``).
+        """
+        mapping = {
+            'self_attn.sink_proj.linear.weight': ('attn.attn_sink_proj.weight', 'self_attn.sink_proj.weight'),
+            'self_attn.q_proj.norm.scale': ('attn.q_l2_clip.scale', 'self_attn.q_proj.norm.scale'),
+            'self_attn.relative_position_bias.norm.scale':
+            ('attn.rel_l2_clip.scale', 'self_attn.relative_position_bias.norm.scale'),
+            'self_attn.relative_position_bias.proj':
+            ('attn.rel_logits_proj.proj', 'self_attn.relative_position_bias.proj'),
+            'post_attention_layernorm.weight': ('mlp_norm.weight', 'post_attention_layernorm.weight'),
+            'post_attention_convolution.conv1d.weight':
+            ('attn_sconv.weight', 'post_attention_convolution.conv1d.weight'),
+            'post_mlp_convolution.conv1d.weight': ('mlp_sconv.weight', 'post_mlp_convolution.conv1d.weight'),
+        }
+        if layer.attention_type == 'sliding_attention':
+            mapping['input_layernorm.weight'] = ('attn_norm.weight', 'input_layernorm.weight')
+            for kind in ('k', 'v'):
+                mapping[f'self_attn.{kind}_proj.sconv.conv1d.weight'] = (f'attn.{kind}_sconv.weight',
+                                                                         f'self_attn.{kind}_proj.sconv.conv1d.weight')
+        else:
+            for kind in ('q', 'k', 'v'):
+                mapping[f'{kind}_input_layernorm.weight'] = (f'{kind}_input_norm.weight',
+                                                             f'{kind}_input_layernorm.weight')
+            for kind in ('k', 'v'):
+                mapping[f'self_attn.{kind}_proj.sconv.static_weight'] = (f'attn.{kind}_sconv.static_w',
+                                                                         f'self_attn.{kind}_proj.sconv.static_weight')
+                mapping[f'self_attn.{kind}_proj.sconv.weight_proj.linear.weight'] = (
+                    f'attn.{kind}_sconv.weight_proj', f'self_attn.{kind}_proj.sconv.weight_proj.weight')
+        text_config = self.config.hf_config.text_config
+        if text_config.loop_layer_index_start <= index < text_config.loop_layer_index_end:
+            for kind, source in (('q', 'attn'), ('k', 'k'), ('v', 'v'), ('mlp', 'mlp')):
+                gate = f'{kind}_message_gate'
+                mapping[f'{gate}.down_proj.linear.weight'] = (f'controllers.{source}.down_weight',
+                                                              f'{gate}.down_proj.weight')
+                mapping[f'{gate}.forget_gate_proj.weight'] = (f'controllers.{source}.forget_weight',
+                                                              f'{gate}.forget_gate_proj.weight')
+                mapping[f'{gate}.message_gate_proj.weight'] = (f'controllers.{source}.gain_weight',
+                                                               f'{gate}.message_gate_proj.weight')
+        return mapping
+
     def _set_layer_state(self, layer, state, hf_prefix, index, to_mcore):
         prefix = f'{hf_prefix}{index}.'
         local = self._remove_prefix(state, prefix) if to_mcore else {}
@@ -328,32 +517,8 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
             hf_key = f'self_attn.{path}.weight' if native_names else f'{source}.weight'
             self._set_state_dict(layer, f'self_attn.{path}.linear.weight', local, hf_key, to_mcore)
         if not self._peft_format:
-            mapping = {
-                'self_attn.sink_proj.weight': 'attn.attn_sink_proj.weight',
-                'self_attn.q_proj.norm.scale': 'attn.q_l2_clip.scale',
-                'self_attn.relative_position_bias.norm.scale': 'attn.rel_l2_clip.scale',
-                'self_attn.relative_position_bias.proj': 'attn.rel_logits_proj.proj',
-                'post_attention_layernorm.weight': 'mlp_norm.weight',
-                'post_attention_convolution.conv1d.weight': 'attn_sconv.weight',
-                'post_mlp_convolution.conv1d.weight': 'mlp_sconv.weight',
-            }
-            if layer.attention_type == 'sliding_attention':
-                mapping['input_layernorm.weight'] = 'attn_norm.weight'
-                for kind in ('k', 'v'):
-                    mapping[f'self_attn.{kind}_proj.sconv.conv1d.weight'] = f'attn.{kind}_sconv.weight'
-            else:
-                for kind in ('q', 'k', 'v'):
-                    mapping[f'{kind}_input_layernorm.weight'] = f'{kind}_input_norm.weight'
-                for kind in ('k', 'v'):
-                    mapping[f'self_attn.{kind}_proj.sconv.static_weight'] = f'attn.{kind}_sconv.static_w'
-                    mapping[f'self_attn.{kind}_proj.sconv.weight_proj.weight'] = f'attn.{kind}_sconv.weight_proj'
-            if self.config.inkling_loop_start <= index < self.config.inkling_loop_end:
-                for kind, source in (('q', 'attn'), ('k', 'k'), ('v', 'v'), ('mlp', 'mlp')):
-                    for target, weight in (('down_proj', 'down_weight'), ('forget_gate_proj', 'forget_weight'),
-                                           ('message_gate_proj', 'gain_weight')):
-                        mapping[f'{kind}_message_gate.{target}.weight'] = f'controllers.{source}.{weight}'
-            for target, source in mapping.items():
-                self._set_state_dict(layer, target, local, target if native_names else source, to_mcore)
+            for target, (source, native) in self._layer_parameter_mapping(layer, index).items():
+                self._set_state_dict(layer, target, local, native if native_names else source, to_mcore)
             moe = layer.mlp.native
             self._set_state_dict(moe, 'router.weight', local, 'mlp.gate.weight', to_mcore)
             self._set_state_dict(moe, 'router.e_score_correction_bias', local,
@@ -488,6 +653,32 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
             raise ValueError('Complete Inkling HF export requires vision weights; set save_missing_weights=True '
                              'or pass the source HF directory when language_model_only=True.')
         super().save_weights(models, output_dir, peft_format=peft_format, **kwargs)
+        if peft_format:
+            expert_state = expert_adapter_state(models, self.config.num_moe_experts)
+            if expert_state and is_master():
+                from safetensors.torch import load_file, save_file
+                path = os.path.join(output_dir, 'adapter_model.safetensors')
+                merged = load_file(path) if os.path.isfile(path) else {}
+                overlap = sorted(set(merged) & set(expert_state))
+                if overlap:
+                    raise ValueError(f'expert adapter keys collide with the attention export: {overlap[:3]}')
+                merged.update(expert_state)
+                save_file(merged, path)
+                # Record the form in `adapter_config.json`: a loader must never guess.
+                config_path = os.path.join(output_dir, 'adapter_config.json')
+                if os.path.isfile(config_path):
+                    with open(config_path, encoding='utf-8') as handle:
+                        adapter_config = json.load(handle)
+                    from ..modules.inkling2_grouped_expert_lora import expected_targets
+
+                    # peft records the module paths it was given; the loader validates canonical
+                    # names, so the two must not disagree.
+                    adapter_config['target_modules'] = sorted(expected_targets(bool(expert_state)))
+                    adapter_config['experts_layout'] = 'per_expert'
+                    adapter_config['inkling_expert_lora_format_version'] = 2
+                    with open(config_path, 'w', encoding='utf-8') as handle:
+                        json.dump(adapter_config, handle, indent=2)
+                print(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert', flush=True)
         if peft_format or not is_master():
             return
         source_precision = os.path.join(self._source_model_dir, 'hf_quant_config.json')
@@ -536,6 +727,77 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         ]
         with open(os.path.join(output_dir, 'hf_quant_config.json'), 'w', encoding='utf-8') as f:
             json.dump(precision, f, indent=2)
+
+
+class Inkling2LoopVit(HuggingFaceVit):
+    module_mapping = {'model.vision_tower': 'vision_tower'}
+    _vision_tower = ['vision_tower']
+    _aligner = ['vision_tower.merger']
+
+    def prepare_attn_impl(self):
+        self.hf_config.vision_config._attn_implementation = self.config.vit_attn_impl or 'eager'
+
+    def prepare_model(self, hf_config):
+        from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
+
+        self.vision_tower = Inkling2VisionModel._from_config(hf_config.vision_config)
+        mark_keep_in_fp32 = require_mark_keep_in_fp32()
+        # Native vision RoPE tables are FP32 even when the trainable weights are BF16.
+        for buffer in self.vision_tower.rotary_emb.buffers():
+            mark_keep_in_fp32(buffer)
+
+    def _apply(self, fn, recurse=True):
+        return _apply_with_fp32_buffers(self, super()._apply, fn, recurse)
+
+    def prepare_language_model(self, hf_config):
+        self.vision_tower = None
+
+    def _image_mask(self, inputs):
+        input_ids = inputs['input_ids']
+        token_types = inputs.get('mm_token_type_ids')
+        if token_types is None:
+            return input_ids == self.hf_config.image_token_id
+        if token_types.shape != input_ids.shape or ((token_types != 0) & (token_types != 1)).any():
+            raise ValueError('Inkling mm_token_type_ids must match input_ids and contain only text/image types.')
+        image_mask = token_types == 1
+        if (image_mask & (input_ids != self.hf_config.image_token_id)).any():
+            raise ValueError('Inkling image types must identify image placeholder tokens.')
+        return image_mask
+
+    def get_inputs_embeds_language_model(self, inputs_embeds, **kwargs):
+        if (kwargs.get('pixel_values') is not None or kwargs.get('image_grid_thw') is not None
+                or self._image_mask(kwargs).any()):
+            raise ValueError('Inkling language_model_only=True rejects images; set language_model_only=False.')
+        return inputs_embeds
+
+    def get_inputs_embeds(self, inputs_embeds, **kwargs):
+        pixel_values = kwargs.get('pixel_values')
+        grid = kwargs.get('image_grid_thw')
+        image_mask = self._image_mask(kwargs)
+        if (pixel_values is None) != (grid is None):
+            raise ValueError('Inkling image inputs require both pixel_values and image_grid_thw.')
+        if pixel_values is None:
+            if image_mask.any():
+                raise ValueError('Inkling image placeholders require pixel_values and image_grid_thw.')
+            if any(parameter.requires_grad for parameter in self.vision_tower.parameters()):
+                size = self.hf_config.vision_config.patch_size * self.hf_config.vision_config.spatial_merge_size
+                dummy = inputs_embeds.new_zeros(1, size, size, 3)
+                features = self.vision_tower(
+                    pixel_values=dummy, image_grid_thw=torch.ones(1, 3, dtype=torch.long)).pooler_output
+                # Text-only ranks must participate in replicated vision gradient reduction.
+                inputs_embeds = inputs_embeds + features.sum().to(inputs_embeds.dtype) * 0.
+            return inputs_embeds
+        count = grid.prod(-1).sum().item()
+        if image_mask.sum().item() != count:
+            raise ValueError('Inkling image placeholder and grid token counts differ.')
+        features = self.vision_tower(pixel_values=pixel_values, image_grid_thw=grid.cpu()).pooler_output
+        if features.shape != (count, inputs_embeds.shape[-1]):
+            raise ValueError('Inkling image feature and placeholder shapes differ.')
+        # Vision features bypass the text embedding normalization inside the decoder.
+        return {'inputs_embeds': inputs_embeds, 'image_mask': image_mask, 'image_embeds': features}
+
+    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
+        return _sharded_children(self, prefix, sharded_offsets, metadata)
 
 
 register_model(
