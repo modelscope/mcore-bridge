@@ -45,22 +45,6 @@ def _flex_forward(query, key, value, score_mod, block_mask, enable_gqa):
         return_aux=AuxRequest(lse=True))
 
 
-_rounded_kernel_warned = False
-
-
-def _warn_missing_rounded_kernel():
-    """The BF16 kernel needs Triton; without it the reference path runs instead (same bits)."""
-    global _rounded_kernel_warned
-    if _rounded_kernel_warned:
-        return
-    _rounded_kernel_warned = True
-    warnings.warn(
-        'Inkling-2-Mini could not import the Triton BF16 attention kernel; '
-        'falling back to the eager-equivalent reference path.',
-        RuntimeWarning,
-        stacklevel=3)
-
-
 ATTENTION_PROJECTIONS = (
     'q_proj.linear',
     'k_proj.linear',
@@ -133,11 +117,6 @@ def _sharded_children(module, prefix, sharded_offsets, metadata):
         else:
             result.update(_sharded_children(child, child_prefix, sharded_offsets, metadata))
     return result
-
-
-def _reference_attention() -> bool:
-    """The materialized attention is for fp32 audits and tiny configs, not a user switch."""
-    return os.environ.get('INKLING2_REFERENCE_ATTENTION') == '1'
 
 
 class Inkling2LoopLoraLinear(LoraParallelLinear):
@@ -558,7 +537,7 @@ class Inkling2Experts(TEGroupedMLP):
         hidden_states, bias = self.linear_fc1(hidden_states, counts)
         if bias is not None:
             raise ValueError('Inkling-2-Mini experts must be bias-free.')
-        inner_ckpt = self.activation_recompute and os.environ.get('INKLING2_INNER_ACT_CKPT') != '0'
+        inner_ckpt = self.activation_recompute
         if self.training and inner_ckpt and torch.is_grad_enabled():
             hidden_states = checkpoint(self.activation_func, hidden_states, use_reentrant=False)
         else:
@@ -774,7 +753,7 @@ class Inkling2AttentionLayout:
             device=positions.device,
             # `torch.compile` here is incompatible with `checkpoint(early_stop=False)` (Dynamo sees a
             # torch.Stream); the eager mask builder is numerically identical.
-            _compile=os.environ.get('INKLING2_FLEX_MASK_COMPILE') != '0')
+            _compile=False)
         if cache_key is not None:
             self._static_block_masks[cache_key] = self._block_masks[window]
             while len(self._static_block_masks) > 8:
@@ -827,13 +806,9 @@ class Inkling2CoreAttention(_Inkling2NativeModule):
         self.window = window
         self.rel_extent = rel_extent
         self.num_key_value_groups = num_key_value_groups
-        # The reference path is a debugging aid (fp32 audits, tiny configs), not a user switch.
-        self.reference = _reference_attention()
 
     def forward(self, query, key, value, rel_logits, sink, layout):
-        if self.reference:
-            output = self._materialized_attention(query, key, value, rel_logits, sink, layout)
-        elif query.dtype == torch.bfloat16:
+        if query.dtype == torch.bfloat16:
             # BF16 is chaotic end to end (one weight ulp moves the logits by ~4), so the production
             # BF16 path reproduces the eager rounding chain bit for bit instead of approximating it.
             output = self._rounded_attention(query, key, value, rel_logits, sink, layout)
@@ -849,7 +824,8 @@ class Inkling2CoreAttention(_Inkling2NativeModule):
         try:
             from .inkling2_rounded_sink_attention import rounded_sink_attention
         except ImportError:
-            _warn_missing_rounded_kernel()
+            logger.warning_once('the rounded-sink attention kernel is unavailable; falling back to '
+                                'the materialized reference path (slow).')
             return self._materialized_attention(query, key, value, rel_logits, sink, layout)
         output = rounded_sink_attention(query.contiguous(), key.contiguous(),
                                         value.contiguous(), rel_logits.contiguous(), sink.contiguous(),
@@ -858,8 +834,7 @@ class Inkling2CoreAttention(_Inkling2NativeModule):
 
     def _flex_attention(self, query, key, value, rel_logits, sink, layout):
         if flex_attention is None:
-            raise RuntimeError('Inkling-2-Mini main attention requires torch flex attention; '
-                               'set INKLING2_REFERENCE_ATTENTION=1 to use the reference path.')
+            raise RuntimeError('Inkling-2-Mini main attention requires torch flex attention.')
         positions, extent, scaling = layout.positions, self.rel_extent, self.scaling
         identity_positions = getattr(layout, 'identity_positions', False)
         score_dtype = query.dtype
@@ -1130,38 +1105,19 @@ class Inkling2LoopBlock(TransformerBlock):
         self.message_input = Inkling2MessageAttentionResidual(config)
 
     def _run_layer(self, layer, hidden_states, block_states, messages, common_kwargs):
-        if os.environ.get('INKLING2_AUDIT_RECOMPUTE') == '1':
-            # A captured tensor that requires grad turns the checkpoint into a re-traversal of the
-            # upstream graph; these are all masks/indices and must stay detached.
-            leaked = [name for name, value in common_kwargs.items() if torch.is_tensor(value) and value.requires_grad]
-            if leaked:
-                raise RuntimeError(f'checkpoint closure captures grad tensors: {leaked}')
 
         def run(hidden, blocks, cross_pass):
             return layer(hidden, blocks, **({} if cross_pass is None else {'messages': cross_pass}), **common_kwargs)
 
         if self.training and self.config.recompute_granularity == 'full' and torch.is_grad_enabled():
-            # Non-reentrant checkpoint with `early_stop=False` is the production path: reentrant
-            # recompute changes bf16 rounding (1e-3 on the tiny fixture) and is deprecated.
-            # `early_stop=True` (PyTorch's default) truncates the recompute of loop-reused segments
-            # and drops part of `grad_input` while keeping the parameter gradients right, so the
-            # production default is False; `INKLING2_CKPT_EARLY_STOP=1` restores the old (wrong)
-            # behaviour for audits only.
-            reentrant = os.environ.get('INKLING2_CHECKPOINT_MODE') == 'reentrant'
-            if not reentrant and hidden_states.dtype == torch.float32 and not _reference_attention():
-                # The fp32 flex path crashes inside Dynamo ("torch.Stream") when the segment is
-                # recomputed with early_stop=False; the materialized reference path is clean.
-                raise RuntimeError('fp32 + flex attention cannot be recomputed with early_stop=False; run the '
-                                   'recompute gate with INKLING2_REFERENCE_ATTENTION=1 or force '
-                                   'INKLING2_CHECKPOINT_MODE=reentrant for fp32 audits.')
+            # Non-reentrant checkpoint with `early_stop=False` is the only supported mode:
+            # reentrant recompute changes bf16 rounding, and `early_stop=True` truncates the
+            # recompute of loop-reused segments (partial `grad_input`, parameter grads right).
+            if hidden_states.dtype == torch.float32:
+                raise RuntimeError('fp32 attention cannot be recomputed with early_stop=False; run the fp32 '
+                                   'audit without recompute (recompute_granularity=none).')
             return checkpoint(
-                run,
-                hidden_states,
-                block_states,
-                messages,
-                use_reentrant=reentrant,
-                debug=bool(os.environ.get('INKLING2_CKPT_DEBUG')),
-                early_stop=os.environ.get('INKLING2_CKPT_EARLY_STOP') == '1')
+                run, hidden_states, block_states, messages, use_reentrant=False, debug=False, early_stop=False)
         return run(hidden_states, block_states, messages)
 
     def forward(self,
@@ -1272,24 +1228,13 @@ class Inkling2LoopBlock(TransformerBlock):
                 'conv_mask': valid,
                 'seq_idx': conv_seq_idx,
             }
-        if (self.training and torch.is_grad_enabled() and getattr(self.hf_config, 'loop_num_passes', 1) > 1
-                and self.config.recompute_granularity != 'full'
-                and os.environ.get('INKLING2_ALLOW_UNRECOMPUTED_LOOP') != '1'):
-            # Memory guard: the loop re-runs `loop_num_passes - 1` extra layer visits, so keeping
-            # every activation alive is what recompute exists to avoid. The un-recomputed path is
-            # numerically correct (verified bitwise at 4 layers / 2 passes), so this is about
-            # memory, not correctness; opt out only for audits.
-            raise RuntimeError('loop_num_passes > 1 requires recompute_granularity="full" during training '
-                               '(activation memory); set INKLING2_ALLOW_UNRECOMPUTED_LOOP=1 only for audits.')
         block_states = hidden_states.new_zeros(batch, length, 0, self.config.hidden_size)
 
         def visit(index, hidden, blocks, messages=None):
             layer = self.layers[index]
             output = self._run_layer(layer, hidden, blocks, messages, common)
             if layer.is_block_boundary:
-                # `hidden` is also the checkpoint input; detaching here removes the extra consumer of
-                # that tensor when auditing alias effects (INKLING2_CLONE_BLOCKS=1).
-                source = hidden.detach() if os.environ.get('INKLING2_CLONE_BLOCKS') == '1' else hidden
+                source = hidden
                 blocks = torch.cat((blocks, source.unsqueeze(-2)), dim=-2)
             return output, blocks
 
