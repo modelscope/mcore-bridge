@@ -13,7 +13,7 @@ from typing import Optional
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import is_master
+from mcore_bridge.utils import get_logger, is_master
 from mcore_bridge.utils.safetensors import LazyTensor
 
 from ..constant import ModelType
@@ -23,6 +23,8 @@ from ..modules.inkling2_loop_block import (ATTENTION_PROJECTIONS, Inkling2LoopBl
                                            _sharded_children, require_mark_keep_in_fp32)
 from ..register import ModelLoader, ModelMeta, register_model
 from .utils import HuggingFaceVit
+
+logger = get_logger(__name__)
 
 
 def check_expert_lora_registry(lora_rank, num_layers, num_experts, expert_parallel_size, trainable_override=None):
@@ -193,20 +195,21 @@ def expert_lora_param_count(model):
     return len(params), sum(parameter.requires_grad for parameter in params)
 
 
-def expert_adapter_state(models, num_experts, permute_w13=True):
+def expert_adapter_state(models, num_experts, permute_w13=True, prefix=None):
     """Return the stacked `[E, ...]` expert adapter state, gathered over the EP group.
 
     All ranks must call this. Factors are stacked locally then exchanged one tensor per slot
     (`all_gather`), which is far cheaper than gathering python objects per layer.
     """
-    from ..modules.inkling2_grouped_expert_lora import check_export_dtype, to_hf_state
+    from ..modules.inkling2_grouped_expert_lora import DEFAULT_KEY_PREFIX, check_export_dtype, to_hf_state
 
+    prefix = prefix or DEFAULT_KEY_PREFIX
     model = models[0]
     layers = _expert_adapter_layers(model)
     if not layers:
         return {}
     state = to_hf_state(
-        _per_expert_state(model, layers, num_experts), num_experts, prefix='language_model', permute_w13=permute_w13)
+        _per_expert_state(model, layers, num_experts), num_experts, prefix=prefix, permute_w13=permute_w13)
     return check_export_dtype(state, torch.float32)
 
 
@@ -298,15 +301,16 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
 
     @staticmethod
     def _check_adapter_keys(state, targets, num_experts=None):
+        from ..modules.inkling2_grouped_expert_lora import EXPERT_KEY_RE
+
         projections = '|'.join(re.escape(path) for path in ATTENTION_PROJECTIONS)
         pattern = (r'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.self_attn\.'
                    rf'({projections})\.lora_[AB]\.weight$')
-        expert_pattern = re.compile(r'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.mlp\.experts\.(w13|w2)\.'
-                                    r'lora_[AB]\.weight$')
-        expert_layers = {int(match.group(1)) for key in state if (match := expert_pattern.match(key))}
+        expert_pattern = EXPERT_KEY_RE
+        expert_layers = {int(match.group(1)) for key in state if (match := expert_pattern.search(key))}
         unsupported = []
         for key in state:
-            if expert_pattern.match(key):
+            if expert_pattern.search(key):
                 if num_experts is not None:
                     tensor = state[key]
                     if getattr(tensor, 'dim', lambda: 0)() != 3 or tensor.shape[0] != num_experts:
@@ -340,7 +344,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         if peft_format:
             loaded = self._load_expert_adapter(mg_models)
             if loaded:
-                print(f'EXPERT_ADAPTER_LOADED {loaded} layers', flush=True)
+                logger.info(f'EXPERT_ADAPTER_LOADED {loaded} layers')
         return result
 
     def _load_expert_adapter(self, mg_models):
@@ -659,11 +663,21 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                              'or pass the source HF directory when language_model_only=True.')
         super().save_weights(models, output_dir, peft_format=peft_format, **kwargs)
         if peft_format:
+            from ..modules.inkling2_grouped_expert_lora import DEFAULT_KEY_PREFIX, LAYER_MARKER
+            path = os.path.join(output_dir, 'adapter_model.safetensors')
+            # Use the same namespace as the attention adapters written by the base bridge. Only
+            # the safetensors header is read (no tensor data), so every rank agrees cheaply.
+            prefix = DEFAULT_KEY_PREFIX
+            if os.path.isfile(path):
+                with safe_open(path, framework='pt') as handle:
+                    for key in handle.keys():
+                        if LAYER_MARKER in key:
+                            prefix = key.split(LAYER_MARKER)[0]
+                            break
             expert_state = expert_adapter_state(
-                models, self.config.num_moe_experts, permute_w13=not self._source_native_format)
+                models, self.config.num_moe_experts, permute_w13=not self._source_native_format, prefix=prefix)
             if expert_state and is_master():
                 from safetensors.torch import load_file, save_file
-                path = os.path.join(output_dir, 'adapter_model.safetensors')
                 merged = load_file(path) if os.path.isfile(path) else {}
                 overlap = sorted(set(merged) & set(expert_state))
                 if overlap:
@@ -682,7 +696,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                     adapter_config['target_modules'] = sorted(expected_targets(bool(expert_state)))
                     with open(config_path, 'w', encoding='utf-8') as handle:
                         json.dump(adapter_config, handle, indent=2)
-                print(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert', flush=True)
+                logger.info(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert')
         if peft_format or not is_master():
             return
         # The export writes the dequantized dense weights, so a copied quantization

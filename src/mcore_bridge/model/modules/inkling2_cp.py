@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
+import os
 import torch
 from collections import OrderedDict
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -151,7 +152,7 @@ class Inkling2CPLayout:
             query_length,
             length,
             device=positions.device,
-            _compile=__import__('os').environ.get('INKLING2_FLEX_MASK_COMPILE') != '0')
+            _compile=os.environ.get('INKLING2_FLEX_MASK_COMPILE') != '0')
         self.block_masks[cache_key] = mask
         return mask
 

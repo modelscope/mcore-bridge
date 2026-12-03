@@ -21,11 +21,14 @@ from torch.utils.checkpoint import checkpoint
 from types import SimpleNamespace
 
 from mcore_bridge.tuners.lora import LoraParallelLinear
+from mcore_bridge.utils import get_logger
 
 try:
     from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 except ImportError:  # torch without flex attention: only the materialized reference path is available
     AuxRequest = create_block_mask = flex_attention = None
+
+logger = get_logger(__name__)
 
 
 def _flex_forward(query, key, value, score_mod, block_mask, enable_gqa):
@@ -1121,7 +1124,7 @@ class Inkling2LoopBlock(MegatronModule):
         self.input_tensor = input_tensor
 
     def _run_layer(self, layer, hidden_states, block_states, messages, common_kwargs):
-        if os.environ.get('INKLING2_AUDIT_RECOMPUTE'):
+        if os.environ.get('INKLING2_AUDIT_RECOMPUTE') == '1':
             # A captured tensor that requires grad turns the checkpoint into a re-traversal of the
             # upstream graph; these are all masks/indices and must stay detached.
             leaked = [name for name, value in common_kwargs.items() if torch.is_tensor(value) and value.requires_grad]
@@ -1135,8 +1138,9 @@ class Inkling2LoopBlock(MegatronModule):
             # Non-reentrant checkpoint with `early_stop=False` is the production path: reentrant
             # recompute changes bf16 rounding (1e-3 on the tiny fixture) and is deprecated.
             # `early_stop=True` (PyTorch's default) truncates the recompute of loop-reused segments
-            # and drops part of `grad_input` while keeping the parameter gradients right; see
-            # INKLING2_P1_M4_REVIEW.md 4.5 for the quadrant table.
+            # and drops part of `grad_input` while keeping the parameter gradients right, so the
+            # production default is False; `INKLING2_CKPT_EARLY_STOP=1` restores the old (wrong)
+            # behaviour for audits only.
             reentrant = os.environ.get('INKLING2_CHECKPOINT_MODE') == 'reentrant'
             if not reentrant and hidden_states.dtype == torch.float32 and not _reference_attention():
                 # The fp32 flex path crashes inside Dynamo ("torch.Stream") when the segment is
@@ -1151,7 +1155,7 @@ class Inkling2LoopBlock(MegatronModule):
                 messages,
                 use_reentrant=reentrant,
                 debug=bool(os.environ.get('INKLING2_CKPT_DEBUG')),
-                early_stop=os.environ.get('INKLING2_CKPT_EARLY_STOP') != '0')
+                early_stop=os.environ.get('INKLING2_CKPT_EARLY_STOP') == '1')
         return run(hidden_states, block_states, messages)
 
     def forward(self,
@@ -1215,15 +1219,13 @@ class Inkling2LoopBlock(MegatronModule):
                 seq_lens=seq_lens)
             if not getattr(self, '_cp_contract_logged', False):
                 self._cp_contract_logged = True
-                print(
-                    f'[inkling2-cp] rank={group.rank()} '
-                    f'position_ids={None if position_ids is None else position_ids.shape[-1]} '
-                    f'hidden={length} total={total} cp={group.size()} '
-                    f'tail_pad={total - document_total}',
-                    flush=True)
+                logger.info(f'[inkling2-cp] rank={group.rank()} '
+                            f'position_ids={None if position_ids is None else position_ids.shape[-1]} '
+                            f'hidden={length} total={total} cp={group.size()} '
+                            f'tail_pad={total - document_total}')
             width = max(self.hf_config.conv_kernel_size, self.hf_config.sconv_kernel_size)
             layout = get_cp_layout(group, length, batch, hidden_states.device, width, packed_seq_params, attention_mask,
-                                   self.config.cp_partition_mode)
+                                   getattr(self.config, 'cp_partition_mode', 'zigzag'))
             # Every local query keeps its global position; the halo carries the convolution history.
             self._last_layout = layout
             common = {
@@ -1266,7 +1268,7 @@ class Inkling2LoopBlock(MegatronModule):
             }
         if (self.training and torch.is_grad_enabled() and getattr(self.hf_config, 'loop_num_passes', 1) > 1
                 and self.config.recompute_granularity != 'full'
-                and not os.environ.get('INKLING2_ALLOW_UNRECOMPUTED_LOOP')):
+                and os.environ.get('INKLING2_ALLOW_UNRECOMPUTED_LOOP') != '1'):
             # Memory guard: the loop re-runs `loop_num_passes - 1` extra layer visits, so keeping
             # every activation alive is what recompute exists to avoid. The un-recomputed path is
             # numerically correct (verified bitwise at 4 layers / 2 passes), so this is about

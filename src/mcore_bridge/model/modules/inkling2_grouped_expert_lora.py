@@ -11,8 +11,13 @@ from dataclasses import dataclass
 
 # --- stacked export / import of expert adapters (fused w13/w2 families) ---
 
-LAYER_MARKER = '.decoder.layers.'
+LAYER_MARKER = '.layers.'
 FAMILIES = ('w13', 'w2')
+# Expert keys must live in the same namespace as the attention adapters written by the base
+# bridge (`base_model.model.model.language_model.layers.{i}...`). Reads accept any prefix
+# (they parse by `LAYER_MARKER`) so adapters written by older builds still load.
+DEFAULT_KEY_PREFIX = 'base_model.model.model.language_model'
+EXPERT_KEY_RE = re.compile(r'\.layers\.(\d+)\.mlp\.experts\.(w13|w2)\.lora_([AB])\.weight$')
 
 PER_EXPERT_PATTERN = re.compile(r'\.mlp\.native\.experts\.linear_fc([12])\.lora_([AB])\.default\.weight(\d+)$')
 
@@ -103,13 +108,13 @@ def scatter_by_global_id(stacked, local_ids, num_experts):
 ATTENTION_TARGETS = ('self_attn.q_proj.linear', 'self_attn.k_proj.linear', 'self_attn.v_proj.linear',
                      'self_attn.relative_position_bias.linear', 'self_attn.o_proj.gate_proj', 'self_attn.o_proj.linear')
 EXPERT_TARGETS = ('mlp.experts.w13', 'mlp.experts.w2')
-ATTENTION_KEY_COUNT = 288  # 24 layers x 6 projections x (A, B)
 EXPERTS_PER_LAYER = 4  # w13.A, w13.B, w2.A, w2.B
 
 
 def expected_key_count(num_layers, expert_lora):
-    """384 with expert LoRA (288 attention + 96 expert), 288 without."""
-    return ATTENTION_KEY_COUNT + (num_layers * EXPERTS_PER_LAYER if expert_lora else 0)
+    """`2 * num_layers * 6` attention keys, plus `4 * num_layers` expert keys when enabled."""
+    attention = num_layers * 2 * len(ATTENTION_TARGETS)
+    return attention + (num_layers * EXPERTS_PER_LAYER if expert_lora else 0)
 
 
 def expected_targets(expert_lora):
@@ -310,12 +315,12 @@ def all_linear_targets():
     return expected_targets(True)
 
 
-def export_keys(layer: int, prefix='language_model'):
+def export_keys(layer: int, prefix=DEFAULT_KEY_PREFIX):
     return {
-        'w13_a': f'{prefix}.decoder.layers.{layer}.mlp.experts.w13.lora_A.weight',
-        'w13_b': f'{prefix}.decoder.layers.{layer}.mlp.experts.w13.lora_B.weight',
-        'w2_a': f'{prefix}.decoder.layers.{layer}.mlp.experts.w2.lora_A.weight',
-        'w2_b': f'{prefix}.decoder.layers.{layer}.mlp.experts.w2.lora_B.weight',
+        'w13_a': f'{prefix}.layers.{layer}.mlp.experts.w13.lora_A.weight',
+        'w13_b': f'{prefix}.layers.{layer}.mlp.experts.w13.lora_B.weight',
+        'w2_a': f'{prefix}.layers.{layer}.mlp.experts.w2.lora_A.weight',
+        'w2_b': f'{prefix}.layers.{layer}.mlp.experts.w2.lora_B.weight',
     }
 
 
@@ -327,7 +332,7 @@ def _interleave_w13(tensor, to_ckpt: bool):
     return tensor.reshape(experts, rows // 2, 2, rank).transpose(1, 2).reshape(experts, rows, rank)
 
 
-def to_hf_state(layers, num_experts, prefix='language_model', permute_w13=True):
+def to_hf_state(layers, num_experts, prefix=DEFAULT_KEY_PREFIX, permute_w13=True):
     """`{layer: ExpertAdapter}` -> `{hf_key: tensor}` (96 keys for 24 layers)."""
     state = {}
     for layer, adapter in sorted(layers.items()):
@@ -341,19 +346,16 @@ def to_hf_state(layers, num_experts, prefix='language_model', permute_w13=True):
     return state
 
 
-def from_hf_state(state, num_experts, prefix='language_model', permute_w13=True):
+def from_hf_state(state, num_experts, prefix=DEFAULT_KEY_PREFIX, permute_w13=True):
     """Inverse of `to_hf_state`; returns `{layer: ExpertAdapter}` and rejects stray keys."""
     layers = {}
     for key, tensor in state.items():
         if '.mlp.experts.' not in key:
             continue
-        if key.split('.')[-1] != 'weight' or 'lora_' not in key:
+        match = EXPERT_KEY_RE.search(key)
+        if match is None:
             raise ValueError(f'unexpected expert adapter key {key}')
-        layer = int(key.split(LAYER_MARKER)[1].split('.')[0])
-        family = key.split('.mlp.experts.')[1].split('.')[0]
-        which = 'a' if '.lora_A.' in key else 'b'
-        if family not in FAMILIES:
-            raise ValueError(f'unknown expert family {family!r} in {key}')
+        layer, family, which = int(match.group(1)), match.group(2), match.group(3).lower()
         slots = layers.setdefault(layer, {})
         slots[f'{family}_{which}'] = tensor
     result = {}
