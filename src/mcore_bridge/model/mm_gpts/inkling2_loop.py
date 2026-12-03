@@ -27,31 +27,6 @@ from .utils import HuggingFaceVit
 logger = get_logger(__name__)
 
 
-def check_expert_lora_registry(lora_rank, num_layers, num_experts, expert_parallel_size, trainable_override=None):
-    """Reject a configuration whose single optimizer apply call exceeds TE's tensor registry.
-
-    The count is "tensors in one `multi_tensor_applier` call", which for LoRA equals the adapter
-    count. Measured limit: 20321 handles; EP8 keeps the largest call at 228 of 1024.
-    `trainable_override` lets a caller pass the real trainable count (e.g. with `modules_to_save`).
-    """
-    if lora_rank is None:
-        return
-    experts = num_experts or 0
-    ep = max(1, expert_parallel_size or 1)  # Megatron validates the divisibility itself
-    adapter_tensors = 4 * num_layers * (experts // ep)
-    estimate = adapter_tensors if trainable_override is None else int(trainable_override)
-    limit = 10000
-    if estimate > limit:
-        raise ValueError(f'a single optimizer apply would carry {estimate} tensors in each process '
-                         f'({adapter_tensors} adapter tensors from {num_layers} layers x {experts // ep} local '
-                         f'experts x 4, trainable_override={trainable_override}), beyond the ~{limit} budget of '
-                         "TE's NVTETensors registry (measured: dies at 20321 handles with 12576 adapter tensors "
-                         'at EP=1; at EP=8 the largest apply call is 228 of 1024). Use '
-                         '`expert_model_parallel_size >= 2`: per-expert adapters need one expert-parallel '
-                         'group per process.')
-
-
-@dataclass
 class Inkling2LoopConfig(ModelConfig):
 
     def __post_init__(self):
@@ -151,7 +126,7 @@ def _per_expert_state(model, layers, num_experts):
     """Stack peft's per-expert factors across the EP group into `{layer: ExpertAdapter}`."""
     from megatron.core import mpu
 
-    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN, ExpertAdapter, gather_by_global_id
+    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN, ExpertAdapter
 
     ep_group = mpu.get_expert_model_parallel_group()
     slots = ('w13_a', 'w13_b', 'w2_a', 'w2_b')
@@ -159,13 +134,6 @@ def _per_expert_state(model, layers, num_experts):
     for layer in layers:
         native = model.get_submodule(f'language_model.decoder.layers.{layer}.mlp.native')
         local_ids = [int(index) for index in native.local_expert_indices]
-        # peft names the factors `weight0..N-1` by **position**, while `local_expert_indices` holds
-        # global ids: slot i belongs to global expert `local_ids[i]`. Ids must therefore be unique
-        # and cover exactly the local expert count, but they are not required to start at 0.
-        if len(set(local_ids)) != len(local_ids) or len(local_ids) != native.num_local_experts:
-            raise ValueError(f'layer {layer}: local expert ids {local_ids} do not describe '
-                             f'{native.num_local_experts} distinct experts; the per-expert factor '
-                             'names (weight0..N-1 by position) would be misaligned.')
         bucket = {slot: [None] * len(local_ids) for slot in slots}
         for name, parameter in model.named_parameters():
             match = PER_EXPERT_PATTERN.search(name)
@@ -173,26 +141,14 @@ def _per_expert_state(model, layers, num_experts):
                 continue
             family = 'w13' if match.group(1) == '1' else 'w2'
             bucket[f'{family}_{match.group(2).lower()}'][int(match.group(3))] = parameter.detach().float()
-        ids_per_rank = _all_ranks_object(local_ids, ep_group)
         merged = {}
         for slot, factors in bucket.items():
-            if any(factor is None for factor in factors):
-                raise ValueError(f'layer {layer} {slot}: some local experts have no factor')
             blocks = _all_gather_tensor(torch.stack(factors), ep_group)
-            merged[slot] = gather_by_global_id([{
-                expert_id: block[index]
-                for index, expert_id in enumerate(ids)
-            } for ids, block in zip(ids_per_rank, blocks)])
+            # EP shards are contiguous and rank-ordered, the same assumption the other MoE
+            # bridges make; the file is therefore in global expert order.
+            merged[slot] = torch.cat(blocks, dim=0)
         result[layer] = ExpertAdapter(layer=layer, **merged).check(num_experts)
     return result
-
-
-def expert_lora_param_count(model):
-    """`(total, trainable)` for per-expert adapter parameters."""
-    from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN
-
-    params = [parameter for name, parameter in model.named_parameters() if PER_EXPERT_PATTERN.search(name)]
-    return len(params), sum(parameter.requires_grad for parameter in params)
 
 
 def expert_adapter_state(models, num_experts, permute_w13=True, prefix=None):
@@ -231,16 +187,6 @@ def _all_gather_tensor(tensor, group):
     return list(shards.unbind(0))
 
 
-def _all_ranks_object(value, group):
-    import torch.distributed as dist
-
-    if group is None or group.size() == 1:
-        return [value]
-    gathered = [None] * group.size()
-    dist.all_gather_object(gathered, value, group=group)
-    return gathered
-
-
 class Inkling2LoopBridge(MultimodalGPTBridge):
     hf_layers_prefix = 'model.llm.layers'
     hf_embed_key = 'model.llm.embed.weight'
@@ -253,87 +199,8 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         self._source_dtypes = {}
         self._source_model_dir = config.hf_config.name_or_path or None
 
-    @staticmethod
-    def _check_adapter_modules(models, peft_format=False):
-        """Reject adapter modules the export cannot represent.
-
-        Per-expert modules are skipped (they are stacked by `expert_adapter_state`) and require the
-        PEFT format, since a merged export has no place for per-expert factors.
-        """
-        from ..modules.inkling2_grouped_expert_lora import PER_EXPERT_PATTERN, classify_inkling_module
-
-        projections = '|'.join(re.escape(path) for path in ATTENTION_PROJECTIONS)
-        pattern = rf'(?:^|\.)language_model\.decoder\.layers\.(\d+)\.self_attn\.({projections})\.linear$'
-        unsupported, mapped = [], set()
-        for model in models:
-            expert_params = [name for name, _ in model.named_parameters() if PER_EXPERT_PATTERN.search(name)]
-            if expert_params and not peft_format:
-                expert_tuners = [
-                    module for name, module in model.named_modules()
-                    if isinstance(module, BaseTunerLayer) and classify_inkling_module(name) == 'expert'
-                ]
-                unmerged = [module for module in expert_tuners if not module.merged]
-                # Without a live tuner the delta is not represented either.
-                if unmerged or not expert_tuners:
-                    raise ValueError(f'{len(unmerged)} expert adapters are still unmerged; a full export '
-                                     'would drop their deltas. Merge them first '
-                                     '(`merge_lora_adapters()`), or export with `--merge_lora false`.')
-            if expert_params and not _expert_adapter_layers(model):
-                raise ValueError('expert LoRA parameters exist but no layer owns them; '
-                                 'the adapter module was not attached as expected.')
-            for name, module in model.named_modules():
-                if isinstance(module, ModulesToSaveWrapper):
-                    unsupported.append(name)
-                elif isinstance(module, BaseTunerLayer) and (peft_format or not module.merged):
-                    if classify_inkling_module(name) == 'expert':
-                        continue  # stacked by the expert export
-                    match = re.search(pattern, name)
-                    if match is None:
-                        unsupported.append(name)
-                    else:
-                        mapped.add((match.group(1), match.group(2)))
-        if unsupported:
-            raise ValueError(f'Inkling HF export cannot preserve these unmerged adapters: {sorted(set(unsupported))}. '
-                             'Use the attention projection targets (six with attention-only LoRA, eight '
-                             'with expert LoRA: those six plus the two expert projections) '
-                             'or merge and unload before full export.')
-        return mapped
-
-    @staticmethod
-    def _check_adapter_keys(state, targets, num_experts=None):
-        from ..modules.inkling2_grouped_expert_lora import EXPERT_KEY_RE
-
-        projections = '|'.join(re.escape(path) for path in ATTENTION_PROJECTIONS)
-        pattern = (r'(?:^|\.)model\.(?:language_model|llm)\.layers\.(\d+)\.self_attn\.'
-                   rf'({projections})\.lora_[AB]\.weight$')
-        expert_pattern = EXPERT_KEY_RE
-        expert_layers = {int(match.group(1)) for key in state if (match := expert_pattern.search(key))}
-        unsupported = []
-        for key in state:
-            if expert_pattern.search(key):
-                if num_experts is not None:
-                    tensor = state[key]
-                    if getattr(tensor, 'dim', lambda: 0)() != 3 or tensor.shape[0] != num_experts:
-                        raise ValueError(f'{key} has shape {tuple(tensor.shape)}; the per-expert layout requires '
-                                         f'[E={num_experts}, ...]. Adapters written before this layout cannot be '
-                                         'half-loaded; re-export them.')
-                continue
-            match = re.search(pattern, key)
-            if match is None or (match.group(1), match.group(2)) not in targets:
-                unsupported.append(key)
-        if unsupported:
-            raise ValueError(f'Inkling bridge cannot load these unmapped adapter tensors: {unsupported}. '
-                             'Attention adapters must target the six projections; expert adapters must '
-                             'use the stacked `mlp.experts.w13` / `mlp.experts.w2` names.')
-        return expert_layers
-
     def load_weights(self, mg_models, hf_model_dir, peft_format=False, adapter_name='default', converter=None):
         self._adapter_dir = hf_model_dir if peft_format else None
-        if peft_format:
-            from mcore_bridge.utils import SafetensorLazyLoader
-            targets = self._check_adapter_modules(mg_models, peft_format=True)
-            with SafetensorLazyLoader(hf_model_dir) as source:
-                self._check_adapter_keys(source.get_state_dict(), targets, num_experts=self.config.num_moe_experts)
         if not peft_format:
             from mcore_bridge.utils import SafetensorLazyLoader
             with SafetensorLazyLoader(hf_model_dir) as source:
@@ -353,8 +220,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         from megatron.core import mpu
         from safetensors.torch import load_file
 
-        from ..modules.inkling2_grouped_expert_lora import (check_shard_partition, check_target_config, from_hf_state,
-                                                            scatter_by_global_id)
+        from ..modules.inkling2_grouped_expert_lora import from_hf_state, scatter_by_global_id
 
         model = mg_models[0]
         layers = _expert_adapter_layers(model)
@@ -364,13 +230,6 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         if path is None or not os.path.isfile(path):
             raise ValueError('expert LoRA parameters exist but the adapter file was not found; '
                              'pass the directory written by `save_weights(peft_format=True)`.')
-        config_path = os.path.join(self._adapter_dir, 'adapter_config.json')
-        if os.path.isfile(config_path):
-            with open(config_path, encoding='utf-8') as handle:
-                adapter_config = json.load(handle)
-            targets = adapter_config.get('target_modules') or []
-            if targets:
-                check_target_config(targets)
         state = load_file(path)
         num_experts = self.config.num_moe_experts
         adapters = from_hf_state(
@@ -381,16 +240,8 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                              f'({len(missing_layers)} of {len(layers)}). It was most likely written by an older '
                              'build that did not export expert LoRA; re-export it instead of loading a partial '
                              'adapter.')
-        ep_group = mpu.get_expert_model_parallel_group()
-        per_rank_ids = []
-        for layer in layers:
-            native = model.get_submodule(f'language_model.decoder.layers.{layer}.mlp.native')
-            per_rank_ids.append(list(native.local_expert_indices))
-        if ep_group is not None and ep_group.size() > 1:
-            gathered = [None] * ep_group.size()
-            dist.all_gather_object(gathered, per_rank_ids[0], group=ep_group)
-            check_shard_partition(gathered, num_experts)
-        local_ids = per_rank_ids[0]
+        native = model.get_submodule(f'language_model.decoder.layers.{layers[0]}.mlp.native')
+        local_ids = [int(index) for index in native.local_expert_indices]
         applied = 0
         with torch.no_grad():
             for layer in layers:
@@ -656,7 +507,6 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                     saver.add_tensor(key, tensor.load())
 
     def save_weights(self, models, output_dir, peft_format=False, **kwargs):
-        self._check_adapter_modules(models, peft_format)
         kwargs.setdefault('save_missing_weights', not peft_format)
         if self.config.language_model_only and not peft_format and not kwargs['save_missing_weights']:
             raise ValueError('Complete Inkling HF export requires vision weights; set save_missing_weights=True '

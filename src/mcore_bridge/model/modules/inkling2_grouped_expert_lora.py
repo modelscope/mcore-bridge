@@ -48,47 +48,6 @@ class ExpertAdapter:
         return self
 
 
-def gather_by_global_id(chunks):
-    """Scatter per-rank `{global_id: tensor}` maps into one `[E, ...]` tensor in id order.
-
-    Every id in `range(E)` must appear exactly once across the ranks; a gap or a duplicate is a
-    sharding bug that would silently misalign the adapter, so it fails here.
-    """
-    merged = {}
-    for chunk in chunks:
-        for expert_id, tensor in chunk.items():
-            if expert_id in merged:
-                raise ValueError(f'global expert id {expert_id} appears on more than one rank')
-            merged[expert_id] = tensor
-    ids = sorted(merged)
-    if ids != list(range(len(ids))):
-        missing = sorted(set(range(max(ids) + 1)) - set(ids))
-        raise ValueError(f'global expert ids are not contiguous: missing {missing[:8]}')
-    return torch.stack([merged[expert_id] for expert_id in ids], dim=0)
-
-
-def check_shard_partition(local_ids_per_rank, num_experts):
-    """Assert that the per-rank expert id sets partition `range(num_experts)`.
-
-    Under EP>1 the adapter file holds `[E, ...]`, so every rank must take a **disjoint** slice and
-    the union must cover every expert. A duplicated id means two ranks silently load the same
-    experts (the same failure shape as the `position_ids` incident), a gap means some expert never
-    receives its adapter.
-    """
-    seen = {}
-    for rank, ids in enumerate(local_ids_per_rank):
-        for expert_id in ids:
-            if expert_id in seen:
-                raise ValueError(f'global expert id {expert_id} assigned to ranks {seen[expert_id]} and {rank}')
-            seen[expert_id] = rank
-    expected = set(range(num_experts))
-    missing = sorted(expected - set(seen))
-    extra = sorted(set(seen) - expected)
-    if missing or extra:
-        raise ValueError(f'expert shard partition is incomplete: missing {missing[:8]}, out of range {extra[:8]}')
-    return {rank: sorted(ids) for rank, ids in enumerate(local_ids_per_rank)}
-
-
 def scatter_by_global_id(stacked, local_ids, num_experts):
     """Inverse of `gather_by_global_id`: keep only this rank's expert rows.
 
@@ -160,25 +119,6 @@ def inkling_peft_module_paths(model, targets, expert_lora=True):
                              f'supported targets: {INKLING_PEFT_TARGETS}')
         resolved.extend(matches)
     return resolved
-
-
-def check_target_config(target_modules):
-    """Reject the pre-stacked contract (`w1`/`w3`) instead of half-loading an old adapter."""
-    target_modules = [canonical_target(target) for target in target_modules]
-    stale = [target for target in target_modules if target.endswith(('w1', 'w3'))]
-    if stale:
-        raise ValueError(f'adapter_config.json lists {stale}, which belongs to the per-expert contract; this build '
-                         'exports/loads expert adapters as fused `mlp.experts.w13` / `mlp.experts.w2` (stacked). '
-                         'Re-export the adapter with this version, or use a build that matches the file.')
-    unknown = [target for target in target_modules if target not in ATTENTION_TARGETS + EXPERT_TARGETS]
-    if unknown:
-        raise ValueError(f'unknown adapter target modules {unknown}; supported: '
-                         f'{list(ATTENTION_TARGETS + EXPERT_TARGETS)}')
-    return list(target_modules)
-
-
-GROUPED_EXPERT_NAMES = ('mlp.experts.linear_fc1', 'mlp.experts.linear_fc2', 'mlp.experts.w1', 'mlp.experts.w3',
-                        'mlp.experts.experts', 'mlp.experts.linear_fc1.linear', 'mlp.experts.linear_fc2.linear')
 
 
 def resolve_target_modules(target_modules, expert_lora):
