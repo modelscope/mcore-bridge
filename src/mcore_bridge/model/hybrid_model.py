@@ -10,10 +10,11 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import split_cp_inputs
+from .gpt_model import PeftHeadShardedStateDictMixin
 from .mtp import get_physical_mtp_depth
 
 
-class HybridModel(McoreHybridModel):
+class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
     """Thin adapter over megatron-core's HybridModel.
 
     Upstream `HybridModel` already covers embedding, the hybrid layer stack, MTP

@@ -13,7 +13,6 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.gpt import GPTModel as McoreGPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import (
@@ -21,6 +20,7 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
 )
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import (MTPLossAutoScaler, MTPLossLoggingHelper,
                                                               tie_word_embeddings_state_dict)
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -53,7 +53,57 @@ class OutputLayerLinear(TELinear):
         return res
 
 
-class GPTModel(McoreGPTModel):
+class PeftHeadShardedStateDictMixin:
+    """``sharded_state_dict`` for a language model whose head may not be a bare ``output_layer.weight``.
+
+    ``LanguageModule.sharded_state_dict`` (and the GPT / Hybrid wrappers above it) indexes that bare
+    key. It is absent for ``task_type == 'embedding'`` (we set ``self.output_layer = None``) and
+    whenever peft wraps the head -- a LoRA-targeted seq_cls score head moves its weight under
+    ``.base_layer``, and a modules_to_save copy under ``.modules_to_save.<adapter>``. Both cases
+    bypass those branches by calling ``MegatronModule`` directly, while preserving the MTP embedding
+    tying behavior from ``LanguageModule``. Shared by ``GPTModel`` and ``HybridModel`` so the fix
+    cannot drift between the two backbones.
+    """
+
+    def sharded_state_dict(
+            self,
+            prefix: str = '',
+            sharded_offsets: tuple = (),
+            metadata: Optional[dict] = None,
+    ) -> ShardedStateDict:
+        output_layer = getattr(self, 'output_layer', None)
+        has_bare_weight = output_layer is not None and 'weight' in dict(
+            output_layer.named_parameters(recurse=False))
+        if has_bare_weight:
+            return super().sharded_state_dict(prefix, sharded_offsets, metadata)
+
+        assert not sharded_offsets, 'Unexpected sharded offsets'
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        kwargs = {'tp_group': self.tp_group, 'dp_cp_group': metadata['dp_cp_group']}
+        # Skip LanguageModule.sharded_state_dict to avoid KeyError on output_layer.weight.
+        sharded_state_dict = MegatronModule.sharded_state_dict(self, prefix, sharded_offsets, metadata)
+
+        # LanguageModule sets this on the bare weight/bias keys it indexes; a peft-wrapped head keeps
+        # the same padding-vs-checkpoint shape rule under its own subkeys (base_layer / modules_to_save).
+        output_layer_prefix = f'{prefix}output_layer.'
+        for key, tensor in sharded_state_dict.items():
+            if key.startswith(output_layer_prefix) and hasattr(tensor, 'allow_shape_mismatch'):
+                tensor.allow_shape_mismatch = True
+
+        # Preserve MTP embedding tying behavior from LanguageModule.
+        if getattr(self, 'mtp_process', False) and not self.pre_process:
+            first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
+            emb_weight = self.embedding.word_embeddings.weight
+            tie_word_embeddings_state_dict(
+                sharded_state_dict,
+                emb_weight,
+                first_stage_word_emb_key,
+                **kwargs,
+            )
+        return sharded_state_dict
+
+
+class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
     config: ModelConfig
     extra_forward_keys = []
 
@@ -683,50 +733,3 @@ class GPTModel(McoreGPTModel):
 
     def get_input_tensor(self):
         return self.decoder.input_tensor
-
-    def sharded_state_dict(
-            self,
-            prefix: str = '',
-            sharded_offsets: tuple = (),
-            metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Override for heads whose weight is not a bare ``output_layer.weight`` parameter.
-
-        ``LanguageModule.sharded_state_dict`` and ``McoreGPTModel.sharded_state_dict``
-        both index that bare key. It is absent for ``task_type == 'embedding'`` (we set
-        ``self.output_layer = None``) and whenever peft wraps the head -- a LoRA-targeted
-        seq_cls score head moves its weight under ``.base_layer``, and a modules_to_save
-        copy under ``.modules_to_save.<adapter>``. Both cases bypass those branches by
-        calling the grandparent (``MegatronModule``) directly, while preserving the
-        MTP embedding tying behavior from ``LanguageModule``.
-        """
-        output_layer = getattr(self, 'output_layer', None)
-        has_bare_weight = output_layer is not None and 'weight' in dict(
-            output_layer.named_parameters(recurse=False))
-        if has_bare_weight:
-            return super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        assert not sharded_offsets, 'Unexpected sharded offsets'
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        kwargs = {'tp_group': self.tp_group, 'dp_cp_group': metadata['dp_cp_group']}
-        # Skip LanguageModule.sharded_state_dict to avoid KeyError on output_layer.weight.
-        sharded_state_dict = super(LanguageModule, self).sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        # LanguageModule sets this on the bare weight/bias keys it indexes; a peft-wrapped head keeps
-        # the same padding-vs-checkpoint shape rule under its own subkeys (base_layer / modules_to_save).
-        output_layer_prefix = f'{prefix}output_layer.'
-        for key, tensor in sharded_state_dict.items():
-            if key.startswith(output_layer_prefix) and hasattr(tensor, 'allow_shape_mismatch'):
-                tensor.allow_shape_mismatch = True
-
-        # Preserve MTP embedding tying behavior from LanguageModule.
-        if getattr(self, 'mtp_process', False) and not self.pre_process:
-            first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
-            emb_weight = self.embedding.word_embeddings.weight
-            tie_word_embeddings_state_dict(
-                sharded_state_dict,
-                emb_weight,
-                first_stage_word_emb_key,
-                **kwargs,
-            )
-        return sharded_state_dict
