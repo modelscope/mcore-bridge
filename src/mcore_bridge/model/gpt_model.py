@@ -690,15 +690,20 @@ class GPTModel(McoreGPTModel):
             sharded_offsets: tuple = (),
             metadata: Optional[dict] = None,
     ) -> ShardedStateDict:
-        """Override to support embedding-task models that have no output_layer.
+        """Override for heads whose weight is not a bare ``output_layer.weight`` parameter.
 
         ``LanguageModule.sharded_state_dict`` and ``McoreGPTModel.sharded_state_dict``
-        both assume an ``output_layer`` exists. For ``task_type == 'embedding'`` we set
-        ``self.output_layer = None``, so we bypass those output_layer-related branches
-        by calling the grandparent (``MegatronModule``) directly, while preserving the
+        both index that bare key. It is absent for ``task_type == 'embedding'`` (we set
+        ``self.output_layer = None``) and whenever peft wraps the head -- a LoRA-targeted
+        seq_cls score head moves its weight under ``.base_layer``, and a modules_to_save
+        copy under ``.modules_to_save.<adapter>``. Both cases bypass those branches by
+        calling the grandparent (``MegatronModule``) directly, while preserving the
         MTP embedding tying behavior from ``LanguageModule``.
         """
-        if getattr(self, 'output_layer', None) is not None:
+        output_layer = getattr(self, 'output_layer', None)
+        has_bare_weight = output_layer is not None and 'weight' in dict(
+            output_layer.named_parameters(recurse=False))
+        if has_bare_weight:
             return super().sharded_state_dict(prefix, sharded_offsets, metadata)
 
         assert not sharded_offsets, 'Unexpected sharded offsets'
