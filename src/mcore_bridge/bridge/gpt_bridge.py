@@ -1973,6 +1973,17 @@ class GPTBridge:
                     hf_lm_head_key = self.hf_score_key
                 if not to_mcore or hf_lm_head_key in hf_state_dict:
                     self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, hf_lm_head_key, to_mcore)
+                elif self.config.task_type == 'seq_cls':
+                    # A causal_lm checkpoint has no score.weight, so this head has no weight source.
+                    # Construction cannot supply one either: ModelConfig.perform_initialization=False
+                    # makes TELinear's condition_init_method replace init_method with a no-op, leaving
+                    # the freshly allocated (non-finite) memory in place. Initialize explicitly, the
+                    # same way an absent MTP block is handled.
+                    head_weight = lm_model.output_layer.weight
+                    if head_weight is not None:
+                        self.config.init_method(head_weight.data)
+                        logger.info(f'{hf_lm_head_key} not found in the checkpoint; '
+                                    'randomly initializing the sequence-classification head.')
             elif to_mcore and lm_model.output_layer.weight is not None:
                 self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, self.hf_embed_key, to_mcore)
         self._set_final_layernorm(lm_model, hf_state_dict, to_mcore)
