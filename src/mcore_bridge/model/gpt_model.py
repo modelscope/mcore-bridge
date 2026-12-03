@@ -712,6 +712,13 @@ class GPTModel(McoreGPTModel):
         # Skip LanguageModule.sharded_state_dict to avoid KeyError on output_layer.weight.
         sharded_state_dict = super(LanguageModule, self).sharded_state_dict(prefix, sharded_offsets, metadata)
 
+        # LanguageModule sets this on the bare weight/bias keys it indexes; a peft-wrapped head keeps
+        # the same padding-vs-checkpoint shape rule under its own subkeys (base_layer / modules_to_save).
+        output_layer_prefix = f'{prefix}output_layer.'
+        for key, tensor in sharded_state_dict.items():
+            if key.startswith(output_layer_prefix) and hasattr(tensor, 'allow_shape_mismatch'):
+                tensor.allow_shape_mismatch = True
+
         # Preserve MTP embedding tying behavior from LanguageModule.
         if getattr(self, 'mtp_process', False) and not self.pre_process:
             first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
