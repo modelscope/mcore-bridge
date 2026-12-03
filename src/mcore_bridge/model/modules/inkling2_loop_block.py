@@ -14,6 +14,8 @@ from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupe
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
                                              sharded_state_dict_default)
 from torch import nn
@@ -964,7 +966,7 @@ def repeat_kv(hidden_states, n_rep):
 class Inkling2LoopLayer(_Inkling2NativeModule):
     """One decoder layer; loop layers additionally accept the messages of the previous pass."""
 
-    def __init__(self, config, layer_number, pg_collection):
+    def __init__(self, config, layer_number, pg_collection=None, vp_stage=None, name=None):
         super().__init__(config)
         text_config = config.hf_config.text_config
         index = layer_number - 1
@@ -1092,24 +1094,31 @@ def _packed_document_layout(packed_seq_params, batch, length, device):
     return documents.to(torch.int32).unsqueeze(0), valid.unsqueeze(0)
 
 
-class Inkling2LoopBlock(MegatronModule):
+def get_layer_spec() -> ModuleSpec:
+    """The block declares its layer once; every physical layer uses the same spec."""
+    return ModuleSpec(module=Inkling2LoopLayer)
+
+
+class Inkling2LoopBlock(TransformerBlock):
 
     def __init__(self,
                  config,
                  spec=None,
+                 post_layer_norm=True,
                  pre_process=True,
                  post_process=True,
                  pg_collection=None,
                  vp_stage=None,
+                 name=None,
                  **kwargs):
-        super().__init__(config)
+        if spec is None:
+            spec = TransformerBlockSubmodules(layer_specs=[get_layer_spec()] * config.num_layers)
+        # The base builds `self.layers` from the spec, owns `input_tensor`, `pg_collection`
+        # and the pipeline bookkeeping; only the looped forward stays ours.
+        super().__init__(config, spec, post_layer_norm, pre_process, post_process, pg_collection, vp_stage, name)
         _patch_bounded_fused_adam()
         self.hf_config = deepcopy(config.hf_config.text_config)
         self.hf_config._attn_implementation = 'eager'
-        self.input_tensor = None
-        self.pg_collection = pg_collection
-        self.layers = nn.ModuleList(
-            [Inkling2LoopLayer(config, index + 1, pg_collection) for index in range(config.num_layers)])
         if config.context_parallel_size > 1:
             from .inkling2_cp import prepare_cp_layer
 
@@ -1119,9 +1128,6 @@ class Inkling2LoopBlock(MegatronModule):
         self.final_layernorm = Inkling2RMSNorm(config.hidden_size, self.hf_config.rms_norm_eps, config)
         self.final_input = Inkling2BlockAttentionResidual(config)
         self.message_input = Inkling2MessageAttentionResidual(config)
-
-    def set_input_tensor(self, input_tensor):
-        self.input_tensor = input_tensor
 
     def _run_layer(self, layer, hidden_states, block_states, messages, common_kwargs):
         if os.environ.get('INKLING2_AUDIT_RECOMPUTE') == '1':

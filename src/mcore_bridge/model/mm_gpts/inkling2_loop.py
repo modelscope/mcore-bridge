@@ -102,9 +102,9 @@ class Inkling2LoopLoader(ModelLoader):
     transformer_block = Inkling2LoopBlock
 
     def get_transformer_layer_spec(self, vp_stage=None):
-        # `Inkling2LoopBlock` builds its own looped layer list; a spec would describe
-        # `num_layers` distinct layers, which cannot express "layers 6-17 run 3 times".
-        return TransformerBlockSubmodules(layer_specs=[])
+        # Every physical layer is the same module; the loop lives in the block's forward.
+        from ..modules.inkling2_loop_block import get_layer_spec
+        return TransformerBlockSubmodules(layer_specs=[get_layer_spec() for _ in range(self.config.num_layers)])
 
     def get_mtp_block_spec(self, transformer_layer_spec, vp_stage=None):
         return None
