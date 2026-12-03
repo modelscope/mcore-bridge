@@ -9,12 +9,6 @@ import torch
 import torch.nn as nn
 from dataclasses import dataclass
 
-
-def per_layer_tensor_count(num_experts: int) -> int:
-    """fc1 + fc2 = `2 * E + 2`; 24 layers x 128 experts = 6192 tensors."""
-    return 2 * (num_experts + 1)
-
-
 # --- stacked export / import of expert adapters (fused w13/w2 families) ---
 
 LAYER_MARKER = '.decoder.layers.'
@@ -47,40 +41,6 @@ class ExpertAdapter:
         if self.w13_a.shape[1] != self.w13_b.shape[-1] or self.w2_b.shape[-1] != self.w2_a.shape[1]:
             raise ValueError(f'layer {self.layer}: rank mismatch between outer and inner factors')
         return self
-
-
-def collect_per_expert_adapters(named_parameters, local_expert_ids_by_layer, num_experts, prefix='language_model'):
-    """Gather peft's per-expert factors into `{layer: ExpertAdapter}`.
-
-    `local_expert_ids_by_layer[layer]` lists the global ids in local order (slot i is `weight{i}`).
-    """
-    buckets = {}
-    for name, tensor in named_parameters:
-        match = PER_EXPERT_PATTERN.search(name)
-        if match is None:
-            continue
-        layer = int(name.split('.decoder.layers.')[1].split('.')[0])
-        family = 'w13' if match.group(1) == '1' else 'w2'
-        which = match.group(2).lower()
-        slot = f'{family}_{which}'
-        local_index = int(match.group(3))
-        buckets.setdefault(layer, {}).setdefault(slot, {})[local_index] = tensor.detach().float()
-    result = {}
-    for layer, slots in buckets.items():
-        local_ids = list(local_expert_ids_by_layer[layer])
-        if set(slots) != {'w13_a', 'w13_b', 'w2_a', 'w2_b'}:
-            raise ValueError(f'layer {layer}: incomplete per-expert adapter, found {sorted(slots)}')
-        merged = {}
-        for slot, by_index in slots.items():
-            if sorted(by_index) != list(range(len(local_ids))):
-                raise ValueError(f'layer {layer} {slot}: expected local experts 0..{len(local_ids) - 1}, '
-                                 f'got {sorted(by_index)[:4]}')
-            merged[slot] = gather_by_global_id([{
-                expert_id: by_index[index]
-                for index, expert_id in enumerate(local_ids)
-            }])
-        result[layer] = ExpertAdapter(layer=layer, **merged).check(num_experts)
-    return result
 
 
 def gather_by_global_id(chunks):
@@ -359,20 +319,29 @@ def export_keys(layer: int, prefix='language_model'):
     }
 
 
-def to_hf_state(layers, num_experts, prefix='language_model'):
+def _interleave_w13(tensor, to_ckpt: bool):
+    """mcore `[gate; up]` blocks <-> checkpoint's interleaved `[g0, u0, g1, u1, ...]` rows."""
+    experts, rows, rank = tensor.shape
+    if to_ckpt:
+        return tensor.reshape(experts, 2, rows // 2, rank).transpose(1, 2).reshape(experts, rows, rank)
+    return tensor.reshape(experts, rows // 2, 2, rank).transpose(1, 2).reshape(experts, rows, rank)
+
+
+def to_hf_state(layers, num_experts, prefix='language_model', permute_w13=True):
     """`{layer: ExpertAdapter}` -> `{hf_key: tensor}` (96 keys for 24 layers)."""
     state = {}
     for layer, adapter in sorted(layers.items()):
         adapter.check(num_experts)
         keys = export_keys(layer, prefix)
         state[keys['w13_a']] = adapter.w13_a.clone()
-        state[keys['w13_b']] = adapter.w13_b.clone()
+        w13_b = adapter.w13_b.clone()
+        state[keys['w13_b']] = _interleave_w13(w13_b, True) if permute_w13 else w13_b
         state[keys['w2_a']] = adapter.w2_a.clone()
         state[keys['w2_b']] = adapter.w2_b.clone()
     return state
 
 
-def from_hf_state(state, num_experts, prefix='language_model'):
+def from_hf_state(state, num_experts, prefix='language_model', permute_w13=True):
     """Inverse of `to_hf_state`; returns `{layer: ExpertAdapter}` and rejects stray keys."""
     layers = {}
     for key, tensor in state.items():
@@ -392,7 +361,11 @@ def from_hf_state(state, num_experts, prefix='language_model'):
         missing = {'w13_a', 'w13_b', 'w2_a', 'w2_b'} - set(slots)
         if missing:
             raise ValueError(f'layer {layer} is missing expert adapter tensors: {sorted(missing)}')
+        w13_b = slots['w13_b']
         result[layer] = ExpertAdapter(
-            layer=layer, w13_a=slots['w13_a'], w13_b=slots['w13_b'], w2_a=slots['w2_a'],
+            layer=layer,
+            w13_a=slots['w13_a'],
+            w13_b=_interleave_w13(w13_b, False) if permute_w13 else w13_b,
+            w2_a=slots['w2_a'],
             w2_b=slots['w2_b']).check(num_experts)
     return result

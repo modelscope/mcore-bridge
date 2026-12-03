@@ -35,10 +35,7 @@ def check_expert_lora_registry(lora_rank, num_layers, num_experts, expert_parall
     if lora_rank is None:
         return
     experts = num_experts or 0
-    ep = max(1, expert_parallel_size or 1)
-    if experts % ep:
-        raise ValueError(f'num_moe_experts={experts} must be divisible by '
-                         f'expert_model_parallel_size={ep}.')
+    ep = max(1, expert_parallel_size or 1)  # Megatron validates the divisibility itself
     adapter_tensors = 4 * num_layers * (experts // ep)
     estimate = adapter_tensors if trainable_override is None else int(trainable_override)
     limit = 10000
@@ -88,12 +85,11 @@ class Inkling2LoopConfig(ModelConfig):
             raise ValueError('Inkling-2-Mini requires FP32 routing and its custom grouped-expert activation.')
         if self.moe_token_dispatcher_type != 'alltoall' or self.moe_enable_deepep:
             raise ValueError('Inkling-2-Mini supports the native alltoall dispatcher without shared experts.')
-        if self.moe_permute_fusion and not os.environ.get('INKLING2_ALLOW_PERMUTE_FUSION'):
+        if self.moe_permute_fusion:
             # Fusion changes token order, so expert outputs are no longer accumulated in expert
             # order; the release on-device path does the ordered FP32 reduction.
             raise ValueError('Inkling-2-Mini ordered FP32 expert accumulation requires '
-                             'moe_permute_fusion=False; set INKLING2_ALLOW_PERMUTE_FUSION=1 only to '
-                             'measure its effect.')
+                             'moe_permute_fusion=False.')
         if self.moe_expert_capacity_factor is not None:
             raise ValueError('Inkling-2-Mini does not support dropping tokens.')
         if self.recompute_granularity == 'selective' and set(self.recompute_modules) - {'moe', 'moe_act'}:
@@ -129,6 +125,8 @@ class Inkling2LoopLoader(ModelLoader):
     transformer_block = Inkling2LoopBlock
 
     def get_transformer_layer_spec(self, vp_stage=None):
+        # `Inkling2LoopBlock` builds its own looped layer list; a spec would describe
+        # `num_layers` distinct layers, which cannot express "layers 6-17 run 3 times".
         return TransformerBlockSubmodules(layer_specs=[])
 
     def get_mtp_block_spec(self, transformer_layer_spec, vp_stage=None):
@@ -195,7 +193,7 @@ def expert_lora_param_count(model):
     return len(params), sum(parameter.requires_grad for parameter in params)
 
 
-def expert_adapter_state(models, num_experts):
+def expert_adapter_state(models, num_experts, permute_w13=True):
     """Return the stacked `[E, ...]` expert adapter state, gathered over the EP group.
 
     All ranks must call this. Factors are stacked locally then exchanged one tensor per slot
@@ -207,7 +205,8 @@ def expert_adapter_state(models, num_experts):
     layers = _expert_adapter_layers(model)
     if not layers:
         return {}
-    state = to_hf_state(_per_expert_state(model, layers, num_experts), num_experts, prefix='language_model')
+    state = to_hf_state(
+        _per_expert_state(model, layers, num_experts), num_experts, prefix='language_model', permute_w13=permute_w13)
     return check_export_dtype(state, torch.float32)
 
 
@@ -224,9 +223,9 @@ def _all_gather_tensor(tensor, group):
 
     if group is None or group.size() == 1:
         return [tensor]
-    gathered = [torch.empty_like(tensor) for _ in range(group.size())]
-    dist.all_gather(gathered, tensor.contiguous(), group=group)
-    return gathered
+    shards = tensor.new_empty((group.size(), ) + tuple(tensor.shape))
+    dist.all_gather_into_tensor(shards, tensor.contiguous(), group=group)
+    return list(shards.unbind(0))
 
 
 def _all_ranks_object(value, group):
@@ -266,9 +265,16 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         for model in models:
             expert_params = [name for name, _ in model.named_parameters() if PER_EXPERT_PATTERN.search(name)]
             if expert_params and not peft_format:
-                raise ValueError('Inkling cannot merge expert LoRA into base weights (found '
-                                 f'{len(expert_params)} per-expert adapter tensors). Export with '
-                                 '`--merge_lora false`.')
+                expert_tuners = [
+                    module for name, module in model.named_modules()
+                    if isinstance(module, BaseTunerLayer) and classify_inkling_module(name) == 'expert'
+                ]
+                unmerged = [module for module in expert_tuners if not module.merged]
+                # Without a live tuner the delta is not represented either.
+                if unmerged or not expert_tuners:
+                    raise ValueError(f'{len(unmerged)} expert adapters are still unmerged; a full export '
+                                     'would drop their deltas. Merge them first '
+                                     '(`merge_lora_adapters()`), or export with `--merge_lora false`.')
             if expert_params and not _expert_adapter_layers(model):
                 raise ValueError('expert LoRA parameters exist but no layer owns them; '
                                  'the adapter module was not attached as expected.')
@@ -361,13 +367,10 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
             targets = adapter_config.get('target_modules') or []
             if targets:
                 check_target_config(targets)
-            layout = adapter_config.get('experts_layout')
-            if layout not in (None, 'per_expert'):
-                raise ValueError(f"adapter_config.json declares experts_layout={layout!r}; this build only "
-                                 'loads per-expert expert adapters. Re-export the adapter.')
         state = load_file(path)
         num_experts = self.config.num_moe_experts
-        adapters = from_hf_state(state, num_experts, prefix='language_model')
+        adapters = from_hf_state(
+            state, num_experts, prefix='language_model', permute_w13=not self._source_native_format)
         missing_layers = sorted(set(layers) - set(adapters))
         if missing_layers:
             raise ValueError(f'the adapter file has no expert tensors for layers {missing_layers[:4]} '
@@ -546,6 +549,8 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
 
         for target, source, native_source in names:
             linear = getattr(experts, target)
+            # A merged export still walks the peft wrapper; its base layer owns `weight{i}`.
+            linear = linear.get_base_layer() if hasattr(linear, 'get_base_layer') else linear
             if to_mcore:
                 source_key = native_source if self._source_native_format else source
                 first_expert = self.ep_rank * local_count
@@ -654,7 +659,8 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                              'or pass the source HF directory when language_model_only=True.')
         super().save_weights(models, output_dir, peft_format=peft_format, **kwargs)
         if peft_format:
-            expert_state = expert_adapter_state(models, self.config.num_moe_experts)
+            expert_state = expert_adapter_state(
+                models, self.config.num_moe_experts, permute_w13=not self._source_native_format)
             if expert_state and is_master():
                 from safetensors.torch import load_file, save_file
                 path = os.path.join(output_dir, 'adapter_model.safetensors')
@@ -674,59 +680,24 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                     # peft records the module paths it was given; the loader validates canonical
                     # names, so the two must not disagree.
                     adapter_config['target_modules'] = sorted(expected_targets(bool(expert_state)))
-                    adapter_config['experts_layout'] = 'per_expert'
-                    adapter_config['inkling_expert_lora_format_version'] = 2
                     with open(config_path, 'w', encoding='utf-8') as handle:
                         json.dump(adapter_config, handle, indent=2)
                 print(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert', flush=True)
         if peft_format or not is_master():
             return
-        source_precision = os.path.join(self._source_model_dir, 'hf_quant_config.json')
-        if not os.path.isfile(source_precision):
-            return
-        with open(source_precision, encoding='utf-8') as f:
-            precision = json.load(f)
-        index_path = os.path.join(output_dir, 'model.safetensors.index.json')
-        if os.path.isfile(index_path):
-            with open(index_path, encoding='utf-8') as f:
-                filenames = set(json.load(f)['weight_map'].values())
-        else:
-            filenames = {'model.safetensors'}
-        dtypes = {}
-        dtype_names = {'BF16': 'bfloat16', 'F32': 'float32'}
-        for filename in filenames:
-            with safe_open(os.path.join(output_dir, filename), framework='pt') as handle:
-                for key in handle.keys():
-                    dtypes[key] = dtype_names[handle.get_slice(key).get_dtype()]
-        moved = defaultdict(list)
-        for group in precision['model']['parameter_groups']:
-            kept = []
-            for key in group['tensors']:
-                if any(
-                        key.endswith(f'.experts.{weight}{suffix}') for weight in ('w13_weight', 'w2_weight')
-                        for suffix in ('_scale', '_amax', '_outer_scale_denominator')):
-                    continue
-                if key not in dtypes:
-                    raise ValueError(f'Inkling HF export lost a tensor referenced by precision metadata: {key}')
-                if group['output_dtype'] == dtypes[key]:
-                    kept.append(key)
-                else:
-                    moved[dtypes[key]].append(key)
-            group['tensors'] = kept
-        for dtype, keys in moved.items():
-            precision['model']['parameter_groups'].append({
-                'compute_dtype': dtype,
-                'output_dtype': dtype,
-                'required_activation_quantization': None,
-                'weight_block_shape': [],
-                'weight_transform': 'cast',
-                'tensors': sorted(keys),
-            })
-        precision['model']['parameter_groups'] = [
-            group for group in precision['model']['parameter_groups'] if group['tensors']
-        ]
-        with open(os.path.join(output_dir, 'hf_quant_config.json'), 'w', encoding='utf-8') as f:
-            json.dump(precision, f, indent=2)
+        # The export writes the dequantized dense weights, so a copied quantization
+        # description would advertise a format the tensors no longer have.
+        for name in ('hf_quant_config.json', ):
+            stale = os.path.join(output_dir, name)
+            if os.path.isfile(stale):
+                os.remove(stale)
+        config_path = os.path.join(output_dir, 'config.json')
+        if os.path.isfile(config_path):
+            with open(config_path, encoding='utf-8') as f:
+                config = json.load(f)
+            if config.pop('quantization_config', None) is not None:
+                with open(config_path, 'w', encoding='utf-8') as f:
+                    json.dump(config, f, indent=2)
 
 
 class Inkling2LoopVit(HuggingFaceVit):
