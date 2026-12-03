@@ -95,6 +95,7 @@ class MultimodalGPTModel(MegatronModule):
         labels: torch.Tensor = None,
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
+        loss_mask: torch.Tensor = None,
         # Same knob as GPTModel.forward. Left to **kwargs it would be routed into
         # extra_block_kwargs and silently dropped, so a TP caller asking for gathered logits would
         # get the local vocab shard back.
@@ -134,6 +135,7 @@ class MultimodalGPTModel(MegatronModule):
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
             runtime_gather_output=runtime_gather_output,
+            loss_mask=loss_mask,
             extra_block_kwargs=kwargs,
         )
 
