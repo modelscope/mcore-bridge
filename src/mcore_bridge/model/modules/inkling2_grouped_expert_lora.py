@@ -257,10 +257,10 @@ def all_linear_targets():
 
 def export_keys(layer: int, prefix=DEFAULT_KEY_PREFIX):
     return {
-        'w13_a': f'{prefix}.layers.{layer}.mlp.experts.w13.lora_A.weight',
-        'w13_b': f'{prefix}.layers.{layer}.mlp.experts.w13.lora_B.weight',
-        'w2_a': f'{prefix}.layers.{layer}.mlp.experts.w2.lora_A.weight',
-        'w2_b': f'{prefix}.layers.{layer}.mlp.experts.w2.lora_B.weight',
+        'w13_a': f'{prefix}.layers.{layer}.mlp.experts.w13_weight.lora_A.weight',
+        'w13_b': f'{prefix}.layers.{layer}.mlp.experts.w13_weight.lora_B.weight',
+        'w2_a': f'{prefix}.layers.{layer}.mlp.experts.w2_weight.lora_A.weight',
+        'w2_b': f'{prefix}.layers.{layer}.mlp.experts.w2_weight.lora_B.weight',
     }
 
 
