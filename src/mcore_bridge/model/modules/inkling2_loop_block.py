@@ -15,7 +15,7 @@ from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.transformer_block import TransformerBlock
+from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
                                              sharded_state_dict_default)
 from torch import nn
@@ -822,7 +822,7 @@ class Inkling2CoreAttention(_Inkling2NativeModule):
             # reference path produces the same bits for them.
             return self._materialized_attention(query, key, value, rel_logits, sink, layout)
         try:
-            from .inkling2_rounded_sink_attention import rounded_sink_attention
+            from .kernels.inkling2_rounded_sink_attention import rounded_sink_attention
         except ImportError:
             logger.warning_once('the rounded-sink attention kernel is unavailable; falling back to '
                                 'the materialized reference path (slow).')
@@ -1093,6 +1093,8 @@ class Inkling2LoopBlock(TransformerBlock):
         super().__init__(config, spec, post_layer_norm, pre_process, post_process, pg_collection, vp_stage, name)
         _patch_bounded_fused_adam()
         self.hf_config = deepcopy(config.hf_config.text_config)
+        # Our attention never goes through transformers' dispatch; pinning eager keeps any HF
+        # helper that reads this flag off the sdpa/flash paths.
         self.hf_config._attn_implementation = 'eager'
         if config.context_parallel_size > 1:
             from .inkling2_cp import prepare_cp_layer
@@ -1162,12 +1164,9 @@ class Inkling2LoopBlock(TransformerBlock):
             cu = getattr(packed_seq_params, 'cu_seqlens_q', None)
             padded = getattr(packed_seq_params, 'cu_seqlens_q_padded', None)
             seq_lens = getattr(packed_seq_params, 'seq_lens', None)
-            # Contract: the embedding patch is the *single* owner of the CP split. `position_ids` is
-            # the global sequence, `input_ids`/`decoder_input` are already local, and the block only
-            # asserts. Splitting here as well silently produces `local/cp` tokens (see review 3.1).
-            # `total` is the *physical* global length owned by this call. Every other source is a
-            # check, not a candidate: taking a `max` would let a wrong source (say local
-            # `position_ids`) silently win.
+            # The embedding patch owns the CP split: `position_ids` is global, the hidden states
+            # are already local, and here we only assert the contract. `total` is derived from the
+            # local length alone; every other source is a check, never a candidate.
             total = length * group.size()
             from .inkling2_cp import check_cp_length_sources
 
