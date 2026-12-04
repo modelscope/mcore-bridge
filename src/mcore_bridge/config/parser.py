@@ -431,7 +431,7 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         if use_mcore_gdn:
             res['experimental_attention_variant'] = 'gated_delta_net'
         res.setdefault('linear_attention_freq', 4)
-    elif hf_model_type == 'qwen4_exp':
+    elif hf_model_type in {'qwen4_exp', 'qwen4_moe'}:
         use_mcore_gdn = get_env_args('USE_MCORE_GDN', bool, True)
         res['layernorm_zero_centered_gamma'] = True
         res['attention_output_gate'] = True
@@ -462,7 +462,7 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         ]
         _missing = [k for k in _required if res.get(k) is None]
         if _missing:
-            raise ValueError(f'qwen4_exp config is missing required fields: {_missing}. '
+            raise ValueError(f'{hf_model_type} config is missing required fields: {_missing}. '
                              'They must be provided by the model config.json.')
     elif hf_model_type == 'inkling2_loop':
         text_config = hf_config.text_config

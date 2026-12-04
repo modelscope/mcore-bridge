@@ -23,7 +23,7 @@ if use_mcore_gdn:
     register_model(
         ModelMeta(
             ModelType.qwen4_exp,
-            ['qwen4_exp'],
+            ['qwen4_exp', 'qwen4_moe'],
             bridge_cls=Qwen4ExpMMBridge,
             visual_cls=Qwen3_5Vit,
             loader=Qwen4ExpMMLoader,
