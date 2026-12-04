@@ -652,6 +652,6 @@ register_model(
         loader=Inkling2LoopLoader,
         config_cls=Inkling2LoopConfig,
         mtp_depth_field=None,
-        lora_exclude_modules=('sink_proj', 'sconv', 'message_gate', '.mlp.gate', 'shared_experts'),
+        lora_exclude_modules=('sink_proj', 'sconv', 'message_gate', '.mlp.gate'),
         lora_extra_modules=('mlp.experts.w13', 'mlp.experts.w2'),
     ))
