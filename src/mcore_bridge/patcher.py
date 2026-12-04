@@ -1,5 +1,6 @@
 import inspect
 import sys
+from dataclasses import replace
 from typing import List, Optional, Tuple
 
 import peft
@@ -105,9 +106,14 @@ def _patch_peft_ModulesToSaveWrapper():
                         assert not (output_extra_state and output_extra_state.data
                                     ), f'Expected output layer extra state to be empty, got: {output_extra_state}'
                 # fix error
-                if f'{prefix}modules_to_save.default.weight' in sharded_state_dict:
-                    sharded_state_dict[f'{prefix}weight'] = sharded_state_dict[
-                        f'{prefix}modules_to_save.default.weight']
+                peft_weight_key = f'{prefix}modules_to_save.default.weight'
+                if peft_weight_key in sharded_state_dict:
+                    # The trained copy is also reachable under the base key (a base-format checkpoint
+                    # loads into it). This must be a copy with its own key: the same ShardedTensor under
+                    # two dict keys is counted twice by validate_sharding_integrity and fails the save
+                    # ("Invalid access pattern ... tensor([[2]])").
+                    sharded_state_dict[f'{prefix}weight'] = replace(
+                        sharded_state_dict[peft_weight_key], key=f'{prefix}weight')
             return sharded_state_dict
 
     peft_module.ModulesToSaveWrapper = ModulesToSaveWrapper
