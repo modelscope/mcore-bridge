@@ -15,7 +15,7 @@ from megatron.core.transformer.multi_token_prediction import get_mtp_num_layers_
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
 from torch import nn
-from typing import TYPE_CHECKING, List, Optional, Type, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Type, Union
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.config import ModelConfig
@@ -49,6 +49,10 @@ class ModelMeta:
     is_multimodal: bool = False
     loader: Optional[Type['ModelLoader']] = None
     config_cls: Type[ModelConfig] = ModelConfig
+    # `all-linear` never adapts a module whose path contains one of these fragments.
+    lora_exclude_modules: Tuple[str, ...] = ()
+    # Extra (non-module) parameter targets that `all-linear` adds on the Megatron backend.
+    lora_extra_modules: Tuple[str, ...] = ()
     mtp_prefix: Optional[str] = None
     # Most HF checkpoints declare MTP depth here; Qwen models override it.
     # Dotted paths are accepted for composite configs.
