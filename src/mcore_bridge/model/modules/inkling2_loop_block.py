@@ -1182,8 +1182,9 @@ class Inkling2LoopBlock(TransformerBlock):
                             f'hidden={length} total={total} cp={group.size()} '
                             f'tail_pad={total - document_total}')
             width = max(self.hf_config.conv_kernel_size, self.hf_config.sconv_kernel_size)
+            # The shard layout is fixed by the checkpoint (zigzag); it is not a user knob.
             layout = get_cp_layout(group, length, batch, hidden_states.device, width, packed_seq_params, attention_mask,
-                                   getattr(self.config, 'cp_partition_mode', 'zigzag'))
+                                   'zigzag')
             common = {
                 'position_ids': layout.local_index.unsqueeze(0).expand(batch, -1),
                 'layout': layout,

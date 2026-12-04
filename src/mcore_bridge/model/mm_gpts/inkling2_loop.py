@@ -543,11 +543,12 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                 if os.path.isfile(config_path):
                     with open(config_path, encoding='utf-8') as handle:
                         adapter_config = json.load(handle)
-                    from ..modules.inkling2_grouped_expert_lora import expected_targets
+                    from ..modules.inkling2_grouped_expert_lora import ATTENTION_TARGETS, EXPERT_TARGETS
 
                     # peft records the module paths it was given; the loader validates canonical
                     # names, so the two must not disagree.
-                    adapter_config['target_modules'] = sorted(expected_targets(bool(expert_state)))
+                    adapter_config['target_modules'] = sorted(ATTENTION_TARGETS
+                                                              + (EXPERT_TARGETS if expert_state else ()))
                     with open(config_path, 'w', encoding='utf-8') as handle:
                         json.dump(adapter_config, handle, indent=2)
                 logger.info(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert')
@@ -651,4 +652,6 @@ register_model(
         loader=Inkling2LoopLoader,
         config_cls=Inkling2LoopConfig,
         mtp_depth_field=None,
+        lora_exclude_modules=('sink_proj', 'sconv', 'message_gate', '.mlp.gate', 'shared_experts'),
+        lora_extra_modules=('mlp.experts.w13', 'mlp.experts.w2'),
     ))
