@@ -946,7 +946,6 @@ class Inkling2LoopLayer(_Inkling2NativeModule):
         self.layer_number = layer_number
         self.attention_type = ('sliding_attention'
                                if text_config.layer_types[index] == 'hybrid_sliding' else 'full_attention')
-        text_config = config.hf_config.text_config
         self.is_loop_layer = text_config.loop_layer_index_start <= index < text_config.loop_layer_index_end
         self.is_block_boundary = index % text_config.n_layers_per_attn_res_block == 0
         hidden_size, eps = text_config.hidden_size, text_config.rms_norm_eps
@@ -1185,8 +1184,6 @@ class Inkling2LoopBlock(TransformerBlock):
             width = max(self.hf_config.conv_kernel_size, self.hf_config.sconv_kernel_size)
             layout = get_cp_layout(group, length, batch, hidden_states.device, width, packed_seq_params, attention_mask,
                                    getattr(self.config, 'cp_partition_mode', 'zigzag'))
-            # Every local query keeps its global position; the halo carries the convolution history.
-            self._last_layout = layout
             common = {
                 'position_ids': layout.local_index.unsqueeze(0).expand(batch, -1),
                 'layout': layout,

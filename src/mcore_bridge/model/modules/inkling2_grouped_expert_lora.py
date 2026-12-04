@@ -259,11 +259,6 @@ def check_export_dtype(state, dtype):
     return state
 
 
-def all_linear_targets():
-    """Export-side target families: six attention projections plus the two expert ones."""
-    return expected_targets(True)
-
-
 def export_keys(layer: int, prefix=DEFAULT_KEY_PREFIX):
     return {
         'w13_a': f'{prefix}.layers.{layer}.mlp.experts.w13_weight.lora_A.weight',
