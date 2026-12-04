@@ -1,9 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
-import os
 import torch
 import torch.nn.functional as F
-import warnings
 from copy import deepcopy
 from functools import partial
 from megatron.core import mpu
@@ -14,7 +12,7 @@ from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupe
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
                                              sharded_state_dict_default)
@@ -60,7 +58,7 @@ def require_mark_keep_in_fp32():
     try:
         from megatron.core.transformer.module import mark_keep_in_fp32
     except ImportError as error:
-        raise ImportError('Inkling-2-Mini requires Megatron mark_keep_in_fp32.') from error
+        raise ImportError('Inkling-2-Mini requires megatron-core>=0.20 (no `mark_keep_in_fp32` before it).') from error
     return mark_keep_in_fp32
 
 
@@ -1227,6 +1225,10 @@ class Inkling2LoopBlock(TransformerBlock):
                 'conv_mask': valid,
                 'seq_idx': conv_seq_idx,
             }
+        if (self.training and torch.is_grad_enabled() and getattr(self.hf_config, 'loop_num_passes', 1) > 1
+                and self.config.recompute_granularity != 'full'):
+            logger.warning_once('loop_num_passes > 1 without recompute keeps every activation alive; '
+                                'expect much higher memory.')
         block_states = hidden_states.new_zeros(batch, length, 0, self.config.hidden_size)
 
         def visit(index, hidden, blocks, messages=None):

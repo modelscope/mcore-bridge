@@ -3,10 +3,8 @@
 peft wraps `linear_fc1`/`linear_fc2` per expert; export stacks the local factors into
 `[E, r, H]` / `[E, 2I, r]` / `[E, r, I]` / `[E, H, r]` per layer (96 keys for 24 layers).
 """
-import math
 import re
 import torch
-import torch.nn as nn
 from dataclasses import dataclass
 
 # --- stacked export / import of expert adapters (fused w13/w2 families) ---
@@ -17,7 +15,18 @@ FAMILIES = ('w13', 'w2')
 # bridge (`base_model.model.model.language_model.layers.{i}...`). Reads accept any prefix
 # (they parse by `LAYER_MARKER`) so adapters written by older builds still load.
 DEFAULT_KEY_PREFIX = 'base_model.model.model.language_model'
-EXPERT_KEY_RE = re.compile(r'\.layers\.(\d+)\.mlp\.experts\.(w13|w2)\.lora_([AB])\.weight$')
+EXPERT_KEY_RE = re.compile(r'\.layers\.(\d+)\.mlp\.experts\.(w13|w2)_weight\.lora_([AB])\.weight$')
+
+# Per-expert / grouped spellings that must be rejected: Inkling adapters use the fused
+# `mlp.experts.w13` / `w2` contract (one tensor with an expert dimension).
+GROUPED_EXPERT_NAMES = (
+    'mlp.experts.linear_fc1',
+    'mlp.experts.linear_fc2',
+    'mlp.native.experts.linear_fc1',
+    'mlp.native.experts.linear_fc2',
+    'mlp.experts.w1',
+    'mlp.experts.w3',
+)
 
 PER_EXPERT_PATTERN = re.compile(r'\.mlp\.native\.experts\.linear_fc([12])\.lora_([AB])\.default\.weight(\d+)$')
 

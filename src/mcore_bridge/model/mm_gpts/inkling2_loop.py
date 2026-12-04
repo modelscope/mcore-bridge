@@ -1,15 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import json
 import os
-import re
 import torch
-from collections import defaultdict
-from dataclasses import dataclass
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from peft.tuners.tuners_utils import BaseTunerLayer
-from peft.utils.other import ModulesToSaveWrapper
 from safetensors import safe_open
-from typing import Optional
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import ModelConfig
@@ -216,8 +211,6 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
 
     def _load_expert_adapter(self, mg_models):
         """Read the stacked expert keys and copy each rank's own experts into its parameters."""
-        import torch.distributed as dist
-        from megatron.core import mpu
         from safetensors.torch import load_file
 
         from ..modules.inkling2_grouped_expert_lora import from_hf_state, scatter_by_global_id
@@ -232,8 +225,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                              'pass the directory written by `save_weights(peft_format=True)`.')
         state = load_file(path)
         num_experts = self.config.num_moe_experts
-        adapters = from_hf_state(
-            state, num_experts, prefix='language_model', permute_w13=not self._source_native_format)
+        adapters = from_hf_state(state, num_experts, permute_w13=not self._source_native_format)
         missing_layers = sorted(set(layers) - set(adapters))
         if missing_layers:
             raise ValueError(f'the adapter file has no expert tensors for layers {missing_layers[:4]} '
@@ -400,7 +392,11 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         names = (('linear_fc1', 'mlp.experts.w13_weight', 'mlp.experts.gate_up_proj'),
                  ('linear_fc2', 'mlp.experts.w2_weight', 'mlp.experts.down_proj'))
         result = {}
-        from transformers.core_model_loading import Inkling2LoopDequantizeExperts
+        try:
+            from transformers.core_model_loading import Inkling2LoopDequantizeExperts
+        except ImportError as error:
+            raise ImportError('Inkling expert dequantization needs transformers>=5.24 (the release that ships '
+                              '`Inkling2LoopDequantizeExperts`).') from error
 
         for target, source, native_source in names:
             linear = getattr(experts, target)
@@ -507,6 +503,14 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                     saver.add_tensor(key, tensor.load())
 
     def save_weights(self, models, output_dir, peft_format=False, **kwargs):
+        if not peft_format:
+            unmerged = [
+                name for model in models for name, module in model.named_modules()
+                if isinstance(module, BaseTunerLayer) and not module.merged
+            ]
+            if unmerged:
+                raise ValueError(f'a full export would drop {len(unmerged)} unmerged adapters '
+                                 f'(e.g. {unmerged[:2]}); merge them or use peft_format=True.')
         kwargs.setdefault('save_missing_weights', not peft_format)
         if self.config.language_model_only and not peft_format and not kwargs['save_missing_weights']:
             raise ValueError('Complete Inkling HF export requires vision weights; set save_missing_weights=True '
@@ -573,7 +577,10 @@ class Inkling2LoopVit(HuggingFaceVit):
         self.hf_config.vision_config._attn_implementation = self.config.vit_attn_impl or 'eager'
 
     def prepare_model(self, hf_config):
-        from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
+        try:
+            from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
+        except ImportError as error:
+            raise ImportError('Inkling-2-Mini needs transformers>=5.24 for `models.inkling2`.') from error
 
         self.vision_tower = Inkling2VisionModel._from_config(hf_config.vision_config)
         mark_keep_in_fp32 = require_mark_keep_in_fp32()
