@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Test tiering, mirroring ms-swift and twinkle: unmarked runs on CPU, ``accel(n)`` needs n
-accelerators (skip when fewer), ``slow`` is daily-only (``pytest -m "not slow"`` on a PR).
-
-The GPU contract of each file is declared here once instead of per case: the numerical-contract
-suites spawn their own ranks inside one visible device set, so ``accel(1)`` means "needs a GPU",
-and the two-device CP suite asks for two. Files carrying their own ``skipif`` guards keep them;
-the markers only add the tier and the capability gate.
-"""
+"""Test tiering: unmarked runs on CPU, ``accel(n)`` needs n accelerators (skip when fewer),
+``slow`` is daily-only (``pytest -m "not slow"`` on a PR)."""
 import ctypes
 import importlib.util
 import os
@@ -15,16 +9,9 @@ import pytest
 
 
 def _preload_pip_cudnn():
-    """Pin cuDNN symbol resolution to the pip wheel before Transformer Engine loads.
+    """Load the pip cuDNN main library and all sublibraries RTLD_GLOBAL before TE loads.
 
-    On boxes carrying BOTH a system cuDNN (/usr/lib, e.g. 9.14) and torch's pip nvidia-cudnn
-    (e.g. 9.19), TE's DT_NEEDED libcudnn.so.9 maps the system main library alongside the pip
-    one (same SONAME, two objects). cuDNN then lazily dlopens its sublibraries across the two
-    installations and a 9.14 main + 9.19 sublibrary mix dies with
-    CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED inside fused attention -- but only once some earlier
-    test has imported the cudnn frontend, so it surfaces as order-dependent suite pollution.
-    Loading the pip main + every sublibrary RTLD_GLOBAL first makes all later resolutions reuse
-    one consistent family. No-op where the pip wheel is absent.
+    Prevents mixing system and pip cuDNN installations (same SONAME); no-op without the pip wheel.
     """
     spec = importlib.util.find_spec('nvidia.cudnn')
     if spec is None or not spec.submodule_search_locations:

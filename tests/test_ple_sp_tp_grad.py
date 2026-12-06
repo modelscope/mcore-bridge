@@ -1,21 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GPU regression test: PLE parameter grads under sequence parallel must not be scaled by TP.
-
-PLE's SP forward gathers the full sequence, runs ``compute`` and scatters the additive
-output back to the local shard, so every TP rank already produces the complete
-full-sequence gradient for the replicated key_proj/value_proj/norm_*/conv1d parameters.
-The finalizer must therefore sync them with ``average_gradients_across_tp_domain`` (AVG);
-the old ``sequence_parallel`` flag (SUM) multiplied them by tp_size (issue #233).
-
-The test drives the real ``Qwen4ExpTextPLELayer.forward`` on real NCCL TP ranks, pushes
-the grads through the real ``finalize_model_grads``, and compares against the same
-layer's full-sequence ``_forward_impl`` (the TP=1, SP=off reference). A negative control
-restores the old flag and must reproduce the tp_size amplification.
-
-The second test covers LoRA adapters wrapped around the same projections (a pure-LoRA
-setup with frozen base weights): they inherit the base's AVG sync through
-``tuners/lora.py``, so their grads must stay at 1x as well.
-"""
+"""PLE's replicated projection/norm/conv grads are already complete on every TP rank under SP,
+so the finalizer must sync them with ``average_gradients_across_tp_domain`` (AVG), never SUM."""
 import itertools
 import os
 import types
@@ -86,7 +71,7 @@ def _layer(config, tp_rank, device):
         table = 0.5 * torch.randn(total, emb.weight.shape[-1], generator=torch.Generator(device='cpu').manual_seed(99))
         per = emb.num_embeddings_per_partition
         emb.weight.copy_(table[tp_rank * per:(tp_rank + 1) * per].to(emb.weight.dtype))
-        emb.weight.requires_grad_(False)  # the n-gram table is frozen (issue #233 setup)
+        emb.weight.requires_grad_(False)  # the n-gram table is frozen
     return layer
 
 

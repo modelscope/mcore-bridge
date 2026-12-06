@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GPU regression test: PLE under context parallelism must match cp=1 in forward and backward.
-
-PLE gathers the CP shards, runs a causal conv over the full sequence and splits the output back
-to the local shard, so the gradient of a token near a shard boundary is partly produced on another
-CP rank. The test drives the real ``Qwen4ExpTextPLELayer.forward`` on real NCCL ranks and compares
-the local input gradient against a cp=1 run of the same layer. A negative control switches the CP
-gather back to a local-slice backward (the ``reconstruct_tensor_cp`` semantics) and must fail.
-"""
+"""PLE under CP must match cp=1 in forward and backward: the causal conv spans shard boundaries,
+so a token's gradient is partly produced on another CP rank."""
 import itertools
 import os
 

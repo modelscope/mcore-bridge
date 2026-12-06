@@ -362,10 +362,8 @@ def test_tp2_fp32_parameter_gradients_match_hf(monkeypatch):
         count = labels.numel()
         expected = _hf_logits(hf, head, tokens)
         actual = wrapped(tokens, positions, mask, runtime_gather_output=True)
-        # Forward sanity check ahead of the gradient comparison below. 3e-4 is what every other
-        # fp32 mcore-vs-HF logits assertion in these tests uses: the gap is cross-implementation
-        # (fla/TE kernels vs HF), not a TP=2 error -- test_glm5_tp2_sequence_parallel_forward_parity
-        # measures the same quantity at the same TP and passes at 3e-4.
+        # 3e-4 matches the other fp32 mcore-vs-HF logits assertions: the gap is cross-implementation
+        # (fla/TE kernels vs HF), not a TP=2 error.
         torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
         torch.nn.functional.cross_entropy(expected.flatten(0, 1), labels.flatten()).backward()
         torch.nn.functional.cross_entropy(actual.flatten(0, 1), labels.flatten(), reduction='sum').backward()
@@ -387,10 +385,8 @@ def test_tp2_fp32_parameter_gradients_match_hf(monkeypatch):
         for key, expected_grad in expected_grads.items():
             reference = expected_grad.float().cpu()
             observed = actual_grads[key].float().cpu()
-            # 3e-4, matching the fp32 mcore-vs-HF logits assertions elsewhere in these tests. The
-            # residual is cross-implementation (fla/TE kernels vs HF), not tensor-parallel: the same
-            # comparison run at tp=1 leaves 23 of 72 parameters outside 1e-5 with a worst max_abs of
-            # 1.2e-4 -- the same floor tp=2 shows -- so 1e-5 was unreachable at any TP.
+            # 3e-4 matches the fp32 mcore-vs-HF assertions elsewhere: the residual is
+            # cross-implementation (fla/TE kernels vs HF), not tensor-parallel.
             if not torch.allclose(observed, reference, rtol=3e-4, atol=3e-4):
                 difference = (observed - reference).norm().item()
                 failures.append({

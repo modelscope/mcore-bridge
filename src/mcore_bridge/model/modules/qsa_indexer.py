@@ -5,9 +5,8 @@ import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn
 
-# Byte budget for the transient score tile in packed and unpacked selection: the (token, block)
-# scoring is chunked over queries to avoid OOM from the full [T, n_heads, NB] fp32 tensor.
-# Tests monkeypatch this to compare one chunk (un-chunked reference) vs many chunks.
+# Byte budget for the transient score tile: scoring is chunked over queries to avoid OOM.
+# Tests monkeypatch this to compare chunked vs un-chunked selection.
 _QSA_INDEX_SCORE_CHUNK_BYTES = 1024 * 1024 * 1024
 
 
@@ -34,15 +33,9 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def _materialize_rope(freqs: torch.Tensor, seq_len: int, dtype: torch.dtype, mscale: float):
-    """Materialize batch-aware RoPE cos/sin from mcore rotary angles.
-
-    ``[s, freq_b, 1, rot] -> [freq_b, s, rot]``. mcore stores angles rather than
-    cos/sin, so they are materialized the way ``_patch_apply_rotary_pos_emb``
-    does, keeping the indexer's RoPE identical to the attention's.
-
-    Keeping ``freq_b`` as its own dim is what makes MRoPE correct: its positions
-    differ per sample, so flattening here would fold batch into the rotary
-    feature dim and make ``rot`` come out as ``b * rot``.
+    """Materialize batch-aware RoPE cos/sin from mcore rotary angles: [s, freq_b, 1, rot] ->
+    [freq_b, s, rot], matching ``_patch_apply_rotary_pos_emb``. Keeping ``freq_b`` as its own
+    dim is what makes MRoPE correct (per-sample positions); flattening would fold batch into rot.
     """
     f = freqs[:seq_len].squeeze(2).permute(1, 0, 2)
     cos = (torch.cos(f) * mscale).to(dtype)
@@ -95,32 +88,10 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
 class QSAIndexer(nn.Module):
     """QSA block selection: score compressed key blocks, keep the top-k per query.
 
-    refer: transformers ``Qwen4ExpTextQSAIndexer``. That reference packs scoring and
-    mask construction into one ``forward`` with a per-query Python loop; here the
-    scoring is factored out so the two output encodings provably agree.
-
-    Two layers, not four peers::
-
-        _score_and_topk_blocks(hidden, freqs)      the actual selection
-          |                                        -> (top_blocks, keep, n_blocks)
-          +-- selection_as_mask(...)               encode as [b, 1, s, s] bool
-          +-- selection_as_token_indices(...)      encode as [b, s, K] int64
-
-        select_token_indices_thd(...)              SEPARATE implementation for thd;
-                                                   does NOT reuse the scorer
-
-    Both encoders expand the same blocks to tokens and append the query's own
-    partial-block tail, so they select an identical key set -- only the wire format
-    differs. Which one the layer asks for (``qwen4_exp.py:_qsa_select``)::
-
-        sbhd, CP==1        -> selection_as_mask           -> TE `arbitrary` mask
-        thd or CP>1        -> selection_as_token_indices  -> triton sparse kernel
-        thd                -> select_token_indices_thd    -> triton sparse kernel
-
-    thd needs its own path because the causal prefix is per-document (``cu_seqlens``)
-    rather than ``(arange(s) + 1) // R``, and because TE rejects an ``arbitrary``
-    mask once ``qkv_format == 'thd'``. Indices also scale as O(s*K) instead of the
-    mask's O(s^2), which is what makes very long sequences feasible.
+    ``_score_and_topk_blocks`` is shared by ``selection_as_mask`` ([b,1,s,s] bool) and
+    ``selection_as_token_indices`` ([b,s,K] int64) so both encodings select the same key set.
+    ``select_token_indices_thd`` is a separate thd implementation (per-document causal prefix;
+    TE rejects arbitrary masks under thd). Dispatch: sbhd+CP==1 -> mask; thd or CP>1 -> indices.
     """
 
     def __init__(self, config, tp_group=None):
@@ -202,9 +173,8 @@ class QSAIndexer(nn.Module):
         raw_keys = token_k.view(s, b, self.index_kv_heads, self.index_head_dim).permute(1, 0, 2, 3).squeeze(2)
         q = self.q_layernorm(q)
 
-        # ---- materialize cos/sin from mcore freqs ----
-        # freqs is [s, freq_b, 1, rot]; mrope makes dim 1 the real batch
-        # (rope_utils.py:344), and _materialize_rope keeps it so it broadcasts.
+        # materialize cos/sin from mcore freqs [s, freq_b, 1, rot]; mrope makes dim 1 the real
+        # batch, kept so it broadcasts.
         mscale = self.config.attention_scaling
         cos, sin = _materialize_rope(freqs, s, q.dtype, mscale)
         rot = cos.shape[-1]
@@ -278,9 +248,8 @@ class QSAIndexer(nn.Module):
         pos = torch.arange(s, device=device)
         tail = (pos[None, :] >= (n_blocks * R)[:, None]) & (pos[None, :] <= pos[:, None])
         allowed |= tail[None]
-        # causal safety net (the block expansion never crosses it, but keep the
-        # invariant explicit so a future layout change fails loudly instead of
-        # silently attending to the future)
+        # causal safety net: block expansion never crosses it, but keep the invariant explicit
+        # so a future layout change fails loudly instead of attending to the future
         allowed &= (pos[None, :] <= pos[:, None])[None]
         return ~allowed.unsqueeze(1)  # True == masked out
 
@@ -328,32 +297,20 @@ class QSAIndexer(nn.Module):
                                  freqs: torch.Tensor,
                                  cu_seqlens: torch.Tensor,
                                  force_materialize: bool = False) -> torch.Tensor:
-        """QSA selection for packed (thd) inputs, indices in pack space.
-
-        A standalone implementation: it does *not* call
-        ``_score_and_topk_blocks``, because under packing the causal prefix is
-        per-document (derived from ``cu_seqlens``) rather than a single
-        ``(arange(s) + 1) // R``, and the batch dim is already flattened into ``T``.
+        """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
+        prefix is per-document (from ``cu_seqlens``) and the batch dim is flattened into ``T``.
 
         Args:
             hidden_tok: ``[T, h]`` packed tokens (the dummy batch dim squeezed out).
             freqs: rotary angles ``[T, ...]``; each row already encodes that token's
-                *in-document* position (mcore builds them from per-doc position ids
-                under padding_free), so they are reused as-is here.
-            cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``,
-                ``cu[-1] == T``).
+                in-document position, so they are reused as-is.
+            cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
 
         Returns:
-            ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1``
-            unused; every index stays inside its query's document and causal
-            prefix. ``None`` when selection is a no-op for every document, in which
-            case TE's packed causal kernel reproduces the selection exactly --
-            unless ``force_materialize`` is set, which builds the (select-all)
-            indices anyway. Callers pass that when the TE packed fallback is not
-            usable, i.e. thd under context parallelism: TE restricts thd+all_gather
-            to FusedAttention/FlashAttention-v3, and on sm100 neither is available
-            (FA3 is sm90-only), so the no-op must stay on the CP-aware sparse
-            kernel instead of degrading to a TE dense path that has no backend.
+            ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1`` unused; every
+            index stays inside its query's document and causal prefix. ``None`` when selection
+            is a no-op for every document, unless ``force_materialize`` is set (thd under CP,
+            where TE's packed fallback has no usable backend on sm100).
         """
         T, _ = hidden_tok.shape
         R = self.compress_ratio
@@ -376,10 +333,8 @@ class QSAIndexer(nn.Module):
         raw_keys = token_k.view(T, self.index_kv_heads, self.index_head_dim).squeeze(1)  # [T, d]
         q = self.q_layernorm(q)
 
-        # ---- rope on q at its own (in-doc) position ----
-        # Deliberately not _materialize_rope: thd has no batch dim to preserve
-        # (samples are already flattened into T), so the trailing dims are folded
-        # into rot here instead of being kept separate.
+        # rope on q at its in-doc position; not _materialize_rope: thd has no batch dim,
+        # so trailing dims fold into rot here.
         mscale = self.config.attention_scaling
         f = freqs.reshape(freqs.shape[0], -1)[:T]
         cos = (torch.cos(f) * mscale).to(q.dtype)

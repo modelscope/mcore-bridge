@@ -1,17 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Runtime contracts for the upstream-MTP adaptation layer.
-
-Builds a tiny dense GPT with MTP through the normal mcore-bridge loader and
-locks the behaviours that regress silently: per-depth loss/gradient under
-independent and repeated weights, packed sequences at depth>=2, ``-100``
-masking, precomputed (multimodal) decoder inputs, extras delivery through
-recompute, and the checkpoint protocols for padding masks / dict RoPE.
-
-Inputs follow the model contract ``[B, S]`` and ``S`` is much larger than the
-prediction depth -- with ``S <= depth`` the rolled loss mask goes all-zero and
-deeper heads produce no loss/gradient while a weak ``any(grad)`` assertion
-would still pass.
-"""
+"""Inputs follow the [B, S] model contract and S must far exceed the prediction depth:
+with S <= depth the rolled loss mask goes all-zero and deeper heads produce no loss."""
 import os
 import uuid
 from contextlib import contextmanager
@@ -32,9 +21,8 @@ VOCAB = 128
 HIDDEN = 64
 B, S = 2, 16  # S >> max depth (2) so every depth keeps valid tokens after rolling
 
-# A forward pass makes Megatron's attention-backend selection export these
-# globally; snapshot/restore them so this file does not leak backend state
-# into other test files run in the same process.
+# Snapshot/restore the NVTE backend env vars a forward pass exports globally, so this file
+# does not leak backend state into other test files in the same process.
 _NVTE_ENV = ('NVTE_FLASH_ATTN', 'NVTE_FUSED_ATTN', 'NVTE_UNFUSED_ATTN')
 
 
@@ -84,10 +72,8 @@ def _reset_mtp_tracker():
 
 
 def _tracked_mtp_losses():
-    """Per-depth MTP losses accumulated by the loss helpers during forward.
-    The tracker key moved across versions: ``values`` (<=0.18),
-    ``loss_values`` (0.19), ``loss_sums`` (dev -- already normalized unless
-    calculate_per_token_loss, in which case divide by num_tokens)."""
+    """Per-depth MTP losses from the tracker; ``loss_sums`` is already normalized unless
+    calculate_per_token_loss, in which case divide by num_tokens."""
     tracker = MTPLossLoggingHelper.tracker
     values = tracker.get('values')
     if values is None:
@@ -209,8 +195,7 @@ def test_mtp_repeated_forward_backward_per_depth():
 
 
 def test_mtp_full_recompute_per_depth():
-    """Full recompute must exercise the bridge checkpoint path without
-    changing the math (0.18.x padding_mask threading)."""
+    """Full recompute must exercise the bridge checkpoint path without changing the math."""
     with _parallel_context():
         ids, pos = _inputs()
         labels = ids.clone()
@@ -297,9 +282,8 @@ def _fake_rope_layer(pos_type):
 
 
 def test_shift_rope_packed_single_step_contract():
-    """Packed rope composes depth single-step rolls from the ORIGINAL
-    block-entry position_ids; packed MRoPE must shift the table; non-packed
-    rolls the original table by the cumulative depth."""
+    """Packed rope composes depth single-step rolls from the ORIGINAL block-entry position_ids;
+    packed MRoPE shifts the table; non-packed rolls the original table by the cumulative depth."""
     with _parallel_context():
         S = 16
         table = torch.arange(S * 4, device='cuda', dtype=torch.float32).reshape(S, 4)
@@ -331,9 +315,8 @@ def test_shift_rope_packed_single_step_contract():
 
 
 def test_precomputed_embedding_skips_vocab_lookup():
-    """With a precomputed (multimodal) decoder_input the vocab lookup must be
-    skipped entirely -- negative placeholder ids must not reach nn.Embedding
-    and the embedding weight must receive no grad."""
+    """With a precomputed decoder_input the vocab lookup must be skipped: negative placeholder
+    ids must not reach nn.Embedding and the embedding weight must receive no grad."""
     with _parallel_context():
         model = _build(depth=2, bf16=True, hidden=128, heads=2)
         model.train()
@@ -362,10 +345,8 @@ def test_precomputed_embedding_skips_vocab_lookup():
 
 @pytest.mark.parametrize('recompute', [False, True])
 def test_bridge_extras_reach_inner_layer(recompute):
-    """Keys no upstream forward signature accepts (gemma4 shared_kv_states /
-    per_layer_inputs) must be injected into the inner TransformerLayer -- under
-    eager AND under full recompute (the checkpoint closure must restore the
-    per-microbatch extras during backward)."""
+    """Keys no upstream forward signature accepts (gemma4 shared_kv_states / per_layer_inputs)
+    must reach the inner TransformerLayer under eager AND full recompute."""
     with _parallel_context():
         model = _build(depth=1, recompute=recompute, bf16=True, hidden=128, heads=2)
         model.train()
@@ -393,8 +374,7 @@ def test_bridge_extras_reach_inner_layer(recompute):
             rotary_pos_emb=None,
             shared_kv_states=sentinel)
         out.float().mean().backward()
-        # Eager sees the original object; the recompute replay sees the
-        # STAGED DETACHED COPY that CheckpointFunction.detach_variable made
+        # Eager sees the original object; the recompute replay sees the staged detached copy
         # (equal values, different identity).
         got = [c for c in captured if c.get('shared_kv_states') is sentinel]
         got_by_value = [
@@ -410,9 +390,8 @@ def test_bridge_extras_reach_inner_layer(recompute):
 
 
 def test_padding_mask_survives_full_recompute():
-    """On versions whose `_checkpointed_forward` lacks the padding_mask
-    parameter (0.18.x) the bridge-owned checkpoint path must deliver the ROLLED
-    padding mask to the inner layer during forward AND recompute."""
+    """The bridge-owned checkpoint path must deliver the ROLLED padding mask to the inner
+    layer during forward AND recompute."""
     from mcore_bridge.model.mtp import get_mtp_capabilities
     with _parallel_context():
         model = _build(depth=1, recompute=True)
@@ -453,9 +432,8 @@ def _detach_heads_supported():
 
 
 def test_mtp_detach_heads_precomputed():
-    """Precomputed decoder input + mtp_detach_heads -- the embedding stub must
-    return a real Tensor and the REPLACED precomputed value must honor the
-    detach flag, while the hidden-state path keeps training."""
+    """Precomputed decoder input + mtp_detach_heads: the replaced precomputed value must honor
+    the detach flag while the hidden-state path keeps training."""
     if not _detach_heads_supported():
         pytest.skip('mtp_detach_heads requires MCore 0.19+/dev')
     with _parallel_context():
@@ -482,9 +460,8 @@ def test_mtp_detach_heads_precomputed():
 
 
 def test_differentiable_extras_recompute_graph_boundary():
-    """A NON-LEAF differentiable extra shared by multiple depths must be staged
-    as a checkpoint input, not closure-captured -- closure capture drags the
-    producer graph through recompute-in-backward and frees it twice."""
+    """A NON-LEAF differentiable extra shared by multiple depths must be staged as a checkpoint
+    input, not closure-captured, or the producer graph is freed twice under recompute."""
     with _parallel_context():
 
         def run(recompute):
@@ -528,9 +505,8 @@ def test_differentiable_extras_recompute_graph_boundary():
 
 
 def test_dict_rope_checkpoint_protocol():
-    """A dict rotary_pos_emb must never reach save_for_backward positionally;
-    the bridge checkpoint flattens the dict's tensors into staged inputs,
-    recomputes exactly once in backward, and preserves the math."""
+    """A dict rotary_pos_emb must never reach save_for_backward positionally; the checkpoint
+    flattens its tensors into staged inputs, recomputes once, and preserves the math."""
     with _parallel_context():
         model = _build(depth=1, recompute=True)
         layer = model.mtp.layers[0]

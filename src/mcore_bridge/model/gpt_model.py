@@ -56,13 +56,9 @@ class OutputLayerLinear(TELinear):
 class PeftHeadShardedStateDictMixin:
     """``sharded_state_dict`` for a language model whose head may not be a bare ``output_layer.weight``.
 
-    ``LanguageModule.sharded_state_dict`` (and the GPT / Hybrid wrappers above it) indexes that bare
-    key. It is absent for ``task_type == 'embedding'`` (we set ``self.output_layer = None``) and
-    whenever peft wraps the head -- a LoRA-targeted seq_cls score head moves its weight under
-    ``.base_layer``, and a modules_to_save copy under ``.modules_to_save.<adapter>``. Both cases
-    bypass those branches by calling ``MegatronModule`` directly, while preserving the MTP embedding
-    tying behavior from ``LanguageModule``. Shared by ``GPTModel`` and ``HybridModel`` so the fix
-    cannot drift between the two backbones.
+    For ``task_type == 'embedding'`` or a peft-wrapped head the bare key is absent; call
+    ``MegatronModule`` directly while preserving ``LanguageModule``'s MTP embedding tying.
+    Shared by ``GPTModel`` and ``HybridModel``.
     """
 
     def sharded_state_dict(
@@ -126,12 +122,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             config.cache_mla_latents = False
             config.rotary_scaling_factor = 40
             self._init_mla_softmax_scale(config)
-        # Only causal_lm / generative_reranker tie their LM head to the vocab embedding. A seq_cls head is a
-        # distinct [num_labels, hidden] classifier (built below) that is NEVER tied -- if the tie flag stays
-        # True for a tied base checkpoint, super().__init__ registers the vocab embedding as
-        # output_layer.weight and the forward feeds [vocab, hidden] into the [num_labels, hidden] head, so
-        # every score is garbage/inf (and the bridge load would reshape [vocab,hidden]->[num_labels,hidden]
-        # and crash). Force the tie off for seq_cls so the head keeps its own initialized weight.
+        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
+        # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
         _share_embed_output = not config.untie_embeddings_and_output_weights and config.task_type != 'seq_cls'
         super().__init__(
             config,
@@ -170,13 +162,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 parallel_mode='duplicated',
                 skip_weight_param_allocation=False,
             )
-            # mcore-bridge builds with perform_initialization=False (every weight is normally loaded straight
-            # from the HF checkpoint), so this freshly allocated head is UNINITIALIZED memory. A causal_lm
-            # base checkpoint has no score.weight, so the bridge load leaves it untouched and its garbage
-            # (~1e38) flows straight into the scores -> inf/nan loss. Initialize it here with config.init_method
-            # (the same normal init mcore would apply), mirroring transformers randomly initializing
-            # *ForSequenceClassification.score when built from a causal_lm base. When the checkpoint DOES
-            # carry score.weight, the bridge load below overwrites this.
+            # Built with perform_initialization=False, so initialize the fresh score head here
+            # (config.init_method); the bridge load overwrites this when score.weight is present.
             if config.init_method is not None and self.output_layer.weight is not None:
                 with torch.no_grad():
                     config.init_method(self.output_layer.weight)
@@ -205,10 +192,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
     def _freeze_mtp(self):
         """Drop the MTP layers out of the optimizer while keeping them loadable and exportable.
 
-        ``self.mtp`` owns only the MTP-specific parameters -- enorm / hnorm / eh_proj / the inner
-        transformer layer / final_layernorm. The embedding and the output layer it reads are the
-        main model's, reached through the ``embedding=`` argument and
-        ``shared_embedding_or_output_weight()``, so nothing shared is frozen here.
+        Only MTP-specific parameters are frozen; the embedding and output layer belong to the
+        main model and are not touched.
         """
         frozen = 0
         for param in self.mtp.parameters():
@@ -259,9 +244,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         if self.config.is_multimodal and self.config.mtp_num_layers and decoder_input is None:
             input_tensor = self.get_input_tensor()
             input_tensor, mtp_decoder_input = input_tensor.chunk(2, dim=0)
-            # Pipeline communication carries a single tensor, so models whose backbone keeps
-            # multiple hidden streams pad the H-wide embedding to the n*H transport width.
-            # The padding is transport-only and must not enter the MTP projection.
+            # Pipeline transport carries one tensor: pad the H-wide embedding to n*H. The padding
+            # is transport-only and must not enter the MTP projection.
             if mtp_decoder_input.shape[-1] != self.config.hidden_size:
                 mtp_decoder_input = mtp_decoder_input[..., :self.config.hidden_size].contiguous()
             self.set_input_tensor(input_tensor)
@@ -281,9 +265,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         else:
             sequence_len_offset = None
 
-        # Wrap decoder_input to allow the decoder (TransformerBlock) to delete the
-        # reference held by this caller function, enabling early garbage collection for
-        # inference. Skip wrapping if decoder_input is logged after decoder completion.
+        # Wrap decoder_input so the decoder can drop this caller's reference for early GC;
+        # skip wrapping when decoder_input is logged after decoder completion.
         if in_inference_mode and not has_config_logger_enabled(self.config):
             decoder_input = WrappedTensor(decoder_input)
 
@@ -359,12 +342,9 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         Args:
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
-            mtp_labels: Targets for the Multi-Token Prediction heads only, in the same
-                already-shifted layout as ``labels`` (``target[i]`` is the token predicted at
-                position ``i``). Exists so a caller that computes its main loss outside the model
-                -- every RL trainer, which needs per-token log-probs and therefore passes
-                ``labels=None`` -- can still train the MTP heads. Ignored when ``labels`` is given,
-                since the MTP heads then already have their targets.
+            mtp_labels: Targets for the MTP heads only, same already-shifted layout as ``labels``.
+                Lets callers that compute the main loss outside the model (RL, ``labels=None``)
+                train the MTP heads. Ignored when ``labels`` is given.
         """
         if self.config.position_embedding_type == 'mrope' and position_ids.ndim == 2:  # qwen3_asr
             position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
@@ -396,12 +376,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         if full_attention_mask is not None:
             assert packed_seq_params is None
             padding_mask = full_attention_mask.all(dim=(1, 2))
-            # The dense mask arrives ALREADY CP-sharded: the data pipeline (twinkle
-            # InputProcessor.split_cp, 33cfa33e) cuts it with the same zigzag on the query and key
-            # axis as input_ids, so padding_mask derived from it is CP-local too. Re-splitting it
-            # here (the dd87143-era cut, added when the pipeline still delivered a full mask) is a
-            # DOUBLE split: it halves an already-local sequence and crashes whenever the local
-            # length is not itself divisible by 2*cp (e.g. full 44 -> local 22 -> view [2,4,5]).
+            # The dense mask arrives already CP-sharded by the data pipeline (same zigzag as
+            # input_ids); splitting it again here would double-split the local sequence and crash.
             tp_size = self.config.tensor_model_parallel_size
             if self.config.sequence_parallel and tp_size > 1:
                 assert padding_mask.shape[1] % tp_size == 0, f'padding_mask.shape: {padding_mask.shape}'
@@ -511,9 +487,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 # fwd: identity; bwd: all-reduce (sums grad across TP ranks)
                 hidden_states_parallel = copy_to_tensor_model_parallel_region(hidden_states)
 
-            # Select weight rows for target tokens; mask zeros out remote tokens.
-            # weight[indices] maintains autograd to weight; mask keeps hidden_states_parallel
-            # in the graph even when both tokens are remote (prevents backward deadlock).
+            # weight[indices] keeps autograd to weight; the mask keeps hidden_states_parallel in
+            # the graph even for all-remote tokens (prevents backward deadlock).
             selected_weight = weight[self._reranker_local_indices] * self._reranker_mask  # [2, h]
             logits = F.linear(hidden_states_parallel, selected_weight)  # [s, b, 2]
 
@@ -553,9 +528,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         """
         if not self.post_process:
             if self.config.is_multimodal and self.config.mtp_num_layers:
-                # Pipeline P2P sends one tensor. Hyper-connection backbones can expose n*H
-                # hidden states while the embedding retained for MTP is only H wide, so pad
-                # the embedding for transport and slice it back in _preprocess on the next stage.
+                # Pipeline P2P sends one tensor: pad the H-wide MTP embedding to the n*H transport
+                # width; _preprocess slices it back on the next stage.
                 hidden_width = hidden_states.shape[-1]
                 decoder_width = decoder_input.shape[-1]
                 assert decoder_width <= hidden_width, (
@@ -580,11 +554,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        # The MTP heads take their targets from ``labels`` when the main loss is computed here
-        # (SFT), and from ``mtp_labels`` when it is not (RL). Reading only ``labels``, as this did
-        # before, meant an RL trainer -- which computes the policy loss from logits and so passes
-        # ``labels=None`` -- built, loaded, exported and weight-synced MTP layers that never
-        # received a single gradient, with no error and no mtp_loss in the logs to show it.
+        # MTP targets come from ``labels`` when the main loss is computed here (SFT), else from
+        # ``mtp_labels`` (RL computes the policy loss outside and passes ``labels=None``).
         mtp_targets = labels if labels is not None else mtp_labels
         if self.mtp_process and mtp_targets is not None and not in_inference_mode:
             # Extract bridge-specific params from extra_block_kwargs before
@@ -682,18 +653,16 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 hidden_states = hidden_states[-1:, :, :]
             else:
                 if self.output_layer.sequence_parallel:
-                    # Perform the sequence parallel gather here instead of after the output layer
-                    # because we need to slice the last token logits from the full view of the
-                    # packed logits across all requests.
+                    # Gather here (not after the output layer) so last-token logits are sliced
+                    # from the full packed view across all requests.
                     # TODO(ksanthanam): Make the equivalent change in the `MambaModel` code after
                     # merging in !3722.
                     hidden_states = gather_from_sequence_parallel_region(hidden_states, group=self.pg_collection.tp)
                     self.output_layer.sequence_parallel = False
                     sequence_parallel_override = True
 
-                # Reshape [B, 1, H] to [1, B, H] → extract each sample’s true last‐token hidden
-                # state ([B, H]) → unsqueeze back to [1, B, H]
-                # (so that the output layer, which expects S×B×H, receives only the final token)
+                # Reshape [B, 1, H] -> [1, B, H], extract each sample's true last-token hidden
+                # state, unsqueeze back so the output layer (S x B x H) sees only the final token.
                 hidden_states = inference_context.last_token_logits(hidden_states.squeeze(1).unsqueeze(0)).unsqueeze(1)
 
         if self.config.task_type == 'embedding':

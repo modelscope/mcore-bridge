@@ -1,23 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Mask-aware MoE routing replay for the mcore-bridge ``TopKRouter``.
-
-mcore>=0.16 ships a built-in :class:`~megatron.core.transformer.moe.router_replay.RouterReplay` that
-records / replays whole-sequence expert choices, but its ``set_target_indices`` takes no
-``replay_mask`` and its ``get_replay_topk`` replays *every* token unconditionally. Selective replay
--- only re-route the tokens whose routing actually influences the trained log-probs, and let the
-rest recompute natively under the current weights -- needs a per-token mask blended as
-``where(mask, replayed, native)``.
-
-Rather than monkeypatch mcore or fork its engine, we subclass it and override exactly the two
-methods that touch target indices, so the record / backward-FIFO / static-buffer plumbing is
-inherited unchanged. mcore's ``TopKRouter.routing()`` already forwards ``self.router_replay`` into
-``topk_routing_with_score_function`` -> ``get_replay_topk``, so once :class:`TopKRouter` installs a
-``MaskedRouterReplay`` in place of mcore's instance the mask flows through transparently and the
-``get_replay_topk`` override stays drop-in (its signature is identical to the base's).
-
-With ``replay_mask=None`` on every layer this behaves byte-for-byte like mcore's built-in replay
-(whole-sequence replay), so the change is backward compatible with the existing R2/R3 wiring.
-"""
+"""Mask-aware MoE routing replay for the mcore-bridge ``TopKRouter``: subclasses mcore's
+``RouterReplay`` to blend replayed and native routes per token via ``replay_mask``.
+With ``replay_mask=None`` it behaves exactly like mcore's built-in whole-sequence replay."""
 from typing import Callable, List, Optional, Tuple
 
 import torch
@@ -40,12 +24,9 @@ class MaskedRouterReplay(RouterReplay):
         self.replay_backward_mask_list: List[Optional[torch.Tensor]] = []
 
     def set_target_indices(self, topk_indices: torch.Tensor, replay_mask: Optional[torch.Tensor] = None):
-        """Store the replay target plus its per-token mask, keeping the backward FIFO in lockstep.
-
-        ``super()`` sets ``target_topk_idx`` and appends ``topk_indices`` to ``replay_backward_list``;
-        we mirror ``replay_mask`` into ``replay_backward_mask_list`` at the same position so that
-        REPLAY_BACKWARD pops indices and masks as a pair (they are consumed together in
-        ``get_replay_topk``).
+        """Store the replay target plus its per-token mask: mirror ``replay_mask`` into
+        ``replay_backward_mask_list`` at the same FIFO position so REPLAY_BACKWARD pops
+        indices and masks as a pair.
         """
         super().set_target_indices(topk_indices)
         self.target_replay_mask = replay_mask
@@ -58,11 +39,8 @@ class MaskedRouterReplay(RouterReplay):
 
     @staticmethod
     def set_replay_data(all_layers_topk_indices: List[torch.Tensor], replay_mask: Optional[torch.Tensor] = None):
-        """Mask-aware counterpart of ``RouterReplay.set_replay_data``.
-
-        Distributes each layer's target indices together with the shared per-token ``replay_mask``
-        (a token either influences the trained log-probs or not -- the same decision holds across
-        layers, so one mask serves every layer of this microbatch). ``replay_mask=None`` degrades to
+        """Distribute each layer's target indices with the shared per-token ``replay_mask``
+        (one mask serves every layer of the microbatch). ``replay_mask=None`` degrades to
         mcore's whole-sequence behavior.
         """
         instances = RouterReplay.global_router_replay_instances
@@ -82,11 +60,8 @@ class MaskedRouterReplay(RouterReplay):
                                        Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k with replay actions, blending replayed and native routes per token under a mask.
-
-        Signature is identical to the base so mcore's ``topk_routing_with_score_function`` calls it
-        unchanged. RECORD and the disabled (``else``) path are inherited verbatim; REPLAY_FORWARD /
-        REPLAY_BACKWARD add the mask blend: masked-in rows take the replayed indices, masked-out rows
-        take freshly computed native indices, so only the tokens that matter are pinned.
+        Signature is identical to the base so mcore calls it unchanged; masked-in rows take the
+        replayed indices, masked-out rows freshly computed native ones.
         """
         action = self.router_replay_action
         if action == RouterReplayAction.RECORD:

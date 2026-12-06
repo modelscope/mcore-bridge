@@ -1,12 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Verify that `save_weights(save_missing_weights=True)` restores tensors that
-Megatron never materializes.
-
-The scenario mirrors DeepSeek-V4-Flash-0731, whose `mtp.*` (DSpark) weights are
-not supported by Megatron: without the restore step they silently disappear from
-the exported checkpoint.
-"""
+"""``save_weights(save_missing_weights=True)`` must restore tensors Megatron never materializes
+(e.g. DSpark ``mtp.*``), which otherwise silently disappear from the export."""
 import os
 
 # The megatron entrypoint initializes torch.distributed via env:// rendezvous.
@@ -28,9 +23,8 @@ _TE_ATTN_ENV_VARS = ('NVTE_FLASH_ATTN', 'NVTE_FUSED_ATTN', 'NVTE_UNFUSED_ATTN')
 
 @pytest.fixture(autouse=True)
 def _isolate_te_attention_env(monkeypatch):
-    """mcore's _set_attention_backend pins the NVTE_* flags process-wide and asserts on a
-    conflicting leftover; an earlier suite's flash/auto model must not poison this export's
-    unfused build (same isolation the dsv4 sibling file carries)."""
+    """Clear the process-wide NVTE_* attention flags so an earlier suite's backend choice
+    does not poison this export's unfused build."""
     for variable in _TE_ATTN_ENV_VARS:
         monkeypatch.delenv(variable, raising=False)
     yield
@@ -38,9 +32,8 @@ def _isolate_te_attention_env(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _free_master_port(monkeypatch):
-    # Pick the port at execution time, not collection time: a module-level pick widens the
-    # free-port TOCTOU window across the whole suite and parallel CI slots can collide on the
-    # TCPStore listen (EADDRINUSE). An externally pinned MASTER_PORT is honoured (dsv4 parity).
+    # Pick the port at execution time (not collection) to shrink the free-port TOCTOU window;
+    # an externally pinned MASTER_PORT is honoured.
     if 'MASTER_PORT' not in os.environ:
         from twinkle.utils.network import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))

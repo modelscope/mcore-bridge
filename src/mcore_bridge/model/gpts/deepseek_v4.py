@@ -35,12 +35,8 @@ except ImportError:
 
 @contextmanager
 def _patch_YarnRotaryEmbedding(config):
-    """Temporarily patch missing rope scaling attrs on config for YarnRotaryEmbedding init.
-
-    YarnRotaryEmbedding requires beta_fast/beta_slow/mscale/mscale_all_dim on config,
-    but DeepSeek-V4 HF config may not include them. This context manager sets defaults
-    on entry and removes them on exit, keeping the config clean (the resulting
-    YarnRotaryEmbedding module will be deleted later anyway).
+    """Temporarily set missing rope scaling attrs (beta_fast/beta_slow/mscale/mscale_all_dim)
+    on config for YarnRotaryEmbedding init; removed on exit.
     """
     defaults = {
         'original_max_position_embeddings': 4096,
@@ -65,27 +61,17 @@ def _patch_YarnRotaryEmbedding(config):
 def _apply_mla_rope(t, freqs, *, config, cu_seqlens, cp_group, inverse=False):
     """Apply DSv4's MLA RoPE to a tensor whose frequencies are already expanded per token.
 
-    `GPTModel` pre-indexes the rotary table by `position_ids`, so `freqs` is row-aligned with
-    `t`: row i holds the frequency of token i. That holds for every layout DSv4 supports --
-    unpacked, packed (thd), and packed CP: swift CP-splits `position_ids` with the same
-    partition mode as the hidden states, so the pre-indexed frequencies come out rank-local
-    while still carrying absolute positions. The multiply is therefore purely elementwise and
-    needs no `cu_seqlens`-based segment alignment, under any `cp_partition_mode`.
-
-    Enforcing that invariant here matters: when it does not hold, the generic
-    `apply_rotary_pos_emb` thd path re-derives positions from `cu_seqlens` assuming a *zigzag*
-    CP split, which is wrong for DSv4's contiguous split and would corrupt positions silently.
-    Asserting row alignment turns any future layout change into an immediate, explicit failure.
+    `freqs` must be row-aligned with `t` (row i = token i) under every layout, so the multiply is
+    purely elementwise; the generic thd path would re-derive positions assuming a zigzag CP split,
+    which is wrong for DSv4's contiguous split.
     """
     assert freqs.shape[0] == t.shape[0], (
         f'DSv4 MLA RoPE expects per-token frequencies row-aligned with the input, got '
         f'freqs.shape[0]={freqs.shape[0]} vs tokens={t.shape[0]}. `GPTModel` must pre-index the '
         'rotary table by `position_ids` (requires `apply_rope_fusion=False`), and under CP the '
         '`position_ids` must be split with the same partition mode as the hidden states.')
-    # Do not forward cu_seqlens. The packed helper re-derives positions from it and, when
-    # cp_size > 1, assumes Megatron's zigzag split. DSv4 uses a contiguous split and already
-    # stores the absolute position in row i of `freqs`, so the elementwise bshd path is the
-    # one that matches this tensor. The argument stays so existing callers keep working.
+    # Do not forward cu_seqlens: the packed helper assumes a zigzag CP split, but DSv4 uses a
+    # contiguous split with per-token freqs, so the elementwise bshd path is the correct one.
     return apply_rotary_pos_emb(
         t,
         freqs,
@@ -106,10 +92,8 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             '`pip install git+https://github.com/NVIDIA/Megatron-LM@dev`')
         with _patch_YarnRotaryEmbedding(config):
             super().__init__(config, *args, **kwargs)
-        # ``layer_types`` is an HF-space (length ``num_layers``) list. On the HybridStack the layer
-        # index space is doubled -- HF layer ``i`` becomes attention layer ``2*i`` (1-based
-        # ``layer_number`` ``2*i + 1``) and MLP layer ``2*i + 1`` -- so map the hybrid layer_number
-        # back to the HF index. On the GPT stack ``layer_number - 1`` is already the HF index.
+        # layer_types is HF-space; on HybridStack HF layer i maps to attention layer 2*i
+        # (layer_number 2*i+1), so map back; on the GPT stack layer_number-1 is the HF index.
         if getattr(self.config, 'is_hybrid_model', False):
             hf_layer_idx = (self.layer_number - 1) // 2
         else:
@@ -163,57 +147,40 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         else:
             cu_seqlens_q = cu_seqlens_kv = None
 
-        # =========================================
         # QKV down projection and layernorm
-        # =========================================
         # q_compressed: [s, b, q_lora_rank]
         q_compressed, _ = self.linear_q_down_proj(hidden_states)
 
         kv_compressed = hidden_states
 
         if packed_seq_params is not None:
-            # If sequence packing, TE expect [t, h, d] shaped qkv input.
-            # In Megatron-Core, the qkv shape is [t, 1, h, d].
-            # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].
+            # TE expects [t, h, d] packed qkv; Megatron produces [t, 1, h, d],
+            # so drop the dummy batch axis.
             q_compressed = q_compressed.squeeze(1)
-            # The KV latent (and any CP boundary rows) must drop the dummy batch axis too;
-            # otherwise linear_kv_proj emits [t, 1, 1, d] and the V4.1 CSA2 core attention
-            # rejects the layout (it requires key/value shaped [t, 1, d]).
+            # The KV latent must drop the dummy batch axis too: the V4.1 CSA2 core attention
+            # requires key/value shaped [t, 1, d].
             kv_compressed = kv_compressed.squeeze(1)
             if boundary_hidden is not None:
                 boundary_hidden = boundary_hidden.squeeze(1)
 
-        # =========================================
         # Apply norm
-        # =========================================
 
         if self.config.q_lora_rank is not None:
             # q_compressed: [num_tokens, q_lora_rank]
             q_compressed = apply_module(self.q_layernorm)(q_compressed)
 
-        # =========================================
         # QKV up projection and RoPE apply
-        # =========================================
 
         def qkv_up_proj_and_rope_apply(q_compressed,
                                        kv_compressed,
                                        rotary_pos_emb,
                                        boundary_kv_compressed=None,
                                        boundary_rotary_pos_emb=None):
-            """
-            Apply the up projection and RoPE to the query and key.
-            When sequence packing enabled, the input tensors adopt a packed shape of [t, ...];
-            otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
-            we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
+            """Apply the up projection and RoPE to the query and key.
 
-            RoPE frequency layout: `GPTModel` pre-indexes the rotary table by `position_ids`
-            (see gpt_model.py, the `not apply_rope_fusion` branch), so `rotary_pos_emb` here is
-            already expanded per token -- row i belongs to token i -- rather than being a
-            position->frequency lookup table. Every RoPE call below is therefore an elementwise
-            multiply; see `_apply_mla_rope` for why that invariant is asserted. Under CP the
-            frequencies arrive rank-local because `position_ids` is split alongside the hidden
-            states, which is also why the boundary rows carry their own frequencies
-            (`boundary_rotary_pos_emb`) instead of being re-derived from positions.
+            Inputs are [t, ...] when packed, else [s, b, ...]; comments use [num_tokens, ...] for both.
+            `rotary_pos_emb` is already expanded per token (row i = token i), so every RoPE call is an
+            elementwise multiply; CP boundary rows carry their own frequencies.
             """
             # q_compressed: [num_tokens, q_lora_rank]
             # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
@@ -221,9 +188,8 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
 
             # q: [num_tokens, n, q_head_dim]
             q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            # Per-head query RMS norm is a V4-only step: V4.1 normalizes the query latent
-            # (``q_layernorm``) and feeds ``wq_b``'s output straight into RoPE, so applying it
-            # here would rescale every head to unit RMS and change the attention scores.
+            # Per-head query RMS norm is V4-only: V4.1 normalizes the query latent instead,
+            # so applying it here would change the attention scores.
             if getattr(self.config, 'dsv4_version', 'v4') == 'v4':
                 q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
@@ -339,9 +305,8 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         assert (inference_context is None
                 and inference_params is None), 'Inference is not supported for DSv4HybridAttention.'
 
-        # Select this microbatch's dynamic CP group. QKV captures it explicitly
-        # for recompute; the rest of this forward reads it from pg_collection.
-        # Restore the static group before returning.
+        # Select this microbatch's dynamic CP group (QKV captures it for recompute);
+        # restore the static group before returning.
         cp_group = self.pg_collection.cp
         cp_size = cp_group.size()
         qkv_format = packed_seq_params.qkv_format if packed_seq_params is not None else None
@@ -371,11 +336,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
                 self.config.csa_window_size,
                 self.pg_collection.cp,
             )
-        # =====================
         # Query, Key, and Value
-        # =====================
-        # Get the query, key and value tensors based on the type of attention -
-        # self or cross attn.
         qkv = self.get_query_key_value_tensors(
             hidden_states,
             key_value_states,
@@ -397,10 +358,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         key = key.contiguous()
         value = value.contiguous()
 
-        # ==================================
         # core attention computation
-        # ==================================
-        # Need corresponding TE change
         core_attn_manager = off_interface(self.offload_core_attention and self.training, query, 'core_attn')
         with core_attn_manager as query:
             core_attn_kwargs = {}
@@ -425,10 +383,8 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         core_attn_out = core_attn_manager.group_offload(core_attn_out, forced_released_tensors=forced_released_tensors)
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
+            # reshape to unpacked output shape: (t, np, hn) -> (t, b=1, h=np*hn);
+            # t = sum(sq_i), batch is a dummy dimension in the packed case
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
 
         if self.recompute_up_proj:
@@ -488,9 +444,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             core_attn_out = torch.einsum('...gd,grd->...gr', core_attn_out, wo_a_weight)
             core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
 
-        # =================
         # Output. [sq, b, h]
-        # =================
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, 'attn_proj')
         with attn_proj_manager as core_attn_out:
             output, bias = self.linear_proj(core_attn_out)
@@ -560,9 +514,8 @@ class DeepseekV4Bridge(GPTBridge):
     hf_expert_bias_key = 'gate.bias'
 
     def _normalize_missing_weight_key(self, key: str) -> str:
-        # Native checkpoints use `mtp.*`, while Megatron exports the same stack as
-        # `model.mtp.*`. Treat them as one identity so save_missing_weights never
-        # writes both namespaces into the same checkpoint.
+        # Native checkpoints use `mtp.*` while Megatron exports `model.mtp.*`; treat them as one
+        # identity so save_missing_weights never writes both namespaces into the same checkpoint.
         return key[len('model.'):] if key.startswith('model.mtp.') else key
 
     def _set_o_group_proj_grouped(self, mg_attn, hf_state_dict, to_mcore):

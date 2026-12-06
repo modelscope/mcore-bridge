@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tensor-parallel building blocks for DeepSeek-V4.1 DSpark."""
 import copy
 from dataclasses import dataclass
 

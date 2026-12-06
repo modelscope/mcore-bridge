@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Nemotron Transcribe with a replicated audio tower and a Nemotron-H backbone."""
 import os
 import re
 from dataclasses import dataclass

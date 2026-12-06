@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Nemotron-H-Omni: replicated RADIO/projector with a Nemotron-H language backbone."""
 import os
 import re
 from types import SimpleNamespace

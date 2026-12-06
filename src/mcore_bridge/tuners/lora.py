@@ -78,12 +78,9 @@ def _forward_npu_layernorm_column(base_layer, x, args, kwargs):
 
 
 def _is_replicated_base(base_layer) -> bool:
-    """Whether a TELinear base keeps its full weight on every TP rank.
-
-    Megatron's TELinear passes ``parallel_mode=None`` to TE for ``'duplicated'`` layers, so
-    the tag is gone after construction; the layout is recorded on the weight instead
-    (``tensor_model_parallel=False``, while TE flags every other linear weight as tensor
-    parallel). MindSpeed keeps the original tag.
+    """Whether a TELinear base keeps its full weight on every TP rank: Megatron records the
+    duplicated layout as ``tensor_model_parallel=False`` on the weight (the tag is gone after
+    construction); MindSpeed keeps the original tag.
     """
     if not isinstance(base_layer, TELinear):
         return False
@@ -281,9 +278,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                     lora_b.parallel_mode = getattr(self.base_layer, 'parallel_mode',
                                                    None)  # fix moe_shared_expert_overlap
         for lora in [lora_a, lora_b]:
-            # When parallel_mode is set to None by moe_shared_expert_overlap,
-            # disable UB comm overlap; the corresponding collectives are driven
-            # externally by the framework.
+            # parallel_mode=None (moe_shared_expert_overlap): disable UB comm overlap;
+            # the framework drives the corresponding collectives externally.
             if isinstance(lora, (TERowParallelLinear, TEColumnParallelLinear)) and lora.parallel_mode is None:
                 lora.ub_overlap_rs_fprop = False
                 lora.ub_overlap_ag_dgrad = False
@@ -429,10 +425,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                                                                     NpuGroupedLoraLinear)) else lora_A.weight.dtype
                 x = x.to(dtype)
 
-                # LoRA A/B weights are rank-sized (e.g. [4, 2560]), which
-                # violates TE's FP8 GEMM divisibility rules; never run them
-                # under fp8 autocast (mirrors the in_proj_ba guard in
-                # gpts/qwen4_exp.py's GDN path).
+                # LoRA A/B are rank-sized and violate TE's FP8 GEMM divisibility rules;
+                # never run them under fp8 autocast.
                 fp8_context = (
                     transformer_engine.pytorch.fp8_autocast(
                         enabled=False) if getattr(self.config, 'fp8_param', False) else nullcontext())

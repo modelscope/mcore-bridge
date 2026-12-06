@@ -262,9 +262,8 @@ class ModelConfig(TransformerConfig):
     mhc_init_gating_factor: float = 0.01
     moe_n_hash_layers: int = 0
 
-    # deepseek-v4.1 engram (HF layer IDs are 0-based)
-    # Declared here as well so the bridge remains importable on the PR #7224 baseline,
-    # where NVIDIA's optional Engram extension is not installed.
+    # deepseek-v4.1 engram (HF layer IDs are 0-based); declared here so the bridge
+    # stays importable without NVIDIA's optional Engram extension.
     engram_enabled: bool = False
     engram_layer_ids: Optional[List[int]] = None
     engram_num_embeddings: Optional[List[int]] = None
@@ -276,9 +275,8 @@ class ModelConfig(TransformerConfig):
     engram_compressed_vocab_size: Optional[int] = None
     engram_tokenizer_map: Optional[str] = None
 
-    # DeepSeek-V4.1 DSpark. This is intentionally separate from mtp_num_layers:
-    # DSpark drafts a block in parallel and adds Markov/confidence heads, whereas
-    # Megatron MTP predicts successive tokens autoregressively.
+    # DeepSeek-V4.1 DSpark, intentionally separate from mtp_num_layers: it drafts a block in
+    # parallel with Markov/confidence heads, unlike Megatron's autoregressive MTP.
     dspark_num_layers: Optional[int] = None
     dspark_block_size: int = 0
     dspark_noise_token_id: Optional[int] = None
@@ -293,19 +291,11 @@ class ModelConfig(TransformerConfig):
     # Off by default: a missing MTP key set is usually a wrong path/name, not intent.
     mtp_allow_random_init: bool = False
     mtp_shared_weights: bool = False
-    #: Keep the MTP layers out of the optimizer. They are still built, loaded and exported, so the
-    #: saved checkpoint stays usable for speculative decoding -- only the gradient is dropped.
-    #: Megatron filters on ``requires_grad`` in both ``_get_param_groups`` and the DDP grad buffer,
-    #: so this also reclaims the Adam state. Without it, a model whose MTP loss is never computed
-    #: still has its MTP weights *decayed* every step: the DDP buffer zero-fills the missing grads
-    #: rather than leaving them None, and weight decay then applies to a zero gradient.
+    #: Keep MTP layers out of the optimizer (still built/loaded/exported); otherwise the DDP
+    #: buffer zero-fills missing grads and weight decay silently decays the MTP weights.
     mtp_freeze: bool = False
-    #: Whether the MTP loss is expected to take part in training. This is intent, not mechanism:
-    #: the MTP branch actually runs when a forward passes ``labels`` (SFT) or ``mtp_labels`` (RL),
-    #: and only the caller knows whether a given pass is a training pass or a log-prob pass. RL
-    #: frameworks compute the policy loss outside the model and therefore pass ``labels=None``, so
-    #: without a declared intent there is nothing to distinguish "MTP should train" from "MTP is
-    #: dead weight" -- which is the state a bare ``mtp_num_layers`` leaves an RL run in.
+    #: Whether the MTP loss should train: the branch runs when a forward passes labels/mtp_labels,
+    #: and RL passes labels=None, so the intent must be declared explicitly.
     enable_mtp_training: bool = False
 
     # visual
@@ -372,12 +362,8 @@ class ModelConfig(TransformerConfig):
             self.apply_query_key_layer_scaling = self.fp16
         if self.apply_query_key_layer_scaling:
             os.environ['NVTE_APPLY_QK_LAYER_SCALING'] = '1'
-        # mtp_num_layers is always the *logical* prediction depth.
-        # mtp_shared_weights=True switches MTP to the repeated-layer layout: one physical block
-        # applied depth times. Map it onto upstream's mtp_use_repeated_layer (mcore builds ONE
-        # layer and loops mtp_num_layers times over it) and keep the logical depth in
-        # mtp_num_layers -- collapsing it to 1 desyncs the upstream loop AND gpt_model.forward's
-        # 1 + mtp_unroll_steps chunking (silent shape mismatch at the first MTP loss).
+        # mtp_num_layers is the logical depth; mtp_shared_weights maps to mtp_use_repeated_layer.
+        # Never collapse mtp_num_layers to 1: the upstream loop and forward chunking read it.
         if isinstance(self.mtp_num_layers, str):
             raise TypeError('mtp_num_layers must be an int or None; '
                             'use resolve_mtp_config() to resolve "auto".')
@@ -386,18 +372,15 @@ class ModelConfig(TransformerConfig):
             self.mtp_use_repeated_layer = True
         self.mtp_unroll_steps = self.mtp_num_layers
         if self.mtp_num_layers is None:
-            # Reject rather than ignore: both knobs read as "MTP is configured", and silently
-            # dropping them leaves a run that logs no MTP loss and exports no MTP layer while the
-            # command line says otherwise.
+            # Reject rather than ignore: silently dropping these knobs leaves a run with no MTP
+            # loss or export while the command line says otherwise.
             assert not self.mtp_freeze, 'mtp_freeze requires mtp_num_layers'
             assert not self.enable_mtp_training, 'enable_mtp_training requires mtp_num_layers'
         assert not (self.mtp_freeze and self.enable_mtp_training), \
             'mtp_freeze and enable_mtp_training are contradictory: the first drops the MTP gradient, ' \
             'the second asks for it. Pick one.'
-        # ``num_nextn_predict_layers`` counts the draft layers for both DeepSeek's standard MTP and
-        # V4.1's DSpark, so it alone cannot tell them apart: on a plain V3/V4 checkpoint it means MTP
-        # and there is no DSpark at all. ``dspark_block_size`` is what actually marks a DSpark
-        # checkpoint (V4.1-Flash and the V4 Vision experiment carry it; plain V4-Flash does not).
+        # num_nextn_predict_layers covers both standard MTP and DSpark; dspark_block_size
+        # is what actually marks a DSpark checkpoint.
         if not self.dspark_block_size:
             self.dspark_num_layers = None
         if self.dspark_block_size:
@@ -421,9 +404,8 @@ class ModelConfig(TransformerConfig):
                 raise ValueError('DSpark target layer IDs must refer to decoder layers.')
             if self.dspark_noise_token_id < 0 or self.dspark_noise_token_id >= self.padded_vocab_size:
                 raise ValueError('DSpark noise token ID must be inside the padded vocabulary.')
-            # The draft stack's own expert counts are optional -- a checkpoint that omits them (as the
-            # V4 Vision experiment does) means its draft layers reuse the backbone's MoE shape, which
-            # is where the builder falls back to.
+            # The draft stack's expert counts are optional; when omitted its draft layers
+            # reuse the backbone's MoE shape.
             if self.dspark_num_experts is not None and self.dspark_router_topk is not None:
                 if self.dspark_num_experts <= 0 or not 0 < self.dspark_router_topk <= self.dspark_num_experts:
                     raise ValueError('DSpark router top-k must be positive and no larger than its expert count.')
@@ -432,9 +414,8 @@ class ModelConfig(TransformerConfig):
         if self.multi_latent_attention:
             if self.attention_latent_norm_epsilon is None:
                 self.attention_latent_norm_epsilon = self.layernorm_epsilon
-            # multi_latent_attention always uses interleave, which corresponds to is_neox_style=False.
-            # deepseek-v32: interleave + non-interleave (indexer)
-            # glm-5: interleave + interleave (indexer)
+            # multi_latent_attention uses interleave (is_neox_style=False).
+            # deepseek-v32 indexer: non-interleave; glm-5 indexer: interleave.
             self.rotary_interleaved = False
         super().__post_init__()
 
@@ -470,19 +451,11 @@ class ModelConfig(TransformerConfig):
                 ]
 
     def _check_fp4(self):
-        """Surface the FP4 preconditions megatron reports late, or not at all.
+        """Surface FP4 environment preconditions megatron checks late or not at all.
 
-        megatron owns the config invariants (fp4 excludes fp8, fp4_param needs fp4) and
-        ``TransformerConfig.__post_init__`` has already enforced them by the time this runs. What it
-        does NOT do is check that the environment can actually execute FP4:
-
-        - The TE version is only checked inside ``get_fp4_recipe``, which first runs on the opening
-          microbatch -- after the dataset is built, the weights are loaded and the optimizer is
-          allocated. Raising here instead costs the user seconds rather than minutes.
-        - The GPU is never checked. NVFP4 GEMMs need Blackwell (compute capability 10.0+), and on an
-          older card the run fails somewhere inside TE/cuBLAS with a message that does not mention
-          fp4 at all. A warning rather than an error because the authority on which kernels a given
-          card supports is TE, not us -- refusing to launch would be us overruling it.
+        The TE version is otherwise only checked on the first microbatch; NVFP4 GEMMs need
+        Blackwell (compute capability 10.0+), warned here rather than raised since TE owns
+        kernel support.
         """
         if not self.fp4:
             return

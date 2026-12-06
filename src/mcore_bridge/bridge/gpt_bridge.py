@@ -231,10 +231,8 @@ class GPTBridge:
     def _copy_into_param(param, tensor):
         """Assign a full tensor to a parameter Megatron-FSDP may hold as an uneven ``DTensor``.
 
-        The save side gathers uneven shards into a replicated full tensor, so the load side has to
-        cut this rank's chunk back out. ``DTensor.copy_`` rejects a plain tensor outright, and
-        ``distribute_tensor`` would re-split evenly -- the very assumption that broke the save side.
-        mcore's chunk metadata carries the real offsets, including a wholly-empty local shard.
+        Cut this rank's chunk out using mcore's chunk metadata: ``DTensor.copy_`` rejects a plain
+        tensor and ``distribute_tensor`` would re-split evenly.
         """
         data = param.data
         if isinstance(data, DTensor):
@@ -254,14 +252,8 @@ class GPTBridge:
             # the incoming weight is always high precision and TE quantizes it on assignment.
             assert hf_scale_inv is None, 'NVFP4 parameters cannot be loaded from a quantized HF weight'
             param.data.copy_(tensor)
-            # ``fp8_model_init`` stashes a high-precision copy of the parameter (fp4_utils passes
-            # preserve_high_precision_init_val=torch.is_grad_enabled()), and the distributed
-            # optimizer builds its FP32 master weights from that stash rather than from the
-            # quantized data. Refreshing it is what makes the checkpoint actually take effect:
-            # leave it and the master weights start from the random init, so the loaded weights
-            # survive exactly until the first optimizer step and then vanish -- with no error.
-            # Guarded because the stash only exists when grad was enabled at build time, i.e. it is
-            # absent on an inference/export load, where there is no optimizer to mislead.
+            # Refresh the stashed high-precision copy too: the distributed optimizer builds its FP32
+            # master weights from it. The stash only exists when grad was enabled at build time.
             if hasattr(param, '_high_precision_init_val'):
                 param._high_precision_init_val.copy_(tensor)
         elif self._is_fp8_param(param):
@@ -313,12 +305,7 @@ class GPTBridge:
 
     @staticmethod
     def _is_nvfp4_param(param):
-        """Whether a parameter is stored as TE NVFP4 (i.e. the model was built with fp4_param=True).
-
-        Delegated to megatron rather than checking the TE class here: ``is_nvfp4tensor`` already
-        degrades to False when TE is absent or predates the NVFP4Tensor class (TE < 2.7.0.dev0), so
-        this import is safe on a build that has no FP4 support at all.
-        """
+        """Whether a parameter is stored as TE NVFP4 (i.e. the model was built with fp4_param=True)."""
         from megatron.core.fp4_utils import is_nvfp4tensor
         return is_nvfp4tensor(param)
 
@@ -326,12 +313,7 @@ class GPTBridge:
     def _dequantize_nvfp4(tensor):
         """NVFP4 parameter -> a plain high-precision tensor.
 
-        Unlike blockwise FP8 -- which HF checkpoints store natively, so the bridge round-trips the
-        packed bytes plus ``weight_scale_inv`` -- NVFP4 has no counterpart on the HF side: the format
-        carries per-block scales, a per-tensor amax and an optional Hadamard rotation, and no HF
-        checkpoint layout expresses that. So the export contract is to dequantize, which also makes
-        the exported checkpoint loadable by anything (vLLM/sglang included) rather than only by a
-        Blackwell FP4 run.
+        HF has no NVFP4 checkpoint layout, so the export contract is to dequantize.
         """
         from megatron.core.fp4_utils import dequantize_fp4_tensor
         return dequantize_fp4_tensor(tensor)
@@ -352,9 +334,8 @@ class GPTBridge:
             incompatible_keys = mg_module.load_state_dict(hf_state_dict, strict=False)
             missing_keys = incompatible_keys.missing_keys
             if self._peft_format:
-                # In multi-LoRA mode, only the current adapter slot is saved/loaded.
-                # Other idle slots (e.g. lora_1~N) are not in the checkpoint and
-                # their absence is expected — only validate the active adapter.
+                # In multi-LoRA mode only the current adapter slot is saved/loaded; other idle
+                # slots are absent from the checkpoint by design -- only validate the active one.
                 missing_keys = [
                     k for k in incompatible_keys.missing_keys if
                     ('.lora_A.' in k or '.lora_B.' in k or '.modules_to_save.' in k) and f'.{self._adapter_name}.' in k
@@ -417,14 +398,10 @@ class GPTBridge:
             return self._add_prefix(hf_state_dict, hf_prefix)
 
     def _stream_to_cpu(self) -> bool:
-        """Whether large gathers/broadcasts should be chunked straight into host
-        memory. Enabled when the exported tensor is requested on CPU (checkpoint
-        save / CPU-offloaded weight sync): materializing the full gathered tensor
-        on GPU can OOM while the training state is still resident. The decision
-        only depends on properties identical across the group, so the collective
-        sequence stays in sync on every rank. Every participating rank still
-        assembles the full CPU result (matching the pre-chunking semantics); only
-        the GPU-resident full-size buffer is avoided."""
+        """Whether large gathers/broadcasts should be chunked straight into host memory (CPU export).
+
+        The decision only depends on group-identical properties so every rank runs the same
+        collective sequence; each participating rank still assembles the full CPU result."""
         return self._target_device == 'cpu'
 
     def _chunk_rows(self, shape, elem_size: int) -> int:
@@ -436,10 +413,8 @@ class GPTBridge:
         return max(1, min(rows, shape[0]))
 
     def _chunked_all_gather_tp(self, tensor, tp_dim: int, tp_group, tp_size: int):
-        """All-gather `tensor` along tp_dim and assemble the result in host memory
-        chunk by chunk, so the full gathered tensor never exists on GPU at once.
-        The chunk count derives from the local shape, which is identical on every
-        rank of the group, so the collective sequence stays in sync."""
+        """All-gather `tensor` along tp_dim, assembling the result in host memory chunk by chunk.
+        The chunk count derives from the local shape (identical on every rank), keeping collectives in sync."""
         dim_size = tensor.shape[tp_dim]
         chunk_bytes = max(1, self.export_chunk_bytes // tp_size)
         inner_rows = max(1, chunk_bytes // max(1, tensor.numel() // dim_size * tensor.element_size()))
@@ -490,13 +465,9 @@ class GPTBridge:
         return tensor
 
     def _chunked_broadcast_pp(self, tensor, shape, dtype, src_rank: int, pp_group):
-        """Chunked pp/ep-pp broadcast (the pp counterpart of _chunked_all_gather_tp):
-        stream the tensor chunk by chunk instead of materializing the full buffer
-        on GPU. On the holder rank `tensor` carries the data and is returned
-        as-is; receivers pass `shape`/`dtype` from the already-broadcast meta and
-        assemble the result in host memory (ranks that do not keep the export
-        still join every collective but skip the host assembly). Both sides
-        derive the same chunk count from the meta shape."""
+        """Chunked pp/ep-pp broadcast streaming into host memory. The holder rank passes `tensor`;
+        receivers pass `shape`/`dtype` from the broadcast meta and still join every collective.
+        Both sides derive the same chunk count from the meta shape."""
         rows = self._chunk_rows(shape, torch.tensor([], dtype=dtype).element_size())
         if tensor is not None:
             for start in range(0, shape[0], rows):
@@ -557,17 +528,9 @@ class GPTBridge:
     def _whole(tensor: torch.Tensor) -> torch.Tensor:
         """Gather a Megatron-FSDP ``DTensor`` shard into a plain tensor; anything else passes through.
 
-        A ``DTensor`` reports the GLOBAL shape while holding only the rank's shard, so a view or
-        reshape dispatched on it lands on the shard (P16: ``lora_B``'s by-head reshape failed at the
-        first save under Megatron-FSDP). ``full_tensor`` is collective over the FSDP mesh: every rank
-        calls it for the same keys in the same order -- the master-only cut in ``_get_weight`` comes
-        after it.
-
-        Megatron-FSDP shards by flat-buffer alignment rather than an even row split, so a small param
-        (a LoRA A of ``rank`` rows) can land wholly on one rank: locals (8, H) and (0, H) for a global
-        (8, H) over 2 ranks. torch's ``Shard._to_replicate_tensor`` assumes even chunks and all-gathers
-        to twice the logical size, so gather through mcore's uneven-aware path, which exchanges the
-        real chunk metadata first. Placements it cannot handle keep the plain gather.
+        ``full_tensor`` is collective over the FSDP mesh: every rank must call it for the same keys
+        in the same order. Shards can be uneven (flat-buffer alignment), so gather through mcore's
+        uneven-aware path rather than torch's even-chunk assumption.
         """
         if not isinstance(tensor, DTensor):
             return tensor
@@ -596,12 +559,8 @@ class GPTBridge:
             # math and the HF export below are all written for whole tensors, so gather first.
             tensor = [self._whole(t) for t in tensor]
             if self._is_nvfp4_param(tensor[0]):
-                # Dequantize per shard, before the TP all-gather below. NVFP4 storage is packed two
-                # values per byte with its own block scales, so gathering it as if it were a plain
-                # tensor would concatenate the wrong number of bytes and reinterpret the scales; and
-                # every consumer downstream (HF export, weight sync to the rollout engine) wants a
-                # real dtype anyway. Per-shard is correct because NVFP4 block scales are local to
-                # the shard's own blocks -- there is nothing to reduce across TP first.
+                # Dequantize per shard before the TP all-gather: NVFP4 packing and block scales are
+                # shard-local, and gathering packed bytes would misread them; consumers want a real dtype.
                 tensor = [self._dequantize_nvfp4(t) for t in tensor]
             if self._is_fp8_param(tensor[0]):
                 mg_scale_inv = [
@@ -683,9 +642,8 @@ class GPTBridge:
             is_lora, is_modules_to_save = state
         if is_lora and self._peft_format and param_key != 'layer_norm_weight':
             if to_mcore:
-                # MultiLora pre-wraps every linear in LoraParallelLinear, but only
-                # target_modules actually carry LoRA; a missing lora key means the layer
-                # was never a target, and peft checkpoints never touch base weights.
+                # MultiLora pre-wraps every linear, but only target_modules carry LoRA; a missing
+                # lora key means the layer was never a target (peft never touches base weights).
                 hf_lora_A_key = f'{hf_module_key}.lora_A.{hf_param_key}'
                 hf_lora_B_key = f'{hf_module_key}.lora_B.{hf_param_key}'
                 if hf_lora_A_key not in hf_state_dict:
@@ -779,12 +737,8 @@ class GPTBridge:
         if kv_channels is None:
             kv_channels = self.config.kv_channels
         if to_mcore:
-            # MultiLora pre-wraps every linear, but only target_modules carry LoRA; a missing
-            # lora key means the layer was never a target, and peft checkpoints never touch
-            # base weights. Inside the fused QKV group a PARTIAL member set is a legal adapter:
-            # a member carrying only one of lora_A/lora_B is corrupt and rejected, the members
-            # the adapter does carry fuse normally, and the missing members contribute zero
-            # rows in the fused weight -- exactly their no-LoRA contribution.
+            # Missing lora keys mean a non-target layer. Inside fused QKV a PARTIAL member set is legal
+            # (missing members contribute zero rows); a member with only one of lora_A/lora_B is corrupt.
             members = ['q_proj'] + kv_proj_list
             present = [name for name in members if f'{name}.lora_A.weight' in hf_state_dict
                        or f'{name}.lora_B.weight' in hf_state_dict] \
@@ -1051,12 +1005,8 @@ class GPTBridge:
         # linear_fc1
         if to_mcore:
             has_scale_inv = any('_scale_inv' in k for k in hf_state_dict.keys())
-            # The presence probe must use the SAME key shape the branch below consumes:
-            # dense models use the bare HF name, experts prefix it with the expert index.
-            # The fused fc1 group's members are probed one by one: a PARTIAL member set is a
-            # legal adapter (the members it carries fuse normally, the missing ones contribute
-            # zero rows inside the fused weight), a member carrying only one of lora_A/lora_B
-            # is corrupt, and a group with no member at all was never a target.
+            # Probe with the SAME key shape the branch consumes (experts prefix the expert index).
+            # Partial fc1 member sets are legal; a member with only one of lora_A/lora_B is corrupt.
             def _member_keys(name, part):
                 suffix = f'{name}.lora_{part}.weight'
                 if is_expert:
@@ -1067,10 +1017,8 @@ class GPTBridge:
                 return [key for key in _member_keys(name, part) if key in hf_state_dict]
 
             def _counterpart(key):
-                # The same member's other half; the expert index prefix is preserved,
-                # only the lora part swaps -- pairing is decided per key by PRESENCE
-                # of the counterpart, never by comparing the two key-name lists
-                # (they differ by construction: lora_A vs lora_B suffixes).
+                # Pair lora_A/lora_B by PRESENCE of the counterpart key, never by comparing key-name
+                # lists; keep the expert index prefix and swap only the lora part.
                 return key.replace('.lora_A.', '.lora_B.') if '.lora_A.' in key else key.replace('.lora_B.', '.lora_A.')
 
             members = ('gate_up_proj',) if is_gate_up else ('gate_proj', 'up_proj')
@@ -1100,10 +1048,8 @@ class GPTBridge:
                         lora_B = hf_state_dict['gate_up_proj.lora_B.weight'].load()
                 else:
                     if is_expert:
-                        # Probe members PER EXPERT by key presence (the global ``present``
-                        # list only says some expert carries the member) and enforce the
-                        # same lora_A consistency the dense branch asserts: gate_proj and
-                        # up_proj share one A inside the fused fc1.
+                        # Probe members PER EXPERT by key presence; gate_proj and up_proj must share
+                        # one lora_A inside the fused fc1 (same consistency as the dense branch).
                         a_parts, weight_list = [], []
                         for i in range(num_local_experts):
                             expert = f'{i + ep_rank * num_local_experts}.'
@@ -1416,9 +1362,8 @@ class GPTBridge:
         # linear_fc2
         if is_expert:
             if to_mcore:
-                # MultiLora pre-wraps every linear, but only target_modules carry LoRA; a
-                # peft checkpoint without the expert down_proj lora keys leaves this layer
-                # untouched (see the fc1 probe above for the same pattern).
+                # MultiLora pre-wraps every linear, but only target_modules carry LoRA; absent
+                # expert down_proj lora keys leave this layer untouched.
                 fc2_lora_key = f'{ep_rank * num_local_experts}.down_proj.lora_A.weight'
                 if isinstance(mg_mlp.linear_fc2, LoraParallelLinear) and fc2_lora_key in hf_state_dict:
                     mg_lora_A = mg_mlp.linear_fc2.lora_A[self._adapter_name]
@@ -1607,9 +1552,8 @@ class GPTBridge:
         value_dim = config.linear_value_head_dim * config.linear_num_value_heads // num_key_heads
         hidden_size_block = config.hidden_size // self.fp8_block_size
         if to_mcore:
-            # MultiLora pre-wraps EVERY linear in LoraParallelLinear, but only target_modules
-            # actually carry LoRA; a checkpoint without the layer's lora keys means the layer
-            # was never a target, and a peft checkpoint never touches base weights.
+            # MultiLora pre-wraps every linear, but only target_modules carry LoRA; a checkpoint
+            # without the layer's lora keys means it was never a target.
             if isinstance(mg_attn.in_proj_qkvz, LoraParallelLinear) and \
                     'in_proj_qkv.lora_A.weight' in hf_state_dict:
                 lora_A = hf_state_dict['in_proj_qkv.lora_A.weight'].load()
@@ -1966,10 +1910,8 @@ class GPTBridge:
             self._set_state_dict(hyper_connection, 'bias', hf_state_dict, f'hc_{hf_key}_base', to_mcore)
             has_hyper_connection = hyper_connection is not None
             has_hyper_connection = self._reduce_tensor_pp_group(has_hyper_connection, to_mcore)
-            # ``alpha_*`` are frozen base parameters written outside ``_set_state_dict``, so they
-            # need the peft guard the mapping_proj/bias calls above get for free -- otherwise a
-            # LoRA export writes base weights into ``adapter_model.safetensors`` and a LoRA load
-            # demands a key the adapter does not carry. Same shape as the Engram export guard.
+            # ``alpha_*`` are frozen base params written outside ``_set_state_dict``, so they need
+            # the peft guard to stay out of adapter checkpoints (same as the Engram export guard).
             if has_hyper_connection and not self._peft_format:
                 if to_mcore:
                     alpha = hf_state_dict[f'hc_{hf_key}_scale'].load()
@@ -2039,12 +1981,8 @@ class GPTBridge:
         lm_model = mg_model.language_model if self.is_multimodal else mg_model
         if self.config.task_type != 'embedding':
             if self.config.task_type == 'seq_cls':
-                # A seq_cls head is a distinct [num_labels, hidden] classifier that is NEVER tied to the vocab
-                # embedding, so it ignores untie_embeddings_and_output_weights entirely. Load it from score.weight
-                # when the checkpoint has one (a real RM/reranker ckpt does); otherwise leave it randomly
-                # initialized -- exactly like transformers building a *ForSequenceClassification from a causal_lm
-                # checkpoint. On save (to_mcore=False) always export score.weight. Falling through to the tied
-                # branch below would reshape [vocab, hidden] into [num_labels, hidden] and crash.
+                # A seq_cls head is NEVER tied to the vocab embedding: load score.weight when present,
+                # else keep the random init; always export it on save. The tied branch would crash.
                 if not to_mcore or self.hf_score_key in hf_state_dict:
                     self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, self.hf_score_key, to_mcore)
             elif self.config.untie_embeddings_and_output_weights:
@@ -2131,9 +2069,8 @@ class GPTBridge:
                 yield
             else:
                 res = self._convert_hf_state_dict(res, to_mcore)
-                # Drain any staged PLE table shards first: they are produced one
-                # at a time (see _iter_ple_table_export) so the 100GB-scale table
-                # never accumulates in host memory.
+                # Drain staged PLE table shards first: they are produced one at a time so the
+                # 100GB-scale table never accumulates in host memory.
                 yield from self._drain_pending_export(hf_prefix)
                 yield from self._add_prefix(res, hf_prefix).items()
                 hf_state_dict = {}
@@ -2318,10 +2255,7 @@ class GPTBridge:
             tqdm_desc: Description text for the progress bar. Defaults to 'Exporting: '.
             disable_tqdm: Whether to disable the tqdm progress bar. Defaults to True.
             skip_unsupported_export: When True, weights whose Megatron->HF export is not implemented
-                (e.g. DeepSeek-V4.1 Engram tables, which are frozen during on-policy RL and already
-                loaded in the rollout engine) are silently skipped instead of raising. Used by the RL
-                weight-sync path; the checkpoint-save path keeps the default (False) so a saved HF
-                checkpoint stays complete.
+                are silently skipped instead of raising (RL weight sync); checkpoint save keeps False.
 
         Yields:
             Tuple[str, torch.Tensor]: Key-value pairs of parameter names and tensors.
@@ -2408,12 +2342,8 @@ class GPTBridge:
         return key
 
     def _save_missing_weights(self, saver, saved_keys, source_model_dir=None) -> None:
-        """Copy tensors present in the source checkpoint but absent from the exported ones.
-
-        Megatron only materializes the modules it knows about, so weights of unsupported
-        submodules (for instance the DSpark stages under `mtp.*`) would silently vanish
-        from the exported checkpoint. Restoring them verbatim keeps the saved model
-        functionally complete.
+        """Copy tensors present in the source checkpoint but absent from the exported ones,
+        so weights of submodules Megatron does not materialize are not lost from the save.
         """
         source_model_dir = source_model_dir or self._source_model_dir
         if source_model_dir is None or not is_master():

@@ -1,18 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Verify the PLE ngram embedding FP8 <-> bf16 `weight_scale` handling.
-
-FP8 checkpoints store the PLE ngram embedding table as F8_E4M3 shards plus a
-single scalar `ple.ple_embedding.ngram_embedding.weight_scale` (true value =
-weight * scale). This only matters when training starts from an FP8-format
-checkpoint; bf16 checkpoints have no such key.
-
-Ported from upstream PR#183, which patched `Qwen4ExpBridge._set_ple_ngram_embedding`.
-On this branch that method is gone: the shard walk lives in
-`Qwen4ExpTextNGramEmbedding.fill_table_from_hf` / `export_table_to_hf`, so the
-scale handling is exercised there instead. No model is downloaded -- the table is
-synthetic, on a single gloo rank (the shard walk reads the TP rank).
-"""
+"""FP8 checkpoints store PLE ngram shards as F8_E4M3 plus a scalar ``weight_scale``
+(true value = weight * scale); bf16 checkpoints have no such key."""
 import os
 
 os.environ.setdefault('RANK', '0')
@@ -34,10 +23,8 @@ SCALE_KEY = Qwen4ExpTextNGramEmbedding._NGRAM_SCALE_KEY
 def _single_rank():
     """fill_table_from_hf reads the TP rank to find its slice of the table."""
     if not dist.is_initialized():
-        # Pick the port right before the rendezvous, not at collection time: a module-level
-        # pick widens the free-port TOCTOU window across the whole suite and parallel CI
-        # slots can collide on the TCPStore listen (EADDRINUSE). An externally pinned
-        # MASTER_PORT is honoured (dsv4 parity).
+        # Pick the port right before the rendezvous (not at collection time) to shrink the
+        # free-port TOCTOU window; an externally pinned MASTER_PORT is honoured.
         from twinkle.utils.network import find_free_port
         previous = os.environ.get('MASTER_PORT')
         if previous is None:
@@ -65,12 +52,8 @@ class _LazyTensor:
 
 
 class _FakeTable(Qwen4ExpTextNGramEmbedding):
-    """Only the shard-walk state that fill_table_from_hf touches.
-
-    Bypasses __init__ (which needs a full TransformerConfig and would allocate a
-    VocabParallelEmbedding); the load path only reads padded_vocab_size,
-    split_ngram_parts, cpu_offload and ngram_embedding.
-    """
+    """Only the shard-walk state fill_table_from_hf reads: padded_vocab_size,
+    split_ngram_parts, cpu_offload and ngram_embedding; bypasses the full __init__."""
 
     def __init__(self, total: int, dim: int, parts: int):
         torch.nn.Module.__init__(self)

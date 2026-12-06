@@ -115,16 +115,10 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         self.heads_per_ngram = config.heads_per_ngram
         self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
         self.ple_layer_index = ple_layer_index
-        # (transformers also stores unigram_vocab_size/ngram_vocab_size_base/
-        # seed as attributes, consumed only by its deferred _init_weights
-        # buffer population; here the buffers are registered at construction,
-        # so no copies are kept.)
+        # Buffers are registered at construction, so no attribute copies are kept.
         head_dim_per_ngram = config.ple_embed_dim // self.ngram_heads
-        # mcore-specific fail-loud: these drive the hash math and the checkpoint
-        # shard layout, so they must come from the model config (the parser
-        # validates them for qwen4_exp); a silently substituted default would
-        # corrupt the weight conversion. (transformers reads eos_token_id
-        # directly and has no split_ngram_parts: its table is replicated.)
+        # These drive the hash math and checkpoint shard layout and must come from the model
+        # config; a silently substituted default would corrupt the weight conversion.
         eos_token_id = config.eos_token_id
         split_ngram_parts = config.split_ngram_parts
         ple_seed = getattr(config, 'ple_seed', None)
@@ -139,10 +133,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         self.split_ngram_parts = int(split_ngram_parts)
         self.head_dim = head_dim_per_ngram  # mcore-specific: the bridge weight conversion reads it off the module.
 
-        # Multipliers (splitmix64 derived, checkpoint-persistent). The seed comes
-        # from the config (parser defaults it to Qwen4ExpTextConfig.seed's 1234);
-        # the multipliers must stay bit-identical to transformers or the n-gram
-        # lookups desynchronize.
+        # Multipliers (splitmix64, seed from config) must stay bit-identical to transformers
+        # or the n-gram lookups desynchronize.
         multipliers = _build_layer_multipliers(config.padded_vocab_size, self.ngram_size, self.ple_layer_index,
                                                int(ple_seed))
         self.register_buffer('layer_multipliers', torch.tensor(multipliers, dtype=torch.long), persistent=True)
@@ -193,9 +185,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                 sharded_state_dict_default(module, f'{prefix}{name}.', sharded_offsets, metadata, tp_group=tp_group))
         return state_dict
 
-    # The PLE ngram embedding table is stored in the checkpoint as F8_E4M3 shards
-    # plus a single scalar `weight_scale` (unlike experts, which use blockwise
-    # `weight_scale_inv`). The true values are `weight * scale`.
+    # The checkpoint stores the table as F8_E4M3 shards plus a scalar weight_scale
+    # (not blockwise weight_scale_inv); true values are weight * scale.
     _NGRAM_SCALE_KEY = 'ple.ple_embedding.ngram_embedding.weight_scale'
 
     def fill_table_from_hf(self, hf_state_dict):
@@ -215,10 +206,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             tp_start = tp_rank * per_partition
             tp_end = min((tp_rank + 1) * per_partition, total)
             dtype = emb.weight.dtype
-        # The fp8 shards must be multiplied by the scalar `weight_scale` before
-        # being written into the bf16 table. Checkpoints that store the table in
-        # bf16 directly have no such key; keep the raw values then (with a
-        # warning). Stashed so export_table_to_hf can re-quantize with it.
+        # Multiply fp8 shards by weight_scale before writing the bf16 table; bf16 checkpoints
+        # have no scale (warn). Stashed so export_table_to_hf can re-quantize with it.
         scale = None
         if self._NGRAM_SCALE_KEY in hf_state_dict:
             scale = hf_state_dict[self._NGRAM_SCALE_KEY].load().to(torch.float32)
@@ -245,12 +234,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
 
     @torch.no_grad()
     def iter_export_table_to_hf(self, prefix=''):
-        """Generator variant of ``export_table_to_hf``: produce one shard at a
-        time so the 100GB-scale table never accumulates on the exporting rank --
-        the consumer (the safetensors writer) drives the pace and each shard can
-        be released once written. Non-zero TP ranks execute the same all_reduces
-        but yield nothing. The collectives advance only while the generator is
-        being consumed.
+        """Generator variant of ``export_table_to_hf``: one shard at a time, the consumer drives
+        the pace and each shard is released once written. Non-zero TP ranks execute the same
+        all_reduces but yield nothing; collectives advance only while the generator is consumed.
         """
         with torch.no_grad():
             total = self.padded_vocab_size
@@ -268,22 +254,14 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                 tp_start = tp_rank * self.ngram_embedding.num_embeddings_per_partition
                 tp_end = min(tp_start + table.shape[0], total)
                 device = table.device
-            # Inverse of fill_table_from_hf: the checkpoint format is fp8 shards +
-            # scalar `weight_scale`, so divide by the scale stashed during loading
-            # and cast back to fp8. Without a known scale the values cannot be
-            # represented as fp8 + scale; keep the current dtype and warn.
-            # Updated BF16 parameters cannot be losslessly requantized with the
-            # original checkpoint scale. Only immutable host tables reuse it.
+            # Divide by the stashed scale and cast back to fp8; updated BF16 params cannot be
+            # losslessly requantized with the original scale, so only immutable host tables reuse it.
             scale = getattr(self, '_ngram_weight_scale', None) if self.cpu_offload else None
             if scale is None and self.cpu_offload:
                 get_logger().warning(f'`{self._NGRAM_SCALE_KEY}` was not seen during loading; exporting the PLE ngram '
                                      'embedding without re-quantizing to fp8.')
-            # Reduce on GPU: NCCL has no CPU backend, and the host table is pinned
-            # CPU. Each rank scatters its owned rows into shard chunks, sums across
-            # TP (rows are disjoint, so sum == gather), then rank 0 assembles the
-            # shard on CPU chunk by chunk. Chunking bounds the GPU transient: a
-            # shard can be far larger than the free VRAM left while the training
-            # state is still resident.
+            # Reduce on GPU (NCCL has no CPU backend): sum disjoint owned rows across TP, then
+            # rank 0 assembles the shard on CPU chunk by chunk to bound the GPU transient.
             elem_size = torch.tensor([], dtype=table.dtype).element_size()
             chunk_rows = max(1, _EXPORT_CHUNK_BYTES // max(1, table.shape[-1] * elem_size))
             out_dtype = torch.float8_e4m3fn if scale is not None else table.dtype
@@ -315,12 +293,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
 
     @torch.no_grad()
     def export_table_to_hf(self, hf_state_dict, prefix=''):
-        """Reverse of ``fill_table_from_hf``: write the current table back as HF
-        shards so a full-parameter checkpoint is self-contained. Works for both
-        the host-resident (``PLE_CPU_OFFLOAD=1``) table and the TP-sharded
-        ``VocabParallelEmbedding`` (the default, which receives gradients and so
-        must not be silently dropped from the checkpoint). Bulk API: consumes
-        :meth:`iter_export_table_to_hf` into ``hf_state_dict``.
+        """Reverse of ``fill_table_from_hf``: write the table back as HF shards. Works for both
+        the host-resident (``PLE_CPU_OFFLOAD=1``) table and the TP-sharded ``VocabParallelEmbedding``
+        (which receives gradients and must not be dropped). Bulk API over :meth:`iter_export_table_to_hf`.
         """
         for key, tensor in self.iter_export_table_to_hf(prefix):
             hf_state_dict[key] = tensor
@@ -351,11 +326,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         prepended here and dropped from the ids afterwards.
         """
         input_ids = input_ids.long()
-        # mcore-specific: training has no conv-state cache; a fresh request
-        # starts from eos context, so prepend it (the no-previous-state branch
-        # of transformers `forward` returns exactly this). The latest HF
-        # constructor also takes a cache-only `layer_idx`, which has no
-        # training counterpart.
+        # Training has no conv-state cache: prepend eos context (fresh request), matching
+        # the no-previous-state branch of transformers' forward.
         previous_context = input_ids.new_full((input_ids.shape[0], self.context_len), self.eos_token_id)
         token_history = torch.cat([previous_context, input_ids], dim=-1)
         shifted_tokens = [self._shift_right_ignore_eos(token_history, shift) for shift in range(self.ngram_size)]
@@ -392,10 +364,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         self._tp_group = parallel_state.get_tensor_model_parallel_group()
 
     def _host_lookup(self, ngram_ids):
-        # ngram_ids: [rows, L, nH] global ids in [0, padded_vocab_size).
-        # Triton fast path reads rows straight out of the pinned host table;
-        # otherwise fall back to a torch gather. Either way, all-reduce across
-        # TP (partitions are disjoint, so the sum is the full embedding).
+        # ngram_ids: [rows, L, nH] global ids; triton reads the pinned host table directly,
+        # else torch gather; all-reduce across TP (disjoint partitions, so sum == full).
         rows = gather_ple_rows(self.host_table, ngram_ids.reshape(-1), self.vocab_start, self.vocab_end)
         if rows is not None:
             rows = rows.view(*ngram_ids.shape, self.host_table.shape[-1])
@@ -506,17 +476,14 @@ class Qwen4ExpTextPLELayer(nn.Module):
         replicated_prefixes = ('key_proj', 'value_proj', 'norm_key', 'norm_query', 'norm_conv', 'conv1d')
         for name, param in self.named_parameters():
             if name.startswith(replicated_prefixes) or name.endswith('norm.weight'):
-                # The SP forward gathers the full sequence, so every TP rank already
-                # produces the complete gradient: sync the replicas with AVG instead of
-                # the SP SUM, which would amplify the grads by tp_size.
+                # The SP forward gathers the full sequence, so sync replicas with AVG, not
+                # the SP SUM (which would amplify grads by tp_size).
                 param.sequence_parallel = False
                 param.average_gradients_across_tp_domain = config.sequence_parallel
 
     def _short_conv(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Training variant of transformers `_short_conv` (no conv state cache):
-        # causal alignment is achieved by left-padding the conv input with
-        # zeros (equivalent to trimming the padded conv output), which is a
-        # no-op on fresh-request context.
+        # Training variant of _short_conv (no conv state cache): left-pad the conv input
+        # with zeros for causal alignment.
         hidden_states = hidden_states.transpose(1, 2)
         sequence_length = hidden_states.shape[-1]
         conv_input = F.pad(hidden_states, (self.short_conv_state_len, 0))
@@ -571,12 +538,9 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
     @staticmethod
     def _normalize_cu_seqlens(cu: Optional[torch.Tensor], total: int) -> Optional[torch.Tensor]:
-        """Align a (possibly padded/offset) cu_seqlens against the gathered full length.
-
-        Mirrors GatedDeltaNet._resolve_cu_seqlens for the SP-only case: accept a
-        global cumulative layout (possibly missing its leading 0 or carrying a
-        per-batch offset), and return a cu whose last entry equals ``total`` so it
-        indexes the gathered full-sequence tensor directly.
+        """Align a (possibly padded/offset) cu_seqlens against the gathered full length:
+        accept a missing leading 0 or a per-batch offset and return a cu whose last entry
+        equals ``total`` so it indexes the gathered full-sequence tensor directly.
         """
         if cu is None:
             return None
@@ -600,11 +564,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
     ) -> torch.Tensor:
         """hidden_states: [s, b, nH] (bsh) or thd [T, 1, nH]; input_ids: [b, s] or [1, T].
 
-        mcore-specific wrapper (no counterpart in transformers): TP needs no
-        special handling (replicated weights, full-width hidden between
-        blocks); under SP/CP the shard is gathered to the full sequence
-        (undoing SP first, then the CP zigzag), ``compute`` runs on the full
-        sequence, and the additive output is scattered back.
+        Under SP/CP the shard is gathered to the full sequence (undo SP first, then the CP
+        zigzag), ``compute`` runs on it, and the additive output is scattered back.
         """
         sp_on = (
             self.pg_collection is not None and self.config.sequence_parallel
@@ -620,9 +581,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, tensor_parallel_output_grad=False, group=self.pg_collection.tp)
         if cp_on:
-            # For packed (thd) inputs the data pipeline (swift get_batch_on_this_cp_rank)
-            # zigzag-splits hidden/input_ids per sample via cu_seqlens_q while keeping
-            # packed_seq_params itself global, so the undo uses the same cu.
+            # For packed thd inputs the pipeline zigzag-splits per sample via cu_seqlens_q while
+            # packed_seq_params stays global; the undo uses the same cu.
             psp_for_cp = packed_seq_params if thd else None
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, tensor_parallel_output_grad=True, group=parallel_state.get_context_parallel_group())
@@ -638,10 +598,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
                              'gpt_model is expected to pass the full, unsharded input_ids.')
 
         if thd:
-            # SP keeps one global cu_seqlens copy per rank; normalize padded/offset
-            # forms against the gathered total so cu indexes the full sequence.
-            # copy.copy (not dataclasses.replace) preserves dynamically attached
-            # fields such as `num_samples` that the data pipeline relies on.
+            # Normalize padded/offset cu against the gathered total; copy.copy (not
+            # dataclasses.replace) preserves dynamic fields like num_samples.
             cu = self._normalize_cu_seqlens(getattr(packed_seq_params, 'cu_seqlens_q', None), hidden_states.shape[0])
             psp = copy.copy(packed_seq_params)
             psp.cu_seqlens_q = cu
@@ -666,8 +624,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         thd = packed_seq_params is not None and getattr(packed_seq_params, 'qkv_format', 'bshd') == 'thd'
         if thd:
             num_samples = get_num_samples(packed_seq_params)
-            # PackedSeqParams.max_seqlen_q is declared `int` in mcore and swift
-            # normalizes it to int, so `.item()` would raise AttributeError;
+            # max_seqlen_q may be a plain int (swift normalizes it), so .item() would raise;
             # tolerate a 0-d tensor from other callers.
             max_seqlen_q = packed_seq_params.max_seqlen_q
             max_len = int(max_seqlen_q.item() if torch.is_tensor(max_seqlen_q) else max_seqlen_q)

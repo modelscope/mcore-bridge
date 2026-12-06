@@ -39,9 +39,7 @@ class DSAIndexer(McoreDSAIndexer):
         """All computations before topk."""
         from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
 
-        # =========================================
         # Gather inputs if sp is enabled
-        # =========================================
         if isinstance(packed_seq_params, tuple):
             packed_seq_params, rotary_pos_emb = packed_seq_params  # patch
         elif packed_seq_params is not None:
@@ -52,14 +50,10 @@ class DSAIndexer(McoreDSAIndexer):
             x = gather_from_sequence_parallel_region(x, group=self.pg_collection.tp)
             qr = gather_from_sequence_parallel_region(qr, group=self.pg_collection.tp)
 
-        # =========================================
         # Get sequence length and batch size
-        # =========================================
         seqlen, bsz, _ = x.size()
 
-        # =========================================
         # q linear and apply rope to q
-        # =========================================
         # [seqlen, batch, q_lora_rank] -> [seqlen, batch, index_n_heads * index_head_dim]
         q, _ = self.linear_wq_b(qr)
         # [seqlen, batch, index_n_heads * index_head_dim]
@@ -67,9 +61,7 @@ class DSAIndexer(McoreDSAIndexer):
         q = q.reshape(seqlen, bsz, self.index_n_heads, self.index_head_dim)
         q = self._apply_rope(q, rotary_pos_emb, cu_seqlens)  # mscale will be passed in by patch
 
-        # =========================================
         # k linear and apply rope to k
-        # =========================================
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_head_dim]
         k, _ = self.linear_wk(x)
         k = self.k_norm(k)
@@ -79,15 +71,11 @@ class DSAIndexer(McoreDSAIndexer):
         # [seqlen, batch, 1, index_head_dim] -> [seqlen, batch, index_head_dim]
         k = k.reshape(seqlen, bsz, self.index_head_dim)
 
-        # =========================================
         # Rotate activation
-        # =========================================
         q = rotate_activation(q)
         k = rotate_activation(k)
 
-        # =========================================
         # Prepare weights for index scores
-        # =========================================
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_n_heads]
         weights, _ = self.linear_weights_proj(x)
         weights = weights * (self.index_n_heads**-0.5) * self.softmax_scale
@@ -144,9 +132,8 @@ class DSAIndexer(McoreDSAIndexer):
             index_scores: Index scores [batch, seqlen, seqlen].
             topk_indices: Top-k indices [batch, seqlen, index_topk].
         """
-        # [seqlen, batch, index_n_heads * index_head_dim]
-        # [seqlen, batch, index_head_dim]
-        # [seqlen, batch, index_n_heads]
+        # q [seqlen, batch, index_n_heads * index_head_dim], k [seqlen, batch, index_head_dim],
+        # weights [seqlen, batch, index_n_heads]
         q, k, weights = self.forward_before_topk(x, qr, packed_seq_params)
 
         # [batch, seqlen, seqlen], [batch, seqlen, index_topk]

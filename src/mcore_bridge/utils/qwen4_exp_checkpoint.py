@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Validate Qwen4-Exp PLE assets and complete HF text-training checkpoints."""
 from __future__ import annotations
 import hashlib
 import os
@@ -30,8 +29,7 @@ def validate_ple_checkpoint(
 ) -> dict[str, dict[str, Any]]:
     """Check PLE assets without materializing the large embedding tables.
 
-    Hashes cover the small lookup buffers, not the table contents. Full checkpoint
-    file hashes belong to the experiment's source manifest.
+    Hashes cover only the small lookup buffers, not the table contents.
     """
     model_dir = Path(path)
     index_path = model_dir / 'model.safetensors.index.json'
@@ -147,10 +145,8 @@ def qwen4_exp_export_config(hf_config: Any, *, mtp_enabled: bool) -> Any:
     text_config = getattr(exported, 'text_config', exported)
     layer_types = getattr(text_config, 'layer_types', None)
     if layer_types is not None:
-        # Newer Transformers normalizes this checkpoint spelling to QSA at
-        # load time. Preserve the original portable spelling when exporting:
-        # the pinned SGLang Qwen4-Exp loader selects its QSA implementation
-        # through "full_attention", not "qwen_sparse_attention".
+        # Keep the portable spelling: the pinned SGLang loader selects QSA via
+        # "full_attention", not the normalized "qwen_sparse_attention".
         text_config.layer_types = [
             'full_attention' if kind == 'qwen_sparse_attention' else kind for kind in layer_types
         ]
@@ -196,8 +192,7 @@ def _checkpoint_inventory(directory: Path, ) -> tuple[dict[str, str], dict[str, 
         path = directory / filename
         if not path.resolve().is_relative_to(directory.resolve()):
             raise ValueError(f"Checkpoint shard escapes its directory: {path}")
-        # safe_open validates the file format before offsets are used for the
-        # same byte-accounting convention as MegatronEngine's index rebuild.
+        # safe_open validates the file format before offsets are read.
         with safe_open(path, framework='pt', device='cpu') as handle:
             with path.open('rb') as stream:
                 header_size = struct.unpack('<Q', stream.read(8))[0]
@@ -228,12 +223,11 @@ def restore_qwen4_exp_fixed_assets(
 ) -> dict[str, Any]:
     """Validate an HF export and restore only missing ``model.visual.*`` tensors.
 
-    Call on the saving rank after the bridge finished writing all tensor shards.
-    Callers own distributed error propagation and config/tokenizer preservation.
-    Each bucket is bounded by ``max_shard_size_bytes``; an indivisible larger
-    tensor gets its own shard. Existing tensors are never copied over. With MTP
-    disabled, only top-level ``mtp.*`` keys are allowed to be omitted; callers
-    may narrow that whitelist by providing exact ``omitted_mtp_keys``.
+    Call on the saving rank after all shards are written; callers own error
+    propagation and config/tokenizer preservation. Shards are bounded by
+    ``max_shard_size_bytes`` (a larger indivisible tensor gets its own shard);
+    existing tensors are never overwritten. With MTP disabled only top-level
+    ``mtp.*`` keys may be omitted, narrowable via exact ``omitted_mtp_keys``.
     """
     source = Path(source_path).resolve()
     output = Path(output_path).resolve()
@@ -264,9 +258,8 @@ def restore_qwen4_exp_fixed_assets(
     unknown = output_keys - source_keys
     if unknown:
         raise ValueError(f"Export contains unknown checkpoint tensors: {sorted(unknown)}")
-    # The bridge exports dequantized PLE tables in the parameter dtype.
-    # Their original FP8 scale must disappear, but only after every source
-    # shard has been exported with the same shape in the new representation.
+    # Dequantized PLE tables lose their FP8 scale, but only after every source
+    # shard is exported with the same shape in the new representation.
     ple_groups: dict[str, dict[int, str]] = {}
     for key in source_keys:
         match = re.fullmatch(

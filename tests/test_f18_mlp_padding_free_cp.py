@@ -1,25 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F18 / M01-1: the padding-free MLP token mask must match the CP-local hidden states.
-
-CODE_REVIEW_V5_FULL_20261129.md M01-1 (model/gpt_model.py:346-359, hybrid_model.py:78-80,
-modules/transformer_layer.py:400-411): the data pipeline already cuts a dense 4-D attention mask
-to the CP shard; ``TransformerLayer.forward``'s ``mlp_padding_free`` path folded it into a token
-mask and ``split_cp_inputs`` cut it AGAIN, so the mask was half the length of the local hidden
-states -> a boolean-index shape error under CUDA + CP>1 with padded rows.
-
-Fixed at HEAD ab2eb3f (the second split removed). This drives the REAL mcore-bridge
-``TransformerLayer.forward`` on 2 NCCL CP ranks with ``mlp_padding_free=True`` and a batch that
-contains padding rows.
-
-Oracle (independent of the product fold): the token mask length equals the local hidden-states
-sequence length, and the forward raises no shape error. Measured via (a) the boolean index
-``hidden_states[mask]`` succeeding (it requires exact length match), (b) an MLP forward pre-hook
-counting the real tokens fed to the MLP == the independently folded non-padding count, and
-(c) the output keeping the local [S, B, H] shape with padding positions zero.
-
-Reverse: restore the second split (``mask = split_cp_inputs(mask, None, 0)``) -> the mask halves
--> boolean-index shape error -> RED; restore -> GREEN.
-"""
 import os
 
 import pytest
@@ -72,10 +51,8 @@ def _layer(cp_size, device):
 
 
 def _dense_local_mask(local_seq, device):
-    """[B, 1, S_local, S_local] dense convention (True = not attendable), CP-local already.
-
-    Causal lower-triangular allow, plus the last PAD key positions padded for every query.
-    """
+    """[B, 1, S_local, S_local] dense mask (True = not attendable), CP-local; causal allow plus
+    the last PAD key positions padded for every query."""
     allow = torch.tril(torch.ones(local_seq, local_seq, dtype=torch.bool, device=device))
     allow[:, local_seq - PAD:] = False
     mask = ~allow  # True where NOT attendable

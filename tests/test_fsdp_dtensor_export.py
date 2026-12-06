@@ -1,16 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""``GPTBridge._get_weight`` gathers a Megatron-FSDP ``DTensor`` shard before its layout math.
-
-Under Megatron-FSDP the parameters are ``DTensor``s whose ``shape`` is the GLOBAL one while the
-storage is the rank's shard. The LoRA HF export reshapes ``lora_B`` by head (N1 / P16): dispatched
-onto the local shard it raised ``shape '[8,772,8]' is invalid for input of size 98816`` at the first
-save, on every rank, with or without context parallelism.
-
-PLAN (case | input | expected | failure it kills):
-dtensor | a ``Shard(0)`` DTensor over a one-rank CPU mesh | a plain tensor equal to the local one |
-the shard reaching the reshape / split layout math
-plain   | an ordinary tensor | the very same object | needless copies on every non-FSDP export
-"""
+"""A Megatron-FSDP ``DTensor`` shard must be gathered to a plain local tensor before export
+layout math; ordinary tensors pass through unchanged."""
 import os
 
 import pytest

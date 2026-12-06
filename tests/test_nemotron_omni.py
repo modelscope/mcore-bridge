@@ -1,10 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU contracts; no CUDA kernels or real TP/PP collectives.
-
-The wrapper/Hybrid forwards and bridge are real. Embeddings/decoder and vision
-features are small CPU doubles. NEMOTRON_OMNI_HF_DIR enables additional tests of
-verbatim official projector/EVS code with only the RADIO tower replaced.
-"""
+"""CPU contracts; NEMOTRON_OMNI_HF_DIR enables extra tests of the official projector/EVS code."""
 import ast
 import os
 import warnings
@@ -310,10 +305,8 @@ def test_hybrid_controls_without_media_or_defaults(monkeypatch, pre_process):
 
 
 def _skip_without_omni_transformers():
-    """The Omni loader and the official RADIO conversion target transformers>=5.16.1
-    (require_version in NemotronH_OmniLoader; conversion_mapping's reverse= kwarg). Older
-    installs exempt these cases; the version-guard contract itself stays pinned by
-    test_omni_loader_requires_tested_transformers_api with a mocked version."""
+    """The Omni loader and official RADIO conversion require transformers>=5.16.1; older
+    installs skip these cases (the version guard itself is tested with a mocked version)."""
     from packaging.version import Version
     import transformers
     if Version(transformers.__version__) < Version('5.16.1'):

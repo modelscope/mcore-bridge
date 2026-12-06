@@ -1,20 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""F18 / R-14: an expert carrying lora_A but no lora_B must fail loudly, not StopIteration.
-
-review2_20261128/report.md R-14 (confirmed review2 confirm/CONFIRM_REPORT.md:93): the expert
-branch of ``GPTBridge._set_mlp_state`` did ``reference = next(iter(member_b.values()))`` with no
-empty-set guard -- an expert with only lora_A crashed with a bare StopIteration.
-
-U5c_report.md R-14 (ut_gap_20261129): the fix at gpt_bridge.py:1072-1076 raises ValueError, but
-that raise is UNREACHABLE -- the unpaired-member guard at :1030-1034 fires first. The oracle is
-Python semantics of the extracted function, not the guard's location:
-
-  AST-extract ``_set_mlp_state``; hf_state_dict carries expert 1's ``lora_A`` without ``lora_B``
-  -> ValueError whose message contains 'lora_B'; add the missing ``lora_B`` -> no raise.
-
-Reverse control: restore the pre-fix state (BOTH guards removed -- they are redundant, either one
-alone still satisfies the oracle) -> bare StopIteration from ``next(iter(...))`` -> RED.
-"""
+"""An expert carrying lora_A but no lora_B must raise ValueError naming lora_B, not StopIteration."""
 import ast
 import re
 import textwrap
@@ -29,7 +14,7 @@ SRC = Path(__file__).resolve().parents[1] / 'src' / 'mcore_bridge' / 'bridge' / 
 
 
 class _LoraParallelLinearStub:
-    """The isinstance sentinel the extracted body checks against (AST extraction, per the row)."""
+    """The isinstance sentinel the extracted body checks against."""
 
 
 def _extract_set_mlp_state():
@@ -102,7 +87,7 @@ def test_paired_expert_lora_loads_without_raise():
 
 
 def test_adding_the_missing_lora_b_clears_the_refusal():
-    """The row's second half: supply expert 1's lora_B (up_proj zero-filled) -> no raise."""
+    """Supply expert 1's lora_B (up_proj zero-filled) -> no raise."""
     fn = _extract_set_mlp_state()
     calls = []
     state = _paired_state()
@@ -114,8 +99,8 @@ def test_adding_the_missing_lora_b_clears_the_refusal():
 
 
 def test_unpaired_guard_precedes_the_expert_guard():
-    """U5c's finding, measured: the :1030-1034 unpaired guard fires before the per-expert
-    :1072-1076 raise can be reached -- the refusal names the MEMBER, not the expert index."""
+    """The unpaired-member guard fires before the per-expert raise; the refusal names the
+    MEMBER, not the expert index."""
     fn = _extract_set_mlp_state()
     state = {'1.gate_proj.lora_A.weight': _lazy(torch.ones(2, 4))}
     with pytest.raises(ValueError) as excinfo:
@@ -124,9 +109,8 @@ def test_unpaired_guard_precedes_the_expert_guard():
 
 
 def test_every_expert_has_a_but_one_lacks_b_is_refused():
-    """The original R-14 shape: all experts carry lora_A (so the per-expert loop reaches the
-    empty member_b), expert 1 has no lora_B. Pre-fix this was a bare StopIteration from
-    ``next(iter(member_b.values()))``; now it must be a ValueError naming lora_B."""
+    """All experts carry lora_A but expert 1 has no lora_B: must raise ValueError naming
+    lora_B, not a bare StopIteration."""
     fn = _extract_set_mlp_state()
     state = {
         '0.gate_proj.lora_A.weight': _lazy(torch.ones(2, 4)),

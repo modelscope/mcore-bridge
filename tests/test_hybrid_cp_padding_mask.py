@@ -1,11 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""M01-1: with context parallelism, the padding mask is cut to the CP shard exactly once.
-
-The data pipeline (twinkle ``InputProcessor.split_cp``) already cuts a dense 4-D attention mask on its query
-and key axes with the same zigzag as ``input_ids``. ``HybridModel._get_padding_mask`` folded that mask into a
-[B, S] padding mask and cut it AGAIN: the result was half the length of the CP-local hidden states (G43: a
-crash under cp=2 with padded rows). Only a 2-D [B, S] mask arrives whole and still needs the cut.
-"""
+"""With CP, a dense 4-D mask is already CP-local; only a whole 2-D [B, S] mask still needs the cut."""
 from types import SimpleNamespace
 
 import pytest
@@ -45,12 +39,8 @@ def _dense_mask(batch=2, seq=8):
 
 @pytest.mark.parametrize('cp_size', [1, 2])
 def test_dense_mask_is_not_cut_twice(cuts, cp_size):
-    """M01-1: a dense 4-D mask is CP-local already; the padding mask folded from it must line up with the local
-    hidden states as is.
-
-    Kills: the second cut (the mask comes back half as long as the hidden states). Reverse: restore the
-    unconditional ``split_cp_inputs(padding_mask, None, 1)`` -> ``cuts`` has one entry and the length is 4.
-    """
+    """A dense 4-D mask is CP-local already; the folded padding mask must line up with the
+    local hidden states without a second cut."""
     padding_mask = HybridModel._get_padding_mask(_model(cp_size), _dense_mask())
     assert padding_mask.shape == (2, 8)  # one entry per LOCAL sequence position
     expected = torch.zeros(2, 8, dtype=torch.bool)

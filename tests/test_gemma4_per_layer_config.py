@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Gemma 4 attention dims must be read the same way before and after transformers 5.15 (per-layer configs).
-The parser functions are loaded from source so most cases run on CPU without Transformer Engine."""
+"""Gemma 4 attention dims must be read the same way before and after transformers 5.15 per-layer configs."""
 import ast
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -71,7 +70,7 @@ def test_attention_dims(case):
     _, sliding, full = _CASES[case]
     assert parser['get_gemma4_attention_dims'](config.text_config, 'sliding_attention') == sliding
     assert parser['get_gemma4_attention_dims'](config.text_config, 'full_attention') == full
-    # The generic mapping must not read per-layer attributes (it raised on transformers>=5.15).
+    # The generic mapping must not read per-layer attributes.
     res = parser['_convert_config'](config)
     assert res.get('kv_channels') in (None, sliding[0]) and res.get('num_query_groups') in (None, sliding[1])
 

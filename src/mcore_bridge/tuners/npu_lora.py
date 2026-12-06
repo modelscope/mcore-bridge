@@ -42,10 +42,8 @@ def is_expert_layer(base_layer) -> bool:
         has_moe_local_expert_grouping = _has_moe_local_expert_grouping(base_layer)
         if getattr(base_layer, 'expert_parallel', False):
             return has_moe_local_expert_grouping
-        # MCore's TEGroupedLinear requires is_expert=True at construction but
-        # does not retain that argument. With EP=ETP=1 there is no explicit
-        # expert communication, so use the TEGroupedMLP invariant: one grouped
-        # GEMM slot per local expert.
+        # TEGroupedLinear does not retain is_expert; with EP=ETP=1 use the TEGroupedMLP
+        # invariant: one grouped GEMM slot per local expert.
         return has_moe_local_expert_grouping
     return False
 
@@ -76,14 +74,8 @@ class NpuGroupedLoraLinear(nn.Module):
             if bias:
                 bias_param = nn.Parameter(torch.empty(output_size, device=device, dtype=dtype))
             if is_expert:
-                # Mark expert adapter parameters with the same topology metadata
-                # Megatron attaches to expert layers. Consumers such as the
-                # parameter/gradient buffer classify a parameter as expert from
-                # ``not getattr(param, 'allreduce', True)``; without it these
-                # per-expert adapters are treated as ordinary dense parameters
-                # and can be reduced over the wrong (dense TP/DP) group.
-                # ``allreduce=False`` still synchronizes replicas of the *same*
-                # expert through expert data parallel.
+                # Mark expert adapters with Megatron's expert topology metadata (allreduce=False
+                # etc.): without it they reduce over the wrong dense TP/DP group.
                 weight.allreduce = False
                 if bias_param is not None:
                     bias_param.allreduce = False
@@ -167,9 +159,8 @@ class NpuGroupedLoraLinear(nn.Module):
         return torch.cat(outputs, dim=0) if outputs else x.new_empty((*x.shape[:-1], self.output_size)), None
 
     def _can_use_grouped_matmul(self, x):
-        # PEFT's lora_bias=True adds a bias to LoRA-B and is not the mainstream
-        # Swift path. Keep that uncommon adapter shape on the generic PyTorch
-        # path until it is explicitly needed and verified.
+        # lora_bias=True is not the mainstream Swift path; keep that adapter shape on the
+        # generic PyTorch path until explicitly needed and verified.
         return is_torch_npu_available() and x.device.type == 'npu' and x.dim() == 2 and not self.use_bias
 
     def forward(self, x, m_splits):

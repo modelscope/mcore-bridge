@@ -194,9 +194,8 @@ def test_unreadable_weights_disables_mtp(tmp_path):
 
 
 def test_dspark_checkpoint_disables_standard_mtp_auto(tmp_path):
-    # Real DeepSeek-V4-Flash shape: the mtp.* draft stack is DSpark (main_proj/markov_head,
-    # no enorm/hnorm). Auto-enabling standard MTP on it crashes the export at the first
-    # enorm.weight lookup -- the draft weights belong to the DSpark/missing-weights path.
+    # A DSpark draft stack (main_proj/markov_head, no enorm/hnorm) must not auto-enable
+    # standard MTP; its weights belong to the DSpark/missing-weights path.
     _write_index(tmp_path, [f'mtp.{i}.main_proj.weight' for i in range(3)])
     config = SimpleNamespace(num_hidden_layers=4, num_nextn_predict_layers=3, dspark_block_size=5)
     meta = get_model_meta('deepseek_v4')

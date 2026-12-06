@@ -261,8 +261,7 @@ def _build_parity_models(moe=False,
                          sequence_parallel=False,
                          dtype=torch.float32,
                          optimized_dsa=False):
-    # The installed transformers (5.12.1) does not ship glm5_next yet; exempt these parity
-    # suites until the stack provides it (same env-gate class as the vllm/flash_attn skipifs).
+    # Skip when the installed transformers does not ship glm5_next.
     pytest.importorskip('transformers.models.glm5_next.modeling_glm5_next')
     from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
 
@@ -285,9 +284,8 @@ def _build_parity_models(moe=False,
 
 
 def _model_inputs(batch=2, sequence=6):
-    # Seeded per call. Under PP each stage initialises different modules, so the CUDA generator
-    # state -- and an unseeded draw -- differs per rank; the last stage would then compare
-    # activations produced from another rank's tokens against its own reference logits.
+    # Seeded per call: under PP each stage initialises different modules, so an unseeded draw
+    # would differ per rank and break the last stage's reference comparison.
     generator = torch.Generator(device='cuda').manual_seed(23)
     input_ids = torch.randint(1, 128, (batch, sequence), device='cuda', generator=generator)
     position_ids = torch.arange(sequence, device='cuda').unsqueeze(0).expand(batch, -1)
@@ -303,7 +301,7 @@ def _hf_logits(hf_model, lm_head, input_ids):
 
 def test_glm5_parser_preserves_heterogeneous_schedules():
     parsed = hf_to_mcore_config(_glm_config())
-    # Derived from text_config.model_type; no longer normalized to the registered name.
+    # Derived from text_config.model_type, not the registered name.
     assert parsed['llm_model_type'] == 'glm5_next_text'
     assert parsed['num_layers'] == 16
     assert parsed['hybrid_layer_pattern'] == 'K-K-K-DEKEKEKEDE'
@@ -321,11 +319,8 @@ def test_glm5_parser_preserves_heterogeneous_schedules():
 
 
 def test_glm5_registers_only_the_composite_model_type():
-    """HF `glm5_next` is the composite type; its sub-config types are not registered separately.
-
-    Same convention as qwen4_exp / qwen3_5 / glm4v: one multimodal mcore type, and training
-    without the vision tower is `--language_model_only`, not another model type.
-    """
+    """HF `glm5_next` is the composite type; sub-config types are not registered separately.
+    Training without the vision tower is `--language_model_only`, not another model type."""
     import mcore_bridge.model
     from mcore_bridge.model.register import get_mcore_model_type, get_model_meta
 
@@ -336,13 +331,8 @@ def test_glm5_registers_only_the_composite_model_type():
 
 
 def test_glm5_config_wires_the_patched_dev_guard(monkeypatch):
-    """ModelConfig must actually reach `require_glm5_hybrid` for this family.
-
-    The guard keys on `hf_model_type`: `llm_model_type` is derived from `text_config.model_type`,
-    so it reads `glm5_next_text` even for the official composite checkpoint. Keying on it disables
-    the guard silently, and a user on unpatched Megatron then gets an obscure failure deep in the
-    hybrid stack instead of the "requires Megatron dev with the #7054 patch" ImportError.
-    """
+    """ModelConfig must reach `require_glm5_hybrid`; the guard keys on `hf_model_type`, not
+    `llm_model_type` (which reads `glm5_next_text` even for the composite checkpoint)."""
     import mcore_bridge.model.mm_gpts.glm5_next as glm5_next
 
     calls = []
@@ -360,12 +350,9 @@ def test_glm5_config_wires_the_patched_dev_guard(monkeypatch):
 
 
 def glm5_kda_recurrent(query, key, value, decay, beta, initial_state=None):
-    """Mirrors transformers `recurrent_kimi_delta_attention` (single-token decode path).
-
-    Line-for-line: fp32 cast, then l2norm on q/k (+eps inside the sqrt, matching FLA), then
-    the `head_dim**-0.5` query scale, then the delta-rule recurrence. Test-only oracle: the
-    training path is Megatron dev's fused KDA, which forbids inference/cache entirely.
-    """
+    """Mirrors transformers `recurrent_kimi_delta_attention` (single-token decode path): fp32
+    cast, l2norm on q/k (+eps inside the sqrt, matching FLA), `head_dim**-0.5` query scale, then
+    the delta-rule recurrence. Test-only oracle."""
     input_dtype = query.dtype
     query = query.float()
     key = key.float()
@@ -395,17 +382,10 @@ def glm5_kda_recurrent(query, key, value, decay, beta, initial_state=None):
 
 
 def glm5_kpool_indices(query, key, head_weights, gate, ape, topk, kpool):
-    """Torch reference for the k-pool indexer selection.
-
-    Mirrors transformers `Glm5NextTextIndexer.forward` + `get_pooled_states` +
-    `append_visible_tail`, specialised to a single unpadded sequence: pooling starts at the
-    first visible token (HF's `first_key`), only complete pools are scored (HF's "a pool is
-    selectable only if its final token is visible"), and the incomplete causal tail is always
-    appended. Test-only oracle: the hybrid path runs Megatron dev's fused kernel, and the
-    former Triton kernel this once bit-compared was removed with the legacy GPTModel path.
-
-    O(seq_len) python loop -- reference only.
-    """
+    """Torch reference for the k-pool indexer selection, mirroring transformers
+    `Glm5NextTextIndexer.forward` + `get_pooled_states` + `append_visible_tail` for a single
+    unpadded sequence: only complete pools are scored and the incomplete causal tail is always
+    appended. O(seq_len) python loop -- test-only oracle."""
     seq_len, _, head_dim = query.shape
     width = min(seq_len, topk + kpool - 1)
     result = torch.full((seq_len, width), -1, dtype=torch.long, device=query.device)
@@ -419,9 +399,8 @@ def glm5_kpool_indices(query, key, head_weights, gate, ape, topk, kpool):
         pool_key = key[:complete_pools * kpool].view(complete_pools, kpool, head_dim)
         pool_gate = gate[:complete_pools * kpool].view(complete_pools, kpool, head_dim)
         pool_weight = torch.softmax((pool_gate.float() + ape.float()).transpose(0, 1), dim=0).transpose(0, 1)
-        # HF masks incomplete pools with -inf and `nan_to_num`s the softmax; only complete
-        # pools reach this point, so no masking is needed. HF then casts the probabilities
-        # back to the key dtype before the weighted sum, this stays in fp32.
+        # Only complete pools reach this point, so no -inf masking is needed; unlike HF this
+        # stays in fp32 for the weighted sum.
         pooled = (pool_key.float() * pool_weight).sum(dim=1)
         scores = F.relu(torch.einsum('hd,pd->hp', query[token_idx].float(), pooled) * scale)
         scores = torch.einsum('h,hp->p', head_weights[token_idx].float(), scores)
@@ -595,8 +574,7 @@ def test_glm5_mtp_bridge_roundtrip_matches_checkpoint_layout():
 def test_glm5_mtp_forward_backward_flows_grads_to_head():
     """The MTP loss path runs and every trainable MTP parameter receives a gradient.
 
-    BF16 (how GLM trains): the FP32 KDA backward routes through a TileLang kernel whose nvcc
-    toolchain is unrelated to MTP; BF16 uses the FLA/Triton chunk-KDA path.
+    BF16 uses the FLA/Triton chunk-KDA path; the FP32 KDA backward needs a TileLang/nvcc toolchain.
     """
     with _parallel_context():
         model, _ = _build_glm_mtp_model(mtp=1, dtype=torch.bfloat16)
@@ -777,14 +755,8 @@ def test_glm5_bf16_optimized_dsa_model_parity():
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=3e-2)
 
 
-# -----------------------------------------------------------------------------------------
-# padding_free / packed (thd) coverage.
-#
-# Production GLM-5.3 training runs with `--padding_free true`, and that is the only
-# configuration that builds `packed_seq_params` -- hence the only one that reaches the fused
-# Triton k-pool indexer and the TileLang SparseMLA kernels. Everything below pins both the
-# numerics and the fact that the fused paths ran.
-# -----------------------------------------------------------------------------------------
+# padding_free / packed (thd) coverage: only `--padding_free true` builds `packed_seq_params`,
+# so these cases pin both the numerics and that the fused Triton/TileLang paths ran.
 
 
 def _packed_inputs(lengths, vocab=128):
@@ -904,12 +876,8 @@ def test_glm5_tp2_sequence_parallel_forward_parity():
             actual = model(input_ids, position_ids, attention_mask, runtime_gather_output=True)
         torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
 
-        # padding_free / thd phase: bf16 with the production DSA dims, so the fused Triton
-        # indexer and TileLang SparseMLA run under TP+SP. Under sequence parallelism the packed
-        # row is scattered over the TP group, so its total length must be a multiple of
-        # tp_size -- ms-swift guarantees that by padding the row (`get_padding_to`), and the
-        # fixture picks lengths that already satisfy it. 5 and 7 are still not multiples of
-        # index_kpool, which is the case a kpool-aligned fixture cannot catch.
+        # bf16 thd phase with production DSA dims: under SP the packed row's total length must be
+        # a multiple of tp_size; lengths stay non-multiples of index_kpool to catch pool straddles.
         pytest.importorskip('tilelang')
         hf_model, lm_head, model, _, _ = _build_parity_models(
             tp=2, sequence_parallel=True, dtype=torch.bfloat16, optimized_dsa=True)
@@ -925,16 +893,8 @@ def test_glm5_tp2_sequence_parallel_forward_parity():
 
 
 def test_glm5_tp2_kda_sharded_state_dict_declares_global_shapes():
-    """`A_log` / `dt_bias` / `conv1d.weight` must be declared TP-sharded, not replicated.
-
-    Regression: `MegatronModule.sharded_state_dict`'s default records the *local* shard as the
-    global shape for any tensor it is not told about. At TP=1 the two coincide, so a converted
-    checkpoint loads and every forward/backward parity test above passes; at TP>=2 loading a
-    checkpoint dies with `CheckpointingException: Global shape mismatch for loaded
-    (torch.Size([4])) and expected ((2,)) tensor for key ...self_attention.A_log`. Compute never
-    reads this metadata, so only a dist-checkpointing assertion catches it -- which is why the
-    forward-parity tests did not.
-    """
+    """`A_log` / `dt_bias` / `conv1d.weight` must be declared TP-sharded with global shapes,
+    not replicated; only a dist-checkpointing assertion catches a local-shard-as-global bug."""
     if os.environ.get('GLM5_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with GLM5_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
     with _parallel_context(tp=2):
@@ -965,10 +925,8 @@ def test_glm5_tp2_kda_sharded_state_dict_declares_global_shapes():
                 'axis is not declared, so dist-checkpointing records the local shard as the global shape')
             assert tuple(sharded[key].local_shape) == local_shape, (
                 f'{key} local_shape is {tuple(sharded[key].local_shape)}, expected {local_shape}')
-            # Each TP rank must claim its own slice; two ranks claiming offset 0 would make a
-            # save silently drop half of the tensor. `global_offset` has one entry per dim and
-            # only the TP axis is offset, so the trailing dims stay 0 (matters for conv1d's 3D
-            # [channels, 1, kernel] weight).
+            # Each TP rank must claim its own slice; only the TP axis is offset, so trailing
+            # dims stay 0 (matters for conv1d's 3D [channels, 1, kernel] weight).
             expected_offset = (rank * local_shape[0], ) + (0, ) * (len(global_shape) - 1)
             assert tuple(sharded[key].global_offset) == expected_offset, (
                 f'{key} global_offset is {tuple(sharded[key].global_offset)} on rank {rank}, '
@@ -1072,9 +1030,7 @@ def test_glm5_ep2_forward_parity():
         _assert_hybrid_paths_ran(counts)
 
 
-# -----------------------------------------------------------------------------------------
 # Line-by-line alignment with transformers `modeling_glm5_next.py`.
-# -----------------------------------------------------------------------------------------
 
 
 def test_glm5_rmsnorm_variants_match_hf_bit_exactly():
@@ -1142,11 +1098,8 @@ def test_glm5_bridge_roundtrip_preserves_forward_logits():
 
 
 def test_glm5_bridge_roundtrip_keeps_mixed_precision_dtypes():
-    """A BF16 model must still export the FP32-only parameters as FP32.
-
-    The official checkpoint stores A_log/dt_bias/mHC base+scale/router correction bias and the
-    causal convolution in FP32, so the exported tensors must be FP32 regardless of params_dtype.
-    """
+    """A BF16 model must still export the FP32-only parameters (A_log/dt_bias/mHC base+scale/
+    router correction bias/causal conv) as FP32 regardless of params_dtype."""
     with _parallel_context():
         _, _, mcore_model, _, config = _build_parity_models(moe=True, dtype=torch.bfloat16)
         exported = _export_to_hf(config, mcore_model)
@@ -1396,11 +1349,8 @@ def test_glm5_vl_image_text_backward_produces_finite_grads():
 
 
 def test_glm5_vl_image_text_training_step_learns():
-    """Repeated image-text batches must drive the loss down and move the vision tower.
-
-    This is the end-to-end training assertion: forward through the ViT, backward into it, an
-    optimizer step, and observable weight updates -- not just finite gradients.
-    """
+    """Repeated image-text batches must drive the loss down and move the vision tower:
+    forward, backward, optimizer step, observable weight updates."""
     with _parallel_context():
         _, _, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
@@ -1433,10 +1383,8 @@ def test_glm5_vl_image_text_training_step_learns():
 
 
 def test_glm5_vl_image_text_checkpoint_roundtrip():
-    """A VL dist-checkpoint written after training must reload and reproduce logits.
-
-    Exercises the same save/load path that the 307B conversion uses, including visual.*.
-    """
+    """A VL dist-checkpoint written after training must reload and reproduce logits,
+    including visual.*."""
     with _parallel_context():
         _, _, mcore_model, _, config, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)

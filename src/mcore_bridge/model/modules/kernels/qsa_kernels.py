@@ -1,33 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""QSA sparse attention wrappers around the vendored tensor-core triton kernel.
+"""QSA sparse attention glue around the vendored triton kernel (``qsa_block_sparse_attn.py``).
 
-The kernel itself lives in ``qsa_block_sparse_attn.py`` (vendored from miles). This
-file owns the glue: the packed block form, sbhd<->thd flattening, context
-parallelism, and the ``core_attention`` shim.
-
-The indexer selects whole blocks on each document's own grid (``doc_start + m * R``),
-which need not sit on the global ``token // R`` grid. The packed path therefore builds
-``blk_base``/``tok_base``/``block_first``/``block_last`` from ``cu_seqlens`` in
-``_PackedBlockLayout``; ``qsa_sparse_attention_from_indices`` is global-grid only.
-
-WHY A KERNEL AT ALL (the decision this file encodes)
-    QSA needs a per-query key set, which as an attention mask is TE's
-    ``arbitrary`` type. TE refuses that under packing:
-    ``dot_product_attention.py:1347`` asserts ``"padding" in attn_mask_type``
-    whenever ``qkv_format == "thd"``, so a bool mask cannot express QSA there.
-    Context parallelism is blocked for a different reason -- block pooling needs
-    keys from other CP ranks, which the mask path never gathers.
-
-    So the layer picks by data shape, unless disabled via the ``QSA_SPARSE_KERNEL``
-    env var (then: full attention under thd/CP>1, bool mask otherwise):
-
-        thd (padding_free) or CP>1  ->  this kernel
-        sbhd and CP==1              ->  the indexer's bool mask on TE
-
-    The mask path is not a degraded fallback in that last case: both paths run
-    the same ``QSAIndexer._score_and_topk_blocks`` top-block selection, so they are
-    mathematically equivalent there, and the mask path measures *faster*
-    (8192: 8.4 s/it vs 25.9 s/it) because TE keeps the whole thing fused.
+The kernel handles thd packing and CP>1 (TE rejects arbitrary masks under thd and never gathers
+keys across CP); sbhd with CP==1 uses the indexer's bool mask on TE. ``QSA_SPARSE_KERNEL=0``
+disables the kernel (full attention under thd/CP>1, bool mask otherwise).
 """
 import torch
 
@@ -208,10 +184,8 @@ def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
     if q.shape[-1] & (q.shape[-1] - 1):
         raise RuntimeError(f'QSA sparse attention needs a power-of-two head dim, got {q.shape[-1]}.')
     if q.shape[0] != k.shape[0]:
-        # The kernel takes its key bound from the query count (T, Hq, D = q.shape,
-        # then `offs_k < T`), so unequal lengths would silently drop every key past
-        # len(q). Callers must equalise first -- _forward_cp does this by scattering
-        # the local query shard into a full-length buffer.
+        # The kernel bounds keys by len(q), so callers must equalise q/k lengths first
+        # (_forward_cp scatters the local query shard into a full-length buffer).
         raise ValueError(f'QSA sparse attention needs len(q) == len(k), got {q.shape[0]} vs {k.shape[0]}.')
     cu = _align_cu_seqlens(cu_seqlens, q.shape[0]) if cu_seqlens is not None else None
     if cu is None:
@@ -253,22 +227,13 @@ def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
 
 
 class QSASparseCoreAttention(torch.nn.Module):
-    """Drop-in ``core_attention`` that runs the QSA sparse triton kernel.
+    """Drop-in ``core_attention`` running the QSA sparse triton kernel.
 
-    The selection indices ride in on the ``attention_mask`` argument (int64) --
-    the one positional that mcore threads unchanged through both the plain and
-    the activation-checkpointed core-attention paths. Carrying them there (rather
-    than on a module attribute) means recompute under
-    ``recompute_modules=['core_attn']`` sees the same indices, and a stacked
-    microbatch cannot overwrite the selection between forward and its backward.
+    Selection indices ride in on ``attention_mask`` (int64) so activation recompute and stacked
+    microbatches see the same selection; bool/None masks fall through to the wrapped core_attention.
 
-    Any bool/None mask (or non-int tensor) falls through to the wrapped
-    core_attention, keeping the no-op / short-sequence path on TE's fused kernel.
-
-    Context parallelism (``cp_comm_type=all_gather``): q stays on the local CP
-    shard while k/v are gathered across the CP group and restored to logical
-    order; indices (full-sequence) are sliced to this rank's query rows. The
-    gather's backward reduce-scatters dk/dv to the local shards.
+    Under CP (``cp_comm_type=all_gather``) k/v are gathered and restored to logical order,
+    indices are sliced to local query rows, and the gather's backward reduce-scatters dk/dv.
     """
 
     def __init__(self, core_attention, config, softmax_scale=None):
@@ -277,9 +242,8 @@ class QSASparseCoreAttention(torch.nn.Module):
         # None -> resolved to 1/sqrt(head_dim) at call time, matching TE.
         self.softmax_scale = softmax_scale
         self.config = config
-        # The kernel tests selection membership per block of compress_ratio
-        # consecutive tokens, so this must be the same value the indexer expanded
-        # its top-k blocks with -- see the contract in qsa_block_sparse_attn.py.
+        # block_size must equal the indexer's compress_ratio: the kernel tests selection
+        # membership per block of that many consecutive tokens.
         self.block_size = config.indexer_compress_ratio
         if not self.block_size:
             raise ValueError('QSASparseCoreAttention needs config.indexer_compress_ratio to size the '
@@ -304,9 +268,8 @@ class QSASparseCoreAttention(torch.nn.Module):
                 out = self._forward_cp(query, key, value, attention_mask, scale, packed_seq_params, cu)
             else:
                 out = qsa_sparse_attention(query, key, value, attention_mask, scale, self.block_size, cu_seqlens=cu)
-            # mcore's sbhd core attention returns heads flattened ([s, b, h*d]);
-            # the kernel yields [s, b, h, d]. thd stays [t, h, d] -- mcore
-            # reshapes it itself right after (see attention.py thd branch).
+            # sbhd: flatten heads to [s, b, h*d] like mcore's core attention;
+            # thd stays [t, h, d] (mcore reshapes it itself).
             if out.dim() == 4:
                 out = out.reshape(out.shape[0], out.shape[1], -1)
             return out
@@ -342,10 +305,8 @@ class QSASparseCoreAttention(torch.nn.Module):
             sq, b = query.shape[0], query.shape[1]
             q_pos = _cp_query_global_positions(sq * cp_size, cp_size, cp_rank, device)
             kv_reorder = _cp_gathered_to_logical_order(sq * cp_size, cp_size, device)
-        # gather k/v across CP with a DIFFERENTIABLE all-gather (backward is a
-        # reduce-scatter, so dk/dv reach the local shards) and undo the zigzag
-        # shard into full logical order. A raw torch.distributed.all_gather is
-        # not differentiable -- reconstruct_tensor_cp is not usable here.
+        # Gather k/v with a DIFFERENTIABLE all-gather (backward reduce-scatters dk/dv) and undo
+        # the zigzag shard; raw torch.distributed.all_gather is not differentiable.
         cp_group = mpu.get_context_parallel_group()
         kv_reorder_t = kv_reorder
 
@@ -358,12 +319,8 @@ class QSASparseCoreAttention(torch.nn.Module):
         if thd and int(cu_q[-1]) != key_full.shape[0]:
             raise ValueError(f'QSA thd CP: cu_seqlens ends at {int(cu_q[-1])} but the gathered keys have '
                              f'{key_full.shape[0]} tokens; packed_seq_params do not match this shard.')
-        # The kernel derives the key bound from the query count (T, Hq, D = q.shape,
-        # then `offs_k < T`), so it structurally requires len(q) == len(k). Under CP
-        # the queries are a 1/cp_size shard while k/v are now full length, so scatter
-        # the local queries back into a full-length buffer, run, and take our rows
-        # out again. The padding rows carry an all-`-1` selection, which the kernel
-        # skips, so they cost tile launches but produce nothing.
+        # The kernel requires len(q) == len(k): scatter local queries into a full-length buffer,
+        # run, take our rows back; padding rows carry all -1 selection and produce nothing.
         if thd:
             local_idx = indices[q_pos]
             out_full = qsa_sparse_attention(

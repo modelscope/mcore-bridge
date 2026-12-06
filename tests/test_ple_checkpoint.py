@@ -1,9 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""PLE HF export and distributed checkpoint metadata with synthetic weights.
-
-Process groups and collectives are simulated; these are not multi-GPU or
-checkpoint save/load integration tests.
-"""
 from unittest.mock import Mock
 
 import pytest

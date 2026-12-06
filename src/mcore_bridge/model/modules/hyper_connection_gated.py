@@ -89,11 +89,8 @@ class Qwen4ExpTextGatedResidual(nn.Module):
             raise ValueError(f'Expected {self.hc_count * self.hidden_size} hyper-connection features, '
                              f'got {hyper_input.shape[-1]}.')
         hyper_input_normed = self.hc_norm(hyper_input)
-        # TELinear returns (output, bias); bias is None here (bias=False). The two
-        # linears stay outside the compiled helpers: TE modules do work inside a
-        # compiled region (verified), but keeping them out leaves TE's own fused
-        # kernels and FP8 bookkeeping untouched and limits the graph to the
-        # elementwise ops that actually benefit.
+        # TELinear returns (output, bias); keep the linears outside the compiled region so TE's
+        # own fused kernels and FP8 bookkeeping stay untouched.
         input_mix_weight = _mix_elementwise(self.input_mix_weight_down(hyper_input_normed)[0], self.hc_count)
         input_mix_weight = self.input_mix_weight_up(input_mix_weight)[0]
         mixed_input = _mix_and_reduce(input_mix_weight, hyper_input_normed, self.hc_count, self.hidden_size)

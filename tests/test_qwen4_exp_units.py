@@ -10,10 +10,8 @@ from torch import nn
 # Skip (rather than fail) on CPU-only machines so the file is safe to collect in CI.
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='qwen4_exp unit tests require a GPU')
 
-# bf16 rounding budget. The gated-residual chain is compiled, which reassociates
-# the mean-reduction in fp32 and drifts by ~1 ULP on the output and ~2 ULP on the
-# input grad (relative L1 ~2e-3), and the exact value is not reproducible between
-# runs. 4 ULP leaves headroom for that without hiding a real regression.
+# bf16 tolerance: the compiled gated-residual chain reassociates the fp32 mean reduction
+# (~1-2 ULP drift, not reproducible between runs); 4 ULP leaves headroom.
 _BF16_ULP = 2**-7
 _TOL = 4 * _BF16_ULP
 
@@ -41,9 +39,7 @@ def _make_config(hidden_size=256,
     return cfg
 
 
-# --------------------------------------------------------------------------
 # 1. QSA indexer selection vs the transformers reference loop
-# --------------------------------------------------------------------------
 def _rotate_half(x):
     x1 = x[..., :x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2:]
@@ -61,13 +57,8 @@ def _apply_rope(q, cos, sin, unsqueeze_dim=1):
 
 
 def _reference_select(indexer, hidden_states, cos, sin):
-    """The reference double loop: per query, re-pool blocks and take top-k.
-
-    Mirrors transformers Qwen4ExpTextQSAIndexer's selection (modeling_qwen4_exp.py
-    ~L667-702): only blocks fully inside the causal prefix are scored, the top
-    `block_topk` are expanded back to token ids, and the trailing tokens that do
-    not fill a whole block ("tail") are always visible.
-    """
+    """Reference double loop mirroring transformers Qwen4ExpTextQSAIndexer: only blocks fully
+    inside the causal prefix are scored, top `block_topk` expand to token ids, tail always visible."""
     s = hidden_states.shape[0]
     R = indexer.compress_ratio
     topk = indexer.block_topk
@@ -78,11 +69,8 @@ def _reference_select(indexer, hidden_states, cos, sin):
     if isinstance(qk, tuple):
         qk = qk[0]
     q, token_k = torch.split(qk, [nh * d, nkv * d], dim=-1)
-    # Mirrors the reference exactly (modeling_qwen4_exp.py ~L645-651):
-    #   * q goes through q_layernorm AND RoPE at its own position
-    #   * raw_keys stays RAW here -- k_layernorm is applied once, later, to the
-    #     pooled block keys only. Norming token_k up front (as an earlier version
-    #     of this test did) applies the norm twice and silently changes the scores.
+    # q gets q_layernorm AND RoPE at its own position; raw_keys stays RAW -- k_layernorm is
+    # applied once later to the pooled block keys only (norming up front applies it twice).
     q = indexer.q_layernorm(q.view(s, nh, d))
     q = _apply_rope(q.unsqueeze(0), cos.unsqueeze(0), sin.unsqueeze(0), unsqueeze_dim=2)[0]
     raw_keys = token_k.view(s, d)
@@ -108,10 +96,8 @@ def test_indexer_matches_reference():
     from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
     print('\n[1] QSAIndexer.selection_as_mask vs transformers reference loop')
     ok = True
-    # Shapes chosen so the selection is genuinely sparse: with budget/ratio =
-    # block_topk, sparsity needs num_blocks > block_topk, i.e. s > budget+ratio-1.
-    # A case at/below the budget is included too, where the model's own math makes
-    # every block selected (selection_as_mask must then report a no-op).
+    # Sparsity needs num_blocks > block_topk (s > budget+ratio-1); a below-budget case is
+    # included where every block is selected and selection_as_mask must report a no-op.
     cases = [
         # (seq_len, compress_ratio, budget, seed) -- includes non-multiples of the
         # ratio to exercise the tail, and two ratios to catch hardcoded 4s.
@@ -159,13 +145,8 @@ def test_indexer_matches_reference():
 
 
 def test_indexer_is_forward_only():
-    """The indexer participates in the forward but must take no gradient.
-
-    The selection is a discrete top-k turned into a bool mask, so the backbone
-    still differentiates normally while index_qk_proj / q_layernorm /
-    k_layernorm stay frozen. If a refactor ever makes the mask carry grad, the
-    "forward-only" design claim silently stops holding.
-    """
+    """The indexer participates in the forward but must take no gradient: the selection is a
+    discrete top-k bool mask, so index_qk_proj / q_layernorm / k_layernorm stay frozen."""
     from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
     print('\n[2] indexer is forward-only (mask is a constant, backbone still differentiates)')
     torch.manual_seed(0)
@@ -205,9 +186,7 @@ def test_indexer_is_forward_only():
                         'the forward-only design no longer holds')
 
 
-# --------------------------------------------------------------------------
 # 2. gated hyper-connection numerical equivalence
-# --------------------------------------------------------------------------
 def _gated_residual_eager(m, hyper_input):
     """The gated residual written out plainly, with no compiled helpers."""
     normed = m.hc_norm(hyper_input)
@@ -254,9 +233,7 @@ def test_gated_residual_equivalence():
     assert ok, 'numerical check failed; see printed relL1/diff above'
 
 
-# --------------------------------------------------------------------------
 # 3. host-offload table lookup
-# --------------------------------------------------------------------------
 def test_host_lookup_reference():
     """Single-rank host lookup must equal a plain gather of the same rows."""
     from types import SimpleNamespace
@@ -299,13 +276,10 @@ def test_host_lookup_tp_partition():
     assert ok, 'numerical check failed; see printed relL1/diff above'
 
 
-# --------------------------------------------------------------------------
 # 4. PLE fused gate+conv triton kernel
-# --------------------------------------------------------------------------
 def _fp32_chain(key, query, value, wk, wq, wc, conv_w, n, C, eps, dilation, seq_len):
-    """The fused chain in pure fp32 (what the kernel numerically implements):
-    grouped zero-centered RMSNorms, gate transform, sigmoid*value, norm_conv,
-    causal dilated depthwise conv + SiLU + residual; one cast to bf16 at the end."""
+    """The fused chain in pure fp32: grouped zero-centered RMSNorms, gate transform,
+    sigmoid*value, norm_conv, causal dilated depthwise conv + SiLU + residual; one bf16 cast."""
     import torch.nn.functional as F
     T = key.shape[0]
     k = key.view(T, n, C).float()
@@ -331,12 +305,8 @@ def _fp32_chain(key, query, value, wk, wq, wc, conv_w, n, C, eps, dilation, seq_
 
 
 def test_ple_fused_kernel():
-    """The triton gate+conv chain vs its fp32 formulation, fwd+bwd.
-
-    bf16 inputs (as in training), fp32 accumulation inside the kernels, one
-    dtype cast at the output -- so the fp32 reference is the strict contract;
-    against the module's bf16-intermediate torch path the kernel drifts by
-    design (see ple_fused_parity.py for the measured distribution)."""
+    """The triton gate+conv chain vs its fp32 formulation, fwd+bwd: bf16 inputs, fp32
+    accumulation, one output cast -- the fp32 reference is the strict contract."""
     from mcore_bridge.model.modules.kernels.ple_kernels import HAVE_TRITON, ple_gate_conv_triton
     print('\n[6] PLE fused gate+conv kernel vs fp32 reference (fwd+bwd)')
     if not HAVE_TRITON:
@@ -392,8 +362,7 @@ def test_ple_fused_kernel():
 
 def test_indexer_indices_match_reference():
     """selection_as_token_indices (the sparse-kernel input) must select exactly the tokens the
-    transformers reference loop selects. A drift here means the kernel attends a
-    different set than the validated mask path -- invisible without this test."""
+    transformers reference loop selects, or the kernel attends a different set than the mask path."""
     from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
     print('\n[7] QSAIndexer.selection_as_token_indices == reference allowed set (sbhd)')
     ok = True
@@ -486,12 +455,8 @@ def test_indexer_indices_packed():
 
 
 def test_indexer_mrope_batch():
-    """Selection must stay per-sample when freqs carry a real batch dim.
-
-    mrope hands mcore a ``[s, b, 1, rot]`` freq tensor (rope_utils.py:344 keys off
-    ``freqs.shape[1] > 1``). Flattening that to ``[s, b*rot]`` folds batch into the
-    rotary feature dim, so ``rot`` becomes ``b*rot`` and every sample gets the wrong
-    angles. Every other indexer test runs b=1, where ``b*rot == rot`` hides it."""
+    """Selection must stay per-sample when freqs carry a real batch dim: flattening [s, b, 1, rot]
+    to [s, b*rot] folds batch into the rotary feature dim and gives every sample wrong angles."""
     from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
     print('\n[9] QSAIndexer per-sample selection under mrope freqs (b=2)')
     torch.manual_seed(11)
@@ -520,16 +485,8 @@ def test_indexer_mrope_batch():
 
 
 def test_indexer_is_parallelism_agnostic():
-    """The indexer must select on exactly the sequence it is handed.
-
-    By design the layer gathers SP / undoes CP *before* calling, so
-    ``_score_and_topk_blocks`` sizes everything from ``hidden_states.shape[0]``
-    and never rescales by ``tensor_model_parallel_size``. This pins that: with
-    ``sequence_parallel=True`` and ``tp>1`` set on the config, a length-``s``
-    input must give the identical result as the plain single-rank config -- if
-    the indexer secretly multiplied ``s`` by ``tp_size`` it would build
-    mask/index tensors at the wrong length (the bug an in-indexer gather would
-    reintroduce)."""
+    """The indexer must select on exactly the sequence it is handed: the layer gathers SP / undoes
+    CP before calling, so it never rescales lengths by tensor_model_parallel_size."""
     from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
     print('\n[10] QSAIndexer ignores SP/TP config: selects on the given sequence length')
     ok = True

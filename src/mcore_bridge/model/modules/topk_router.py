@@ -34,11 +34,8 @@ class TopKRouter(McoreTopKRouter):
             else:
                 self.expert_bias_vl = None
 
-        # mcore builds a mask-unaware ``RouterReplay`` when ``moe_enable_routing_replay`` is set; swap in
-        # our mask-aware subclass so selective replay (a per-token ``replay_mask``) works. Drop the orphaned
-        # mcore instance from the global registry first so it stays 1:1 per layer and ``set_replay_data`` /
-        # ``get_recorded_data`` keep lining up. mcore's ``routing()`` forwards ``self.router_replay`` into
-        # ``get_replay_topk``, so the subclass is picked up with no further wiring.
+        # Swap mcore's mask-unaware RouterReplay for the mask-aware subclass; drop the orphaned
+        # instance from the global registry first so it stays 1:1 per layer.
         if getattr(self, 'router_replay', None) is not None and not isinstance(self.router_replay, MaskedRouterReplay):
             RouterReplay.global_router_replay_instances.remove(self.router_replay)
             self.router_replay = MaskedRouterReplay()
@@ -77,12 +74,8 @@ class TopKRouter(McoreTopKRouter):
             self.expert_bias = original_expert_bias
 
     def _hash_routing(self, logits: torch.Tensor, input_ids: torch.Tensor):
-        # Hash layers pick experts from the fixed ``tid2eid`` table, so mcore's ``routing()`` bypasses
-        # ``router_replay`` for them entirely -- leaving R2 RECORD with a gap at every hash layer and a
-        # per-layer recorded tensor that no longer lines up. Record the hash decision here (mirroring the
-        # learned-router path) so a DeepSeek-V4 checkpoint with hash layers still yields complete R2
-        # routing. Under force-load-balancing / force-biased the effective choice is a plain top-k on the
-        # logits rather than the table, so record that instead to match what the forward actually used.
+        # Hash layers bypass router_replay in mcore's routing(); record the hash decision here
+        # (or the effective top-k under force-load-balancing/biased) so R2 routing stays complete.
         probs, routing_map = super()._hash_routing(logits, input_ids)
         router_replay = getattr(self, 'router_replay', None)
         if router_replay is not None and router_replay.router_replay_action == RouterReplayAction.RECORD:
@@ -100,10 +93,8 @@ class TopKRouter(McoreTopKRouter):
         Update expert bias and tokens_per_expert
         Prevent extra local tokens accumulation on evaluation or activation recomputation
         """
-        # The frozen_expert_bias gate is the bridge's own addition (the LoRA-freeze patch pins the
-        # bias); the counting body mirrors the CURRENT upstream, including the dense-indices form a
-        # flex token dispatcher produces -- the bool-only form sums expert IDs there and silently
-        # corrupts the bias updates.
+        # The counting body mirrors upstream including the dense-indices form a flex token
+        # dispatcher produces; a bool-only form would sum expert IDs and corrupt bias updates.
         if self.enable_expert_bias and not getattr(self, 'frozen_expert_bias', False) and torch.is_grad_enabled():
             with torch.no_grad():
                 use_dense_indices = routing_map.dtype != torch.bool

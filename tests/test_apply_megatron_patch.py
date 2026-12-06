@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Installer regressions using real patch/git executables, without Torch or CUDA."""
 import difflib
 import hashlib
 import importlib.util

@@ -132,12 +132,8 @@ def resolve_mtp_num_layers(model_meta: 'ModelMeta',
     prefix = model_meta.mtp_prefix
     if not prefix:
         return None
-    # DSpark checkpoints (V4-Flash / V4.1) store their draft stack under the same mtp.*
-    # namespace but in a different layout (main_proj / markov_head, no enorm/hnorm);
-    # dspark_block_size is the marker that tells them apart from standard MTP (same rule as
-    # ModelConfig.__post_init__). The standard-MTP converter cannot consume that layout --
-    # auto-enabling it here crashes the export on the first enorm.weight lookup -- so the
-    # draft weights must stay on the DSpark / save_missing_weights path instead.
+    # DSpark checkpoints share the mtp.* namespace but dspark_block_size marks them; the
+    # standard-MTP converter cannot consume that layout, so leave them to the DSpark path.
     for config in (hf_config, _cfg_get(hf_config, 'text_config')):
         if _cfg_get(config, 'dspark_block_size'):
             if warn:

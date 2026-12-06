@@ -47,9 +47,8 @@ class OLMoESelfAttention(SelfAttention):
             config=self.config,
             eps=self.config.layernorm_epsilon,
         )
-        # These norms operate on the gathered (TP-replicated) tensor, so they must
-        # NOT participate in the cross-TP SP/QK-layernorm grad AllReduce,
-        # otherwise the gradients will be amplified by tp_size.
+        # These norms run on the gathered (TP-replicated) tensor: exclude them from the cross-TP
+        # SP/QK-layernorm grad AllReduce or gradients are amplified by tp_size.
         for norm in (self.q_norm, self.k_norm):
             for p in norm.parameters():
                 p.sequence_parallel = False

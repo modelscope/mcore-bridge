@@ -56,10 +56,8 @@ class MuseGlimmerVit(HuggingFaceVit):
         # scattered into `inputs_embeds`.
         self.perception_emb_norm = MuseGlimmerRMSNormNoScale(
             hf_config.text_config.hidden_size, eps=hf_config.text_config.rms_norm_eps)
-        # HF wraps the token embedding in `MuseGlimmerTextNormedEmbedding`, which applies a weightless
-        # RMSNorm on top of the lookup. Megatron's VocabParallelEmbedding has no such hook, so it is
-        # applied here -- before the vision scatter, since vision embeddings carry
-        # `perception_emb_norm` instead and must not be normalized twice.
+        # HF applies a weightless RMSNorm on the token embedding; apply it here before the vision
+        # scatter (vision embeddings carry perception_emb_norm and must not be normalized twice).
         self.embed_norm = MuseGlimmerRMSNormNoScale(
             hf_config.text_config.hidden_size, eps=hf_config.text_config.rms_norm_eps)
 
@@ -117,9 +115,8 @@ class MuseGlimmerSelfAttention(SelfAttention):
         text_config = config.hf_config.text_config
         submodules = self._strip_qk_layernorm(submodules)
         super().__init__(config, submodules, *args, **kwargs)
-        # HF normalizes q/k with a scale-free RMSNorm, so there is no weight to bridge; the parent
-        # applies these two modules itself. The query is additionally multiplied by a constant while
-        # the key is left untouched.
+        # q/k norms are scale-free (no weight to bridge); the parent applies them, and the
+        # query additionally gets a constant scale.
         self.q_layernorm = MuseGlimmerRMSNormNoScale(self.hidden_size_per_attention_head, eps=text_config.rms_norm_eps)
         self.k_layernorm = MuseGlimmerRMSNormNoScale(self.hidden_size_per_attention_head, eps=text_config.rms_norm_eps)
         self.qk_scale_factor = text_config.qk_scale_factor
@@ -138,9 +135,8 @@ class MuseGlimmerSelfAttention(SelfAttention):
             tp_comm_buffer_name='gate_proj',
             tp_group=self.pg_collection.tp,
         )
-        # HF gates the attention output with the *pre-attention* activation right before the output
-        # projection. Stashing the gate and applying it through a pre-hook on `linear_proj` keeps the
-        # `(output, bias)` contract of `SelfAttention.forward` intact for the inference paths.
+        # HF gates the attention output with the pre-attention activation; apply it via a pre-hook
+        # on linear_proj to keep SelfAttention.forward's (output, bias) contract intact.
         self._attn_gate = None
         self.linear_proj.register_forward_pre_hook(self._apply_attn_gate)
 
@@ -161,16 +157,14 @@ class MuseGlimmerSelfAttention(SelfAttention):
         return submodules
 
     def get_query_key_value_tensors(self, hidden_states, key_value_states=None, *args, **kwargs):
-        # The parent already applies `q_layernorm` / `k_layernorm` (our scale-free RMSNorm) on the
-        # per-head view, so only the constant query scale is left to add. Re-normalizing here would
-        # be a no-op at best and would cancel the scale at worst, since RMSNorm is scale-invariant.
+        # The parent already applies the scale-free q/k norms; only add the constant query scale
+        # (re-normalizing here would cancel it, RMSNorm being scale-invariant).
         query, key, value = super().get_query_key_value_tensors(hidden_states, key_value_states, *args, **kwargs)
         return query * self.qk_scale_factor, key, value
 
     def _input_layernorm(self, hidden_states: Tensor) -> Tensor:
-        # `TransformerLayer.input_layernorm` is an IdentityOp: the real norm is fused into
-        # `linear_qkv` (TELayerNormColumnParallelLinear), so `forward` receives the *un-normalized*
-        # hidden states. HF feeds `gate_proj` the normalized ones, hence the recomputation here.
+        # input_layernorm is IdentityOp (norm fused into linear_qkv), so forward receives
+        # un-normalized hidden states; HF feeds gate_proj the normalized ones.
         module = self.linear_qkv
         # With LoRA the fused linear is wrapped, and the norm weight stays on the base layer.
         while not hasattr(module, 'layer_norm_weight'):
@@ -199,17 +193,15 @@ class MuseGlimmerTransformerLayer(TransformerLayer):
         super().__init__(config, submodules, *args, **kwargs)
         text_config = config.hf_config.text_config
         hidden_size = config.hidden_size
-        # Sandwich norm: HF uses `rms_norm_eps` for the two pre-norms (handled by the parent through
-        # `linear_qkv.layer_norm_weight` / `linear_fc1.layer_norm_weight`) but a much smaller
-        # `post_norm_eps` for the two post-norms.
+        # Sandwich norm: the pre-norms use rms_norm_eps (parent handles them); the two
+        # post-norms use the much smaller post_norm_eps.
         post_eps = text_config.post_norm_eps
         self.post_attention_layernorm = build_module(TENorm, hidden_size=hidden_size, config=config, eps=post_eps)
         self.post_feedforward_layernorm = build_module(TENorm, hidden_size=hidden_size, config=config, eps=post_eps)
         # `layer_rope_theta[i] == 0` marks a NoPE layer: HF passes `position_embeddings=None` there.
         self.use_rope = bool(text_config.layer_rope_theta[self.layer_number - 1])
-        # The post-norms must run on the sublayer output *before* the residual add. Injecting them as
-        # module hooks keeps the parent's `_forward_attention` / `_forward_mlp` (and their offload,
-        # recompute and fused-TP paths) untouched instead of reproducing that body here.
+        # Post-norms run on the sublayer output before the residual add; module hooks keep the
+        # parent's offload/recompute/fused-TP paths untouched.
         self.self_attention.register_forward_hook(self._norm_attn_output)
         self.mlp.register_forward_hook(self._norm_mlp_output)
         if not self.use_rope:
@@ -265,9 +257,8 @@ class MuseGlimmerBridge(MultimodalGPTBridge):
 
     def _set_layer_attn(self, mg_layer, hf_state_dict, layer_idx: int, to_mcore: bool):
         hf_state_dict = super()._set_layer_attn(mg_layer, hf_state_dict, layer_idx, to_mcore)
-        # The module has to be `self_attention` rather than the layer: `_get_tp_split_dim` resolves LoRA
-        # keys from the *front* (`key.lora_B.default.weight`), so any extra prefix would hide `gate_proj`
-        # from `additional_dim0_keys` and the adapter would be saved as an un-gathered TP shard.
+        # Key by self_attention, not the layer: _get_tp_split_dim resolves LoRA keys from the
+        # front, and an extra prefix would save the adapter as an un-gathered TP shard.
         mg_attn = None if mg_layer is None else mg_layer.self_attention
         self._set_state_dict(mg_attn, 'gate_proj.weight', hf_state_dict, f'{self.hf_attn_prefix}.gate_proj.weight',
                              to_mcore)

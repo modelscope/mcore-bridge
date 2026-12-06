@@ -15,16 +15,9 @@ from .mtp import get_physical_mtp_depth
 
 
 class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
-    """Thin adapter over megatron-core's HybridModel.
-
-    Upstream `HybridModel` already covers embedding, the hybrid layer stack, MTP
-    (via `process_mtp_loss`) and the loss/logits tail, so only two things are added
-    here:
-
-    1. Translate `ModelConfig` into the upstream constructor signature.
-    2. Build `padding_mask`, which upstream takes as a forward argument but never
-       computes. Deriving it needs the CP size, the TP size and the current TP rank,
-       so it stays on this side rather than leaking into the caller.
+    """Thin adapter over megatron-core's HybridModel: translates `ModelConfig` into the upstream
+    constructor and builds `padding_mask` (needs the CP size, TP size and current TP rank, so it
+    stays on this side rather than leaking into the caller).
     """
 
     config: ModelConfig
@@ -78,11 +71,8 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
             return None
         padding_mask = ~attention_mask.bool() if attention_mask.dim() == 2 else attention_mask.all(dim=(1, 2))
         if self.config.context_parallel_size > 1 and attention_mask.dim() == 2:
-            # Only a 2-D [B, S] mask arrives whole: the data pipeline (twinkle InputProcessor.split_cp)
-            # cuts a dense 4-D mask on its query and key axes with the same zigzag as input_ids, so the
-            # padding mask derived from it is CP-local already. Splitting that again (the dd87143-era cut,
-            # from when the pipeline delivered a full mask) halves an already-local sequence -- the same
-            # double split GPTModel.forward dropped.
+            # A dense 4-D mask arrives already CP-local (the data pipeline zigzag-cuts both axes
+            # like input_ids); splitting it again would double-split the local sequence.
             padding_mask = split_cp_inputs(padding_mask, None, 1)
         tp_size = self.config.tensor_model_parallel_size
         if self.config.sequence_parallel and tp_size > 1:
