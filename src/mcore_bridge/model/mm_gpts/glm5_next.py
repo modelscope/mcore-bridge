@@ -634,9 +634,8 @@ class Glm5NextLoader(ModelLoader):
         config.mscale_all_dim = MLATransformerConfig.mscale_all_dim
         config.cache_mla_latents = MLATransformerConfig.cache_mla_latents
         config.enable_hyper_connections = True
-        # Set mtp_hybrid_override_pattern here, not in the parser: it is a Megatron
-        # TransformerConfig field, so ModelConfig(**values) would TypeError before
-        # require_glm5_hybrid() could name the fix. The MTP inner block is plain DSA + MoE.
+        # Set mtp_hybrid_override_pattern here, not in the parser: it is a Megatron TransformerConfig
+        # field, so ModelConfig(**values) would TypeError before require_glm5_hybrid() could name the fix.
         config.mtp_hybrid_override_pattern = 'DE'
         config.mhc_norm_eps_inside_sqrt = config.mhc_keep_mappings_in_fp32 = True
         config.mhc_learned_output_contract = False
