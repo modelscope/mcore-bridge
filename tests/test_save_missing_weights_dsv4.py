@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Verify `save_missing_weights` against a synthetic DeepSeek-V4 checkpoint.
 
 The real DeepSeek-V4-Flash-0731 is far too large to test with, so this builds a

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """PLE fused numerics and opt-in GPU regressions beyond the int32 boundary."""
 import importlib.util
 import math

@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Verify that `save_weights(save_missing_weights=True)` restores tensors that
 Megatron never materializes.
 

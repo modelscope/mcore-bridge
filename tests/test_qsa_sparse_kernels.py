@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """QSA sparse attention numerical and long-context address regressions."""
 import os
 

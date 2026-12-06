@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Verify the PLE ngram embedding FP8 <-> bf16 `weight_scale` handling.
 
 FP8 checkpoints store the PLE ngram embedding table as F8_E4M3 shards plus a

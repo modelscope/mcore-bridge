@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import hashlib
 import importlib.util

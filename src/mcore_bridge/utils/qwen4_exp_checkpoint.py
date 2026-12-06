@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """Validate Qwen4-Exp PLE assets and complete HF text-training checkpoints."""
 from __future__ import annotations
 import hashlib

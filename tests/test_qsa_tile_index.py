@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 """CPU-only: a packed selection must attend exactly its keys, and the tile map must
 list every attended key's tile."""
 import random
