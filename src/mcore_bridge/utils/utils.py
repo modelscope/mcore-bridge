@@ -52,12 +52,6 @@ def get_env_args(args_name: str, type_func: Callable[[str], _T], default_value: 
 
 
 def use_ngram_embedding_cpu_offload() -> bool:
-    """Keep the n-gram table in host memory; on by default.
-
-    The table is far larger than the rest of the weights and is frozen, so every backend
-    (and every other framework we compared against) keeps it out of the accelerator. Set
-    `NGRAM_EMBEDDING_CPU_OFFLOAD=0` to leave it on device instead.
-    """
     if 'NGRAM_EMBEDDING_CPU_OFFLOAD' in os.environ:
         return get_env_args('NGRAM_EMBEDDING_CPU_OFFLOAD', bool, True)
     return get_env_args('PLE_CPU_OFFLOAD', bool, True)
