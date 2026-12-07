@@ -191,6 +191,13 @@ class TransformerLayer(McoreTransformerLayer):
         self.mlp_bda = build_module(submodules.mlp_bda)
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
 
+        # mcore 0.20's forward reads these; the forked __init__ replaces upstream's, so it must set them
+        # too. 0.18/0.19 never read them, so no version guard is needed.
+        self.mhc_checkpoint_input_layernorm = not isinstance(self.input_layernorm, IdentityOp)
+        self.mhc_checkpoint_pre_mlp_layernorm = not isinstance(self.pre_mlp_layernorm, IdentityOp)
+        self._padding_mask_shape_seen = None
+        self._cuda_graph_padding_mask_shape = None
+
         self.recompute_input_layernorm = False
         self.recompute_pre_mlp_layernorm = False
         self.recompute_mlp = False
