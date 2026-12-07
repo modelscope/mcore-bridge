@@ -31,12 +31,6 @@ env:
   MODELSCOPE_ENVIRONMENT: ci
   MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN }}
   GPUS_PER_SLOT: 2
-  # The CI image bakes filter.lfs.required=true into /etc/gitconfig but ships a broken git-lfs
-  # hook setup, so actions/checkout fails its git subprocess on the post-merge step. None of
-  # these repos track LFS objects, so relaxing the requirement is safe.
-  GIT_CONFIG_COUNT: 1
-  GIT_CONFIG_KEY_0: filter.lfs.required
-  GIT_CONFIG_VALUE_0: "false"
 
 jobs:
   test:
@@ -47,6 +41,11 @@ jobs:
       image: ${{ vars.CI_GPU_IMAGE }}
       options: --gpus all --shm-size=16gb --volume=${{ vars.CI_MODELSCOPE_CACHE }}:/root/.cache/modelscope
     steps:
+      # The CI image bakes filter.lfs.required=true into /etc/gitconfig but ships a broken
+      # git-lfs hook setup, so actions/checkout fails its git subprocess on the post-merge
+      # step. None of these repos track LFS objects, so relaxing the requirement is safe.
+      - name: Relax LFS filter requirement
+        run: git config --global filter.lfs.required false
       - uses: actions/checkout@v4
       - name: Claim this slot's GPUs
         run: .github/slot_devices.sh >> "$GITHUB_ENV"
