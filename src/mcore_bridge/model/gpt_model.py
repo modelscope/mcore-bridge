@@ -492,7 +492,7 @@ class GPTModel(McoreGPTModel):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        if self.mtp_process and labels is not None:
+        if self.mtp_process and (labels is not None or loss_mask is not None):
             # Extract bridge-specific params from extra_block_kwargs before
             # forwarding to the MTP block.
             ebk = dict(extra_block_kwargs or {})
