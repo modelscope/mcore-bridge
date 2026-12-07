@@ -116,6 +116,7 @@ class MultimodalGPTModel(MegatronModule):
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
         mtp_labels: torch.Tensor = None,
+        loss_mask: torch.Tensor = None,
         # Name runtime_gather_output explicitly: left to **kwargs it would be dropped into
         # extra_block_kwargs and a TP caller would get the local vocab shard back.
         runtime_gather_output: Optional[bool] = None,
@@ -163,6 +164,7 @@ class MultimodalGPTModel(MegatronModule):
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
             runtime_gather_output=runtime_gather_output,
+            loss_mask=loss_mask,
             extra_block_kwargs=kwargs,
         )
 

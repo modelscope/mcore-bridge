@@ -13,6 +13,7 @@ from megatron.core import mpu, parallel_state
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.module import MegatronModule
+from transformers.utils import is_torch_npu_available
 
 try:
     from megatron.core.transformer.module import mark_keep_in_fp32
@@ -39,7 +40,8 @@ from mcore_bridge.model.modules.engram import (
     build_deepseek_v41_engram_config,
     has_native_engram,
 )
-from mcore_bridge.utils import is_master
+from mcore_bridge.model.modules.engram_fp8 import fp8_quant_declared, is_fp8_table
+from mcore_bridge.utils import Fp8Dequantizer, is_master, quantize_dsv41_export_value
 from ..constant import ModelType
 from ..gpts.deepseek_v4 import DeepseekV4Bridge, DeepseekV4Loader, DSv4HybridSelfAttention, _apply_mla_rope
 from ..mm_gpt_model import MultimodalGPTModel
@@ -810,8 +812,18 @@ if _HYBRID_MODEL_AVAILABLE:
             per document); under CP ``position_ids`` arrives already split, so the indexed
             frequencies are rank-local while keeping absolute positions.
             """
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(inference_context, self.decoder, transformer_input,
-                                                                    self.config, packed_seq_params)
+            from megatron.core.pipeline_parallel.pipeline_payload import PipelinePayload
+            incoming = getattr(self.decoder, 'input_tensor', None)
+            if inference_context is None and packed_seq_params is None and isinstance(incoming, PipelinePayload):
+                hidden = next(t for t, spec in zip(incoming.tensors, incoming.tensor_specs)
+                              if spec.name == 'hidden_states')
+                rotary_seq_len = hidden.shape[0] * self.config.context_parallel_size
+                if self.config.sequence_parallel:
+                    rotary_seq_len *= self.config.tensor_model_parallel_size
+            else:
+                rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(inference_context, self.decoder,
+                                                                        transformer_input, self.config,
+                                                                        packed_seq_params)
             packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
             rotary_pos_emb = {
                 'main': self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq),
@@ -1173,6 +1185,43 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     additional_dim0_keys = DeepseekV4Bridge.additional_dim0_keys | {'embed', 'head'}
     additional_dim1_keys = DeepseekV4Bridge.additional_dim1_keys | {'main_proj'}
 
+    def _set_param(self, param: torch.Tensor, tensor: torch.Tensor, scale_inv: Optional[torch.Tensor]):
+        quantization = getattr(getattr(getattr(self, 'config', None), 'hf_config', None), 'quantization_config',
+                               None) or {}
+        is_fp4 = tensor.dtype == torch.int8 and tensor.shape[-1] * 2 == param.shape[-1]
+        block32 = tensor.dtype == torch.float8_e4m3fn and quantization.get('weight_block_size') == [32, 32]
+        npu_bf16 = is_torch_npu_available() and not self._is_fp8_param(param)
+        npu_quantized = npu_bf16 and (is_fp4 or tensor.dtype == torch.float8_e4m3fn)
+        if scale_inv is not None and (block32 or npu_quantized):
+            if self._is_fp8_param(param):
+                raise ValueError('DeepSeek V4.1 source dequantization requires BF16 training parameters')
+            if is_torch_npu_available():
+                tensor, scale_inv = tensor.cpu(), scale_inv.cpu()
+            if is_fp4:
+                from mcore_bridge.utils import fp4_to_fp8
+                tensor = fp4_to_fp8(tensor)
+            tensor = tensor.reshape(*param.shape)
+            scales = scale_inv.reshape(-1, scale_inv.shape[-1])
+            block_size = (1, 32) if is_fp4 else tuple(quantization.get('weight_block_size') or (128, 128))
+            param.data.copy_(Fp8Dequantizer(block_size).convert(tensor, scales).to(param))
+            return
+        return super()._set_param(param, tensor, scale_inv)
+
+    def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
+        res = super()._convert_hf_state_dict(hf_state_dict, to_mcore)
+        if to_mcore or self._peft_format or not fp8_quant_declared(self.config):
+            return res
+        # Restore the official quantized layout the BF16 training parameters were loaded from; gated on the
+        # checkpoint's own declaration, not on a user switch.
+        requantized = {}
+        for key, value in res.items():
+            converted = quantize_dsv41_export_value(key, value)
+            if converted is None:
+                requantized[key] = value
+            else:
+                requantized.update(converted)
+        return requantized
+
     @staticmethod
     def _lm(mg_model):
         """Resolve the language model. A bare HybridModel is text-only (no ``language_model``
@@ -1202,9 +1251,11 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
             self._lm(mg_model), 'embedding.word_embeddings.weight', hf_state_dict, self.hf_embed_key, to_mcore)
 
     def _convert_pre_process(self, mg_model, hf_state_dict, hf_prefix: str, to_mcore: bool):
-        # Run the vision/aligner block unconditionally: every PP stage must issue the same
-        # collective sequence; a per-rank visual guard would desync collectives (StopIteration).
         result = super()._convert_pre_process(mg_model, hf_state_dict, hf_prefix, to_mcore)
+        if self.config.language_model_only:
+            return result
+        # Runs the vision/aligner and image_* block unconditionally instead of branching on this
+        # rank's ``mg_model.visual``: every PP stage must issue the same pp-group collective sequence.
         target = hf_state_dict if to_mcore else result
         for name in ('image_start', 'image_end', 'image_newline'):
             self._set_state_dict(mg_model, f'visual.{name}', target, f'model.{name}', to_mcore)
@@ -1403,8 +1454,15 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     def _dequantize_engram_rows(weight, scale):
         if scale is None:
             return weight
-        if weight.ndim != 2 or scale.ndim != 2 or weight.shape[0] != scale.shape[0]:
+        if weight.ndim != 2 or scale.ndim != 2:
             raise ValueError(f'Invalid Engram FP8 weight/scale shapes: {tuple(weight.shape)} and {tuple(scale.shape)}.')
+        if weight.shape[0] != scale.shape[0]:
+            # WKV uses block32, including a partial final block; tables remain row-scaled.
+            expected = tuple((size + 31) // 32 for size in weight.shape)
+            if tuple(scale.shape) != expected:
+                raise ValueError(
+                    f'Invalid Engram FP8 weight/scale shapes: {tuple(weight.shape)} and {tuple(scale.shape)}.')
+            return Fp8Dequantizer((32, 32)).convert(weight, scale)
         if weight.shape[1] % scale.shape[1] != 0:
             raise ValueError(f'Engram weight width {weight.shape[1]} is not divisible by scale width {scale.shape[1]}.')
         block_size = weight.shape[1] // scale.shape[1]
@@ -1413,6 +1471,9 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     def _load_engram_embedding(self, engram, hf_state_dict):
         weight = hf_state_dict['engram.embed.weight']
         scale = hf_state_dict.get('engram.embed.weight_scale_inv')
+        if is_fp8_table(engram.embedding.tables[0]) and scale is None:
+            raise ValueError('The Engram table store is fp8 because quantization_config declares an FP8 '
+                             'source, but `engram.embed.weight_scale_inv` is missing from this checkpoint.')
         flat_offset = 0
         for table in engram.embedding.tables:
             table_offset = flat_offset
@@ -1423,6 +1484,10 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
                 source_end = table_offset + table.row_start + local_end
                 rows = self._load_lazy_slice(weight, source_start, source_end)
                 row_scales = None if scale is None else self._load_lazy_slice(scale, source_start, source_end)
+                if is_fp8_table(table):
+                    # Byte copy: the checkpoint already holds the fp8 payload and e8m0 scales.
+                    table.fill_rows(local_start, local_end, rows, row_scales)
+                    continue
                 rows = self._dequantize_engram_rows(rows, row_scales)
                 table.weight.data[local_start:local_end].copy_(
                     rows.to(device=table.weight.device, dtype=table.weight.dtype))
@@ -1459,11 +1524,17 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
                 return
             if engram is None:
                 return
-            # --- export embedding tables to a single flat tensor (bf16, no FP8) ---
-            all_rows = []
-            for table in engram.embedding.tables:
-                all_rows.append(table.weight.data.cpu())
-            hf_state_dict['engram.embed.weight'] = torch.cat(all_rows, dim=0)
+            # --- export embedding tables to a single flat tensor ---
+            if is_fp8_table(engram.embedding.tables[0]):
+                hf_state_dict['engram.embed.weight'] = torch.cat(
+                    [t.fp8_rows.view(torch.float8_e4m3fn).cpu() for t in engram.embedding.tables], dim=0)
+                hf_state_dict['engram.embed.weight_scale_inv'] = torch.cat(
+                    [t.fp8_scales.view(torch.float8_e8m0fnu).cpu() for t in engram.embedding.tables], dim=0)
+            else:
+                all_rows = []
+                for table in engram.embedding.tables:
+                    all_rows.append(table.weight.data.cpu())
+                hf_state_dict['engram.embed.weight'] = torch.cat(all_rows, dim=0)
             # --- export key+value projections as combined wkv ---
             key_w = engram.key_projection.weight.data.cpu()  # [stream_width, total_memory_dim]
             val_w = engram.value_projection.weight.data.cpu()  # [hidden, total_memory_dim]

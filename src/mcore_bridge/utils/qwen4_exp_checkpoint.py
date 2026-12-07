@@ -237,8 +237,8 @@ def restore_qwen4_exp_fixed_assets(
         raise ValueError('max_shard_size_bytes must be positive.')
     with (source / 'config.json').open() as stream:
         config = json.load(stream)
-    if config.get('model_type') != 'qwen4_exp':
-        raise ValueError('Fixed-asset restoration requires a qwen4_exp source checkpoint.')
+    if config.get('model_type') not in {'qwen4_exp', 'qwen4_moe'}:
+        raise ValueError('Fixed-asset restoration requires a qwen4_exp/qwen4_moe source checkpoint.')
     source_map, source_tensors, _ = _checkpoint_inventory(source)
     output_map, output_tensors, output_metadata = _checkpoint_inventory(output)
     source_keys = set(source_map)

@@ -21,8 +21,11 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
 )
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_token_prediction import (MTPLossAutoScaler, MTPLossLoggingHelper,
-                                                              tie_word_embeddings_state_dict)
+from megatron.core.transformer.multi_token_prediction import (
+    MTPLossAutoScaler,
+    MTPLossLoggingHelper,
+    tie_word_embeddings_state_dict,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import WrappedTensor, deprecate_inference_params
@@ -557,6 +560,17 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         # MTP targets come from ``labels`` when the main loss is computed here (SFT), else from
         # ``mtp_labels`` (RL computes the policy loss outside and passes ``labels=None``).
         mtp_targets = labels if labels is not None else mtp_labels
+        if mtp_targets is None and loss_mask is not None:
+            # A loss_mask-only pass (the caller computes the main loss outside): derive the targets from
+            # ``input_ids`` the way upstream ``process_mtp_loss`` does, label[i] = input_ids[i + 1], and roll
+            # the mask with them so the label rolled in at the sequence boundary is masked.
+            if input_ids is None:
+                loss_mask = None
+            else:
+                mtp_targets, _ = roll_tensor(
+                    input_ids, shifts=-1, dims=-1, cp_group=self.cp_group, packed_seq_params=packed_seq_params)
+                loss_mask, _ = roll_tensor(
+                    loss_mask, shifts=-1, dims=-1, cp_group=self.cp_group, packed_seq_params=packed_seq_params)
         if self.mtp_process and mtp_targets is not None and not in_inference_mode:
             # Extract bridge-specific params from extra_block_kwargs before
             # forwarding to the MTP block.

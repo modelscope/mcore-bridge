@@ -307,8 +307,8 @@ def test_hybrid_controls_without_media_or_defaults(monkeypatch, pre_process):
 def _skip_without_omni_transformers():
     """The Omni loader and official RADIO conversion require transformers>=5.16.1; older
     installs skip these cases (the version guard itself is tested with a mocked version)."""
-    from packaging.version import Version
     import transformers
+    from packaging.version import Version
     if Version(transformers.__version__) < Version('5.16.1'):
         pytest.skip(f'Nemotron-H-Omni needs transformers>=5.16.1, found {transformers.__version__}')
 

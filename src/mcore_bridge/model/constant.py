@@ -18,6 +18,7 @@ class LLMModelType:
 
 
 class MLLMModelType:
+    inkling2_loop = 'inkling2_loop'
     qwen2_vl = 'qwen2_vl'
     qwen2_5_vl = 'qwen2_5_vl'
     qwen3_vl = 'qwen3_vl'
@@ -49,6 +50,8 @@ class MLLMModelType:
     deepseek_v41 = 'deepseek_v41'
     nemotron_h_omni = 'nemotron_h_omni'
     nemo_speechlm = 'nemo_speechlm'
+
+    mimo_v2 = 'mimo_v2'
 
 
 class ModelType(LLMModelType, MLLMModelType):

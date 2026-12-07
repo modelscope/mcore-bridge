@@ -367,6 +367,33 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = True
         res['activation_func'] = partial(F.gelu, approximate='tanh')
+    elif hf_model_type == 'mimo_v2':
+        # Hybrid full/SWA attention, asymmetric QK/V head dims, per-layer KV heads, SWA-only
+        # learnable sinks, sigmoid noaux_tc router. Input: BF16 split-q/k/v checkpoint.
+        res['layernorm_epsilon'] = hf_config.layernorm_epsilon  # HF field name is not rms_norm_eps
+        res['window_size'] = f'{window_size - 1},0'
+        pattern = [int(p) for p in hf_config.hybrid_layer_pattern]
+        # ModelConfig._eval_pattern rejects spaces; use the spaceless join like the other branches.
+        res['window_attn_skip_freq'] = '[' + ','.join(map(str, pattern)) + ']'
+        res['moe_layer_freq'] = '[' + ','.join(str(int(f)) for f in hf_config.moe_layer_freq) + ']'
+        res['moe_router_load_balancing_type'] = 'none'
+        res['moe_router_enable_expert_bias'] = True
+        # HF never updates the correction bias; freeze it so checkpoints and LoRA adapters
+        # agree on reload (no expert-bias drift).
+        res['moe_router_bias_update_rate'] = 0.0
+        res['moe_router_dtype'] = 'fp32'  # HF gate computes routing logits in fp32
+        res['apply_rope_fusion'] = False  # partial rotary + dual rope + MTP dict rope
+        res['hidden_dropout'] = 0.0
+        res['attention_value_scale'] = hf_config.attention_value_scale
+        res['swa_rope_theta'] = hf_config.swa_rope_theta
+        res['swa_num_key_value_heads'] = hf_config.swa_num_key_value_heads
+        if getattr(hf_config, 'n_group', None) in (None, 1):
+            res.pop('moe_router_num_groups', None)
+            res.pop('moe_router_group_topk', None)
+        for swa_key, full_key in (('swa_num_attention_heads', 'num_attention_heads'), ('swa_head_dim', 'head_dim'),
+                                  ('swa_v_head_dim', 'v_head_dim')):
+            if getattr(hf_config, swa_key) != getattr(hf_config, full_key):
+                raise ValueError(f'MiMo-V2 requires {swa_key} == {full_key}.')
     elif hf_model_type == 'muse_glimmer':
         # 39 sliding layers (window 2048) interleaved with 13 full-attention layers; the latter are
         # exactly the NoPE layers (`layer_rope_theta == 0`).
@@ -404,7 +431,7 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         if use_mcore_gdn:
             res['experimental_attention_variant'] = 'gated_delta_net'
         res.setdefault('linear_attention_freq', 4)
-    elif hf_model_type == 'qwen4_exp':
+    elif hf_model_type in {'qwen4_exp', 'qwen4_moe'}:
         use_mcore_gdn = get_env_args('USE_MCORE_GDN', bool, True)
         res['layernorm_zero_centered_gamma'] = True
         res['attention_output_gate'] = True
@@ -434,8 +461,26 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         ]
         _missing = [k for k in _required if res.get(k) is None]
         if _missing:
-            raise ValueError(f'qwen4_exp config is missing required fields: {_missing}. '
+            raise ValueError(f'{hf_model_type} config is missing required fields: {_missing}. '
                              'They must be provided by the model config.json.')
+    elif hf_model_type == 'inkling2_loop':
+        text_config = hf_config.text_config
+        res.update(
+            position_embedding_type='none',
+            max_position_embeddings=text_config.max_position_embeddings,
+            add_qkv_bias=False,
+            add_bias_linear=False,
+            qk_layernorm=False,
+            moe_ffn_hidden_size=text_config.moe_intermediate_size,
+            num_moe_experts=text_config.n_routed_experts,
+            moe_router_topk=text_config.num_experts_per_tok,
+            moe_router_score_function='sigmoid',
+            moe_router_topk_scaling_factor=text_config.route_scale,
+            moe_router_enable_expert_bias=False,
+            moe_router_load_balancing_type='none',
+            moe_shared_expert_intermediate_size=None,
+            use_te_activation_func=True,
+        )
     elif llm_model_type == 'minimax_m2':
         res['add_qkv_bias'] = False
     elif llm_model_type == 'olmoe':

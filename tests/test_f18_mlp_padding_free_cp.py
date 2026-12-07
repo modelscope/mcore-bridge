@@ -9,10 +9,10 @@ import torch.multiprocessing as mp
 pytest.importorskip('megatron.core')
 
 from megatron.core import parallel_state  # noqa: E402
-from megatron.core.transformer import TransformerConfig  # noqa: E402
 from megatron.core.models.gpt.gpt_layer_specs import (  # noqa: E402
     get_gpt_layer_with_transformer_engine_spec,
 )
+from megatron.core.transformer import TransformerConfig  # noqa: E402
 
 from mcore_bridge.model.modules.transformer_layer import TransformerLayer  # noqa: E402
 

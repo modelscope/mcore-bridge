@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from typing import Optional, Tuple
 
 import torch
+from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import (
     SplitAlongDim,
     TEColumnParallelLinear,
@@ -28,14 +29,14 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import build_module
-from megatron.core.utils import make_viewless_tensor, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 from torch import Tensor, nn
 from transformers import AutoModel, PretrainedConfig
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.config.parser import get_gemma4_attention_dims, get_gemma4_rope_head_dim_key
-from mcore_bridge.utils import get_logger
+from mcore_bridge.utils import get_env_args, get_logger
 from ..constant import ModelType
 from ..gpt_model import GPTModel
 from ..mm_gpt_model import MultimodalGPTModel
@@ -145,6 +146,36 @@ class Gemma4Vit(HuggingFaceVit):
         return res
 
 
+def get_ffpa_softmax_scale(config, head_dim: int) -> float:
+    # Same scale as TE: Gemma 4 uses 1.0 (q/k norms), not the kernel default 1/sqrt(head_dim).
+    softmax_scale = getattr(config, 'softmax_scale', None)
+    return head_dim**-0.5 if softmax_scale is None else float(softmax_scale)
+
+
+def ffpa_varlen_attention(query, key, value, packed_seq_params: PackedSeqParams, softmax_scale: float):
+    # THD: query [t, np, hn], key/value [t, ng, hn]; cu_seqlens keep documents apart.
+    from ffpa_attn import ffpa_attn_varlen_func
+    cu_seqlens_q = packed_seq_params.cu_seqlens_q
+    cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
+    for padded, cu_seqlens in ((packed_seq_params.cu_seqlens_q_padded, cu_seqlens_q),
+                               (packed_seq_params.cu_seqlens_kv_padded, cu_seqlens_kv)):
+        if padded is not None and not torch.equal(padded, cu_seqlens):
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support padded packed sequences '
+                                      '(cu_seqlens_*_padded != cu_seqlens_*).')
+    return ffpa_attn_varlen_func(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        cu_seqlens_q.to(torch.int32),
+        cu_seqlens_kv.to(torch.int32),
+        int(packed_seq_params.max_seqlen_q),
+        int(packed_seq_params.max_seqlen_kv),
+        softmax_scale=softmax_scale,
+        causal=True,
+        enable_gqa=query.shape[1] != key.shape[1],
+    )
+
+
 class Gemma4SelfAttention(SelfAttention):
 
     def __init__(
@@ -213,6 +244,43 @@ class Gemma4SelfAttention(SelfAttention):
         if not self.is_kv_shared_layer:
             self.v_norm = Gemma4RMSNormNoScale(self.head_dim, eps=self.config.layernorm_epsilon)
 
+        # On Hopper, TE uses unfused attention for the head_dim 512 full-attention layers in training.
+        # GEMMA4_FFPA_ATTN=1 runs these layers with ffpa-attn when inputs are packed (THD).
+        self._init_ffpa_attn()
+
+    def _init_ffpa_attn(self):
+        self.use_ffpa_attn = (not self.is_sliding and self.head_dim == 512
+                              and get_env_args('GEMMA4_FFPA_ATTN', bool, False))
+        if not self.use_ffpa_attn:
+            return
+        # `import ffpa_attn` succeeds even when its CuTeDSL backend fails to load; the varlen kernel is then None.
+        try:
+            from ffpa_attn.cute import _ffpa_attn_varlen_cute  # noqa
+        except Exception as e:
+            raise ImportError('GEMMA4_FFPA_ATTN=1 requires ffpa-attn with its CuTeDSL backend: '
+                              '`pip install ffpa-attn`.') from e
+        if torch.cuda.get_device_capability()[0] != 9:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN is only supported on Hopper (SM90).')
+        if self.pg_collection.cp.size() > 1:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support context parallelism.')
+        if self.config.attention_dropout > 0:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support attention dropout.')
+        self.ffpa_softmax_scale = get_ffpa_softmax_scale(self.config, self.head_dim)
+
+    def _forward_ffpa_attention(self, query, key, value, attention_bias, packed_seq_params):
+        mask_type = self.attn_mask_type
+        if mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
+            raise NotImplementedError(f'GEMMA4_FFPA_ATTN supports causal masks only, got {mask_type}.')
+        if attention_bias is not None:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support attention_bias.')
+
+        def custom_forward(query, key, value):
+            return ffpa_varlen_attention(query, key, value, packed_seq_params, self.ffpa_softmax_scale)
+
+        if self.checkpoint_core_attention and self.training:
+            return tensor_parallel.checkpoint(custom_forward, False, query, key, value)
+        return custom_forward(query, key, value)
+
     def _forward_core_attention(
         self,
         query,
@@ -224,7 +292,9 @@ class Gemma4SelfAttention(SelfAttention):
     ):
         nvtx_range_push(suffix='core_attention')
         attn_mask_type = self.attn_mask_type
-        if self.checkpoint_core_attention and self.training:
+        if self.use_ffpa_attn and packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            core_attn_out = self._forward_ffpa_attention(query, key, value, attention_bias, packed_seq_params)
+        elif self.checkpoint_core_attention and self.training:
             core_attn_out = self._checkpointed_attention_forward(
                 query,
                 key,
@@ -788,6 +858,8 @@ class Gemma4TransformerLayer(TransformerLayer):
         # Optional Layer norm post the cross-attention.
         pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(hidden_states)
         mlp_output, bias = self.mlp(pre_mlp_layernorm_output, padding_mask=padding_mask)
+        # Recompute hook tensor; the MoE branch below overwrites `mlp_output`.
+        mlp_raw_output = mlp_output
         if self.enable_moe_block:
             mlp_output_1 = self.post_feedforward_layernorm_1(mlp_output)
             mlp_output_2, bias = self.experts_mlp(residual, padding_mask=padding_mask)
@@ -797,10 +869,7 @@ class Gemma4TransformerLayer(TransformerLayer):
             mlp_output = mlp_output_1 + mlp_output_2
 
         mlp_output = self.post_feedforward_layernorm(mlp_output)
-        hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)((mlp_output, bias), residual,
-                                                                                     self.hidden_dropout)
-        output = make_viewless_tensor(inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True)
-        return output
+        return self._mlp_post_step((mlp_output, bias), residual, mlp_raw_output=mlp_raw_output)
 
     def forward(self, hidden_states, *args, **kwargs):
         per_layer_input = kwargs.pop('per_layer_input', None)
@@ -850,6 +919,7 @@ class Gemma4Loader(ModelLoader):
             for layer_spec, moe_layer_spec in zip(layer_specs.layer_specs, moe_layer_specs.layer_specs):
                 layer_spec.submodules.experts_mlp = moe_layer_spec.submodules.mlp
                 self._set_mlp_spec(layer_spec.submodules, Gemma4MoELayer, mlp_key='experts_mlp')
+        layer_specs.layer_specs = self._patch_layer_specs(layer_specs.layer_specs)
         return layer_specs
 
     def _set_transformer_layer(self, transformer_layer_spec):
