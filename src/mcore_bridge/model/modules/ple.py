@@ -751,15 +751,60 @@ class Qwen4ExpTextPLELayer(nn.Module):
             return cp_local // local_len, cp_rank, 2 * doc_index + half
         raise ValueError(f'PLE: global token {token} lies outside the documents.')
 
+
+    def _halo_slices(self, total: int, documents: List[tuple], global_position: int, need: int) -> List[tuple]:
+        """Ordered `(owner_rank, slot, idx_start, idx_end)` into `halo` covering `[global_position - need, global_position)`."""
+        if need <= 0:
+            return []
+        offsets = self._cp_local_offsets(documents)
+        local_len = total // (self.sp_size * self.cp_size)
+        segs = []
+        cur = global_position - need
+        while cur < global_position:
+            found = None
+            for doc_index, (doc_start, doc_end) in enumerate(documents):
+                if cur >= doc_end:
+                    continue
+                offset = cur - doc_start
+                if self.cp_size == 1:
+                    cp_rank, half = 0, 0
+                    piece_cp_start = offsets[doc_index]
+                    piece_len = doc_end - doc_start
+                    piece_global_start = doc_start
+                    cp_local = piece_cp_start + offset
+                else:
+                    piece = (doc_end - doc_start) // (2 * self.cp_size)
+                    chunk = offset // piece
+                    half = 0 if chunk < self.cp_size else 1
+                    cp_rank = chunk if half == 0 else 2 * self.cp_size - 1 - chunk
+                    in_piece = offset - chunk * piece
+                    piece_cp_start = offsets[doc_index] + half * piece
+                    piece_len = piece
+                    piece_global_start = doc_start + chunk * piece
+                    cp_local = piece_cp_start + in_piece
+                tp_rank = cp_local // local_len
+                k0 = tp_rank * local_len
+                hi = min(k0 + local_len, piece_cp_start + piece_len)
+                run_gend = piece_global_start + (hi - piece_cp_start)
+                owner_rank = tp_rank + self.tp_cp_stride * cp_rank
+                slot = 2 * doc_index + half
+                found = (owner_rank, slot, run_gend)
+                break
+            if found is None:
+                raise ValueError(f'PLE: global token {cur} lies outside the documents.')
+            owner_rank, slot, run_gend = found
+            seg_end = min(global_position, run_gend)
+            idx_start = self.context_rows - (run_gend - cur)
+            idx_end = self.context_rows - (run_gend - seg_end)
+            segs.append((owner_rank, slot, idx_start, idx_end))
+            cur = seg_end
+        return segs
+
     def _halo_shortfall(self, total: int, documents: List[tuple]) -> Optional[str]:
         """Why the tail exchange cannot be used for this microbatch, ``None`` when it can.
         Geometry only, so every rank picks the same branch (different collectives would deadlock)."""
         local_len = total // (self.sp_size * self.cp_size)
-        shortest = min(run[1] for tp_rank in range(self.sp_size) for run in self._local_runs(total, documents, tp_rank))
-        if shortest < self.context_rows:
-            return (
-                f'the shortest run is {shortest} rows, below the {self.context_rows}-row window '
-                f'(a packed document needs about {2 * self.cp_size * self.context_rows} tokens for cp={self.cp_size})')
+        # Multi-rank halo assembly handles runs shorter than context_rows directly.
         slots = 2 * len(documents) * self.context_rows
         if slots > local_len:
             return f'the {2 * len(documents)} published tails ({slots} rows) exceed the {local_len}-row local block'
@@ -928,7 +973,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 if not cp_start <= piece.start + tp_base < cp_start + piece_len:
                     continue
                 tensor, retained = self._compute_piece(source, window, halo, piece, chunk_rows, source_is_global,
-                                                       window_start, retained)
+                                                       window_start, retained, total=total, documents=documents)
                 located.append((piece.start, tensor))
         if sorted(start for start, _bytes in located) != [piece.start for piece in plan]:
             raise ValueError(f'PLE matched {len(located)} pieces to the lookup blocks, expected the {len(plan)} '
@@ -945,7 +990,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
 
     def _compute_piece(self, source: torch.Tensor, embeddings: torch.Tensor, halo, piece: _PlePiece, chunk_rows: int,
-                       source_is_global: bool, window_global_start: int, retained: int) -> tuple:
+                       source_is_global: bool, window_global_start: int, retained: int,
+                       total: int = 0, documents: Optional[List[tuple]] = None) -> tuple:
         """Chunk one piece, each chunk with the ``context_rows`` window the full-sequence path sees.
 
         ``retained`` is how many rows this rank already holds un-recomputed fp32 state for; a chunk
@@ -969,9 +1015,16 @@ class Qwen4ExpTextPLELayer(nn.Module):
             window_end = source_base + (chunk_end - piece.run_local_start)
             state = source[window_start:window_end]
             if halo is not None:
-                # Tails are right-aligned in their slot, so the missing rows are its last
-                # `context - owned` entries (offsetting by `context` only holds when `owned == 0`).
-                tail = halo[piece.owner, piece.slot, self.context_rows - (context - owned):]
+                need = context - owned
+                if need > 0 and documents is not None:
+                    segs = self._halo_slices(total, documents, global_position - owned, need)
+                    if len(segs) == 1:
+                        o, sl, a, b = segs[0]
+                        tail = halo[o, sl, a:b]
+                    else:
+                        tail = torch.cat([halo[o, sl, a:b] for o, sl, a, b in segs], dim=0)
+                else:
+                    tail = halo[piece.owner, piece.slot, self.context_rows - need:]
                 # Cat even when empty: autograd drops the backward of an unused node, so a rank
                 # needing no tail would skip the reduce-scatter and deadlock the others.
                 state = torch.cat([tail, state], dim=0)
