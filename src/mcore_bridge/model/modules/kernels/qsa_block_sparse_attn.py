@@ -350,10 +350,19 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
     T, nb = sel.shape
     nqt = -(-T // bq)
     nkt = -(-T // bk)
-    pad_q = nqt * bq - T
-    if pad_q:
-        sel = torch.nn.functional.pad(sel, (0, 0, 0, pad_q))
-    picked = sel.view(nqt, bq, nb).amax(dim=1).to(torch.int32)
+    full_q = (T // bq) * bq
+    if full_q == T:
+        picked = sel.view(nqt, bq, nb).amax(dim=1).to(torch.int32)
+    elif full_q == 0:
+        picked = sel.amax(dim=0, keepdim=True).to(torch.int32)
+    else:
+        picked = torch.cat(
+            [
+                sel[:full_q].view(T // bq, bq, nb).amax(dim=1),
+                sel[full_q:].amax(dim=0, keepdim=True),
+            ],
+            dim=0,
+        ).to(torch.int32)
     tile = torch.zeros(nqt, nkt, dtype=torch.int32, device=sel.device)
     # block_size <= bk, so a block touches at most the tiles of its first and last token
     tile.index_add_(1, block_first.long() // bk, picked)
