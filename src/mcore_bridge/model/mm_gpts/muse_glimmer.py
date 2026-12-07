@@ -35,6 +35,8 @@ class MuseGlimmerRMSNormNoScale(torch.nn.Module):
 
 
 class MuseGlimmerVit(HuggingFaceVit):
+    # get_inputs_embeds applies embed_norm to the word embeddings even without media.
+    text_only_embedding_is_identity = False
     # The aligner is two-stage: `vision_adapter` (fc1/fc2) reduces the pooled patch features and
     # `vision_projection` maps them onto the text hidden size.
     module_mapping = {

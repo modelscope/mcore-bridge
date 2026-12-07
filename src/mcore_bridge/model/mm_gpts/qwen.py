@@ -139,6 +139,8 @@ class Ovis2_5Bridge(GPTBridge):
 
 class Ovis2_5Vit(HuggingFaceVit):
     module_mapping = {'visual_tokenizer': 'visual_tokenizer', 'vte': 'vte'}
+    # get_inputs_embeds writes the vte indicator embeddings even without an image.
+    text_only_embedding_is_identity = False
     _vision_tower = ['visual_tokenizer.vit', 'vte']
     _aligner = ['visual_tokenizer.head']
 

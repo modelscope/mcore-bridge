@@ -74,7 +74,9 @@ class MultimodalGPTModel(MegatronModule):
             if self.visual is not None:
                 if self.config.language_model_only:
                     res = self.visual.get_inputs_embeds_language_model(res, **kwargs)
-                elif self.enable_text_vision_skip and _pure_text_batch(kwargs, self.visual.media_input_keys):
+                elif (self.enable_text_vision_skip
+                      and getattr(self.visual, 'text_only_embedding_is_identity', False)
+                      and _pure_text_batch(kwargs, self.visual.media_input_keys)):
                     _check_no_media_placeholders(kwargs)
                     # Keep res: with no media the tower's write-back is the identity, so the
                     # word embeddings are already the final inputs_embeds.

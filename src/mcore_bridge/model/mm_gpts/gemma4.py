@@ -71,6 +71,8 @@ class Gemma4Vit(HuggingFaceVit):
     _vision_tower = ['vision_tower', 'audio_tower']
     _aligner = ['embed_vision', 'embed_audio']
     media_input_keys = ('pixel_values', 'pixel_values_videos', 'input_features', 'input_features_mask')
+    # get_inputs_embeds scales the word embeddings by embed_scale and returns llm_input_ids.
+    text_only_embedding_is_identity = False
 
     def prepare_model(self, hf_config: PretrainedConfig):
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model, Gemma4MultimodalEmbedder
