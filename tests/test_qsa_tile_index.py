@@ -60,8 +60,14 @@ def _admitted(layout, idx, block_size, sel, lo, hi):
     tok_base = layout.token_start
     blk_base = layout.token_block_start
     blk = blk_base.unsqueeze(1) + (keys[None, :] - tok_base.unsqueeze(1)) // block_size
-    inside = (blk >= 0) & (blk < sel.shape[1])
-    gathered = torch.gather(sel.long(), 1, blk.clamp(0, sel.shape[1] - 1))
+    if sel.dtype == torch.int32:
+        inside = (blk >= 0) & (blk < layout.num_blocks)
+        clamped = blk.clamp(0, max(layout.num_blocks - 1, 0))
+        words = torch.gather(sel.to(torch.int64), 1, clamped >> 5)
+        gathered = (words >> (clamped & 31)) & 1
+    else:
+        inside = (blk >= 0) & (blk < sel.shape[1])
+        gathered = torch.gather(sel.long(), 1, blk.clamp(0, sel.shape[1] - 1))
     return (gathered != 0) & inside & (keys[None, :] >= lo[:, None]) & (keys[None, :] <= hi[:, None])
 
 
@@ -140,3 +146,25 @@ def test_packed_cu_seqlens_alignment(cu, padded, total, expected):
     aligned = qk._packed_cu_seqlens(psp, total)
     assert aligned.tolist() == expected
     assert aligned.dtype == torch.long
+
+
+@pytest.mark.parametrize('lens,ratio', PACKS[:6], ids=lambda x: str(x))
+def test_bitpacked_sel_matches_uint8_tile_lists(lens, ratio):
+    layout, idx = _selection_rows(lens, ratio)
+    sel_packed, _lo, _hi, blk_base, tok_base, block_first, block_last = qk._block_form(idx, layout, ratio)
+    assert sel_packed.dtype == torch.int32
+    assert sel_packed.shape == (idx.shape[0], (layout.num_blocks + 31) // 32)
+
+    sel_u8 = torch.zeros(idx.shape[0], layout.num_blocks, dtype=torch.uint8)
+    valid = idx >= 0
+    if bool(valid.any()):
+        rows = torch.arange(idx.shape[0]).unsqueeze(1).expand_as(idx)
+        blk = (blk_base.unsqueeze(1).long() + (idx - tok_base.unsqueeze(1)).div(ratio, rounding_mode='floor')).clamp_(
+            0, layout.num_blocks - 1)
+        sel_u8[rows[valid], blk[valid]] = 1
+
+    for bk in (64, 32):
+        p_kl, p_kc, p_ql, p_qc = build_tile_index_pair(sel_packed, block_first, block_last, BQ, bk)
+        u_kl, u_kc, u_ql, u_qc = build_tile_index_pair(sel_u8, block_first, block_last, BQ, bk)
+        assert torch.equal(p_kl, u_kl) and torch.equal(p_kc, u_kc)
+        assert torch.equal(p_ql, u_ql) and torch.equal(p_qc, u_qc)

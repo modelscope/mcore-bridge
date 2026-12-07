@@ -9,7 +9,7 @@ import torch
 
 from mcore_bridge.utils import get_env_args, get_logger
 
-from .qsa_block_sparse_attn import qsa_block_sparse_attention
+from .qsa_block_sparse_attn import build_bitpacked_sel, qsa_block_sparse_attention
 
 logger = get_logger()
 
@@ -159,12 +159,7 @@ def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
     total = indices.shape[0]
     tok_base = layout.token_start.to(torch.int32)
     blk_base = layout.token_block_start.to(torch.int32)
-    sel = torch.zeros(total, layout.num_blocks, dtype=torch.uint8, device=device)
-    valid = indices >= 0
-    if bool(valid.any()):
-        rows = torch.arange(total, device=device).unsqueeze(1).expand_as(indices)
-        blk = blk_base.unsqueeze(1).long() + (indices - tok_base.unsqueeze(1)).div(block_size, rounding_mode='floor')
-        sel[rows[valid], blk[valid].long().clamp_(0, layout.num_blocks - 1)] = 1
+    sel = build_bitpacked_sel(indices, blk_base, tok_base, layout.num_blocks, block_size)
     lo = tok_base
     hi = torch.arange(total, dtype=torch.int32, device=device)
     return (sel, lo, hi, blk_base, tok_base, layout.block_first_token.to(torch.int32),

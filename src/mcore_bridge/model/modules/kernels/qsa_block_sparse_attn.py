@@ -47,6 +47,7 @@ def _qsa_bs_fwd_kernel(
     BQ: tl.constexpr,
     BK: tl.constexpr,
     BLK: tl.constexpr,
+    BITPACKED: tl.constexpr = False,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
@@ -80,11 +81,19 @@ def _qsa_bs_fwd_kernel(
         # per-token block lookup: a packed sequence's blocks start at its own first token,
         # which need not be a multiple of BLK
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
-        sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
-            other=0,
-        )
+        if BITPACKED:
+            sel_word = tl.load(
+                SEL + offs_q[:, None] * stride_st + (blk >> 5),
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
+            sel = (sel_word >> (blk & 31)) & 1
+        else:
+            sel = tl.load(
+                SEL + offs_q[:, None] * stride_st + blk,
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
         ok = (sel != 0) & (offs_k[None, :] <= hi[:, None]) & (offs_k[None, :] >= lo[:, None]) & k_in[None, :]
 
         k_tile = tl.load(
@@ -157,6 +166,7 @@ def _qsa_bs_dq_kernel(
     BQ: tl.constexpr,
     BK: tl.constexpr,
     BLK: tl.constexpr,
+    BITPACKED: tl.constexpr = False,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
@@ -188,11 +198,19 @@ def _qsa_bs_dq_kernel(
 
         # per-token block lookup, as in the forward kernel
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
-        sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
-            other=0,
-        )
+        if BITPACKED:
+            sel_word = tl.load(
+                SEL + offs_q[:, None] * stride_st + (blk >> 5),
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
+            sel = (sel_word >> (blk & 31)) & 1
+        else:
+            sel = tl.load(
+                SEL + offs_q[:, None] * stride_st + blk,
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
         ok = ((sel != 0)
               & (offs_k[None, :] <= hi[:, None])
               & (offs_k[None, :] >= lo[:, None])
@@ -251,6 +269,7 @@ def _qsa_bs_dkdv_kernel(
     BQ: tl.constexpr,
     BK: tl.constexpr,
     BLK: tl.constexpr,
+    BITPACKED: tl.constexpr = False,
 ):
     """dK/dV keyed on the key tile, so nothing needs atomics.
 
@@ -282,11 +301,19 @@ def _qsa_bs_dkdv_kernel(
         tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
 
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
-        sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
-            other=0,
-        )
+        if BITPACKED:
+            sel_word = tl.load(
+                SEL + offs_q[:, None] * stride_st + (blk >> 5),
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
+            sel = (sel_word >> (blk & 31)) & 1
+        else:
+            sel = tl.load(
+                SEL + offs_q[:, None] * stride_st + blk,
+                mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+                other=0,
+            )
         ok = ((sel != 0)
               & (offs_k[None, :] <= hi[:, None])
               & (offs_k[None, :] >= lo[:, None])
@@ -340,6 +367,88 @@ def selection_to_block_bitmap(indices: Tensor, num_tokens: int, block_size: int)
     return flags
 
 
+
+@triton.jit
+def _set_sel_bits_kernel(
+    INDICES, BLKBASE, TOKBASE, SEL,
+    stride_it, stride_st,
+    T, K, NB,
+    BLK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    k_blk = tl.program_id(1)
+    offs_k = k_blk * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = (row < T) & (offs_k < K)
+    idx = tl.load(INDICES + row * stride_it + offs_k, mask=mask, other=-1)
+    valid = mask & (idx >= 0)
+    bb = tl.load(BLKBASE + row, mask=row < T, other=0)
+    tb = tl.load(TOKBASE + row, mask=row < T, other=0)
+    b = bb + (idx - tb) // BLK
+    b = tl.minimum(tl.maximum(b, 0), NB - 1)
+    word = (b >> 5).to(tl.int64)
+    bit = tl.full((BLOCK_K,), 1, tl.int32) << (b & 31)
+    tl.atomic_or(SEL + row * stride_st + word, bit, mask=valid)
+
+
+@triton.jit
+def _bitpacked_tile_mask_kernel(
+    SEL, BLOCK_FIRST, BLOCK_LAST, TILE,
+    stride_st, stride_tile,
+    T, NW, NB, NKT,
+    BQ: tl.constexpr,
+    BK: tl.constexpr,
+):
+    qt = tl.program_id(0).to(tl.int64)
+    w = tl.program_id(1).to(tl.int64)
+    r0 = qt * BQ
+    acc = tl.zeros((), dtype=tl.int32)
+    for dr in range(0, BQ):
+        r = r0 + dr
+        val = tl.load(SEL + r * stride_st + w, mask=r < T, other=0)
+        acc = acc | val
+    if acc != 0:
+        base_b = w * 32
+        for bit_i in range(0, 32):
+            if ((acc >> bit_i) & 1) != 0:
+                b = base_b + bit_i
+                if b < NB:
+                    bf = tl.load(BLOCK_FIRST + b) // BK
+                    bl = tl.load(BLOCK_LAST + b) // BK
+                    tl.store(TILE + qt * stride_tile + bf, tl.cast(1, tl.uint8), mask=bf < NKT)
+                    tl.store(TILE + qt * stride_tile + bl, tl.cast(1, tl.uint8), mask=bl < NKT)
+
+
+def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num_blocks: int, block_size: int) -> Tensor:
+    T, K = indices.shape
+    nw = (num_blocks + 31) // 32
+    sel = torch.zeros(T, nw, dtype=torch.int32, device=indices.device)
+    if K == 0 or T == 0 or num_blocks == 0:
+        return sel
+    if indices.device.type == 'cpu':
+        valid = indices >= 0
+        if bool(valid.any()):
+            rows = torch.arange(T, device=indices.device).unsqueeze(1).expand_as(indices)
+            blk = (
+                blk_base.unsqueeze(1).long()
+                + (indices - tok_base.unsqueeze(1)).div(block_size, rounding_mode='floor')
+            ).clamp_(0, num_blocks - 1)
+            dense = torch.zeros(T, nw * 32, dtype=torch.int64, device=indices.device)
+            dense[rows[valid], blk[valid]] = 1
+            shifts = torch.arange(32, dtype=torch.int64, device=indices.device)
+            sel = (dense.view(T, nw, 32) << shifts).sum(dim=-1).to(torch.int32)
+        return sel
+    idx_c = indices.contiguous()
+    BLOCK_K = 256
+    grid = (T, triton.cdiv(K, BLOCK_K))
+    _set_sel_bits_kernel[grid](
+        idx_c, blk_base.contiguous(), tok_base.contiguous(), sel,
+        idx_c.stride(0), sel.stride(0),
+        T, K, num_blocks,
+        BLK=block_size, BLOCK_K=BLOCK_K,
+    )
+    return sel
+
 def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> Tensor:
     """``[NQT, NKT]`` bool: some query in query tile ``i`` selected a block with a token in key tile ``j``.
 
@@ -347,13 +456,41 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
     ``block_first`` / ``block_last`` ``[NB]`` are each block's inclusive token span; packed
     block ids drift from ``token // block_size`` once a sequence length is off the grid.
     """
-    T, nb = sel.shape
+    T = sel.shape[0]
     nqt = -(-T // bq)
     nkt = -(-T // bk)
-    pad_q = nqt * bq - T
-    if pad_q:
-        sel = torch.nn.functional.pad(sel, (0, 0, 0, pad_q))
-    picked = sel.view(nqt, bq, nb).amax(dim=1).to(torch.int32)
+    if sel.dtype == torch.int32:
+        nw = sel.shape[1]
+        nb = block_first.shape[0]
+        if sel.device.type == 'cpu':
+            if nw == 0 or nb == 0:
+                return torch.zeros(nqt, nkt, dtype=torch.bool, device=sel.device)
+            shifts = torch.arange(32, dtype=torch.int64, device=sel.device)
+            sel = ((sel.to(torch.int64).unsqueeze(-1) >> shifts) & 1).view(T, nw * 32)[:, :nb].to(torch.uint8)
+        else:
+            tile = torch.zeros(nqt, nkt, dtype=torch.uint8, device=sel.device)
+            if nw > 0 and nqt > 0:
+                _bitpacked_tile_mask_kernel[(nqt, nw)](
+                    sel, block_first.contiguous(), block_last.contiguous(), tile,
+                    sel.stride(0), tile.stride(0),
+                    T, nw, nb, nkt,
+                    BQ=bq, BK=bk,
+                )
+            return tile > 0
+    nb = sel.shape[1]
+    full_q = (T // bq) * bq
+    if full_q == T:
+        picked = sel.view(nqt, bq, nb).amax(dim=1).to(torch.int32)
+    elif full_q == 0:
+        picked = sel.amax(dim=0, keepdim=True).to(torch.int32)
+    else:
+        picked = torch.cat(
+            [
+                sel[:full_q].view(T // bq, bq, nb).amax(dim=1),
+                sel[full_q:].amax(dim=0, keepdim=True),
+            ],
+            dim=0,
+        ).to(torch.int32)
     tile = torch.zeros(nqt, nkt, dtype=torch.int32, device=sel.device)
     # block_size <= bk, so a block touches at most the tiles of its first and last token
     tile.index_add_(1, block_first.long() // bk, picked)
@@ -429,13 +566,14 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             o.stride(0),
             o.stride(1),
             T,
-            selc.shape[1],
+            block_first.shape[0],
             scale,
             GROUP=group,
             D=D,
             BQ=BQ,
             BK=BK,
             BLK=block_size,
+            BITPACKED=(selc.dtype == torch.int32),
             num_warps=8,
             num_stages=2,
         )
@@ -488,13 +626,14 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             do.stride(0),
             do.stride(1),
             T,
-            selc.shape[1],
+            block_first.shape[0],
             ctx.scale,
             GROUP=ctx.group,
             D=D,
             BQ=BQ,
             BK=BK,
             BLK=ctx.block_size,
+            BITPACKED=(selc.dtype == torch.int32),
             num_warps=8,
             num_stages=1,
         )
@@ -519,13 +658,14 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             do.stride(0),
             do.stride(1),
             T,
-            selc.shape[1],
+            block_first.shape[0],
             ctx.scale,
             GROUP=ctx.group,
             D=D,
             BQ=BQ,
             BK=BK,
             BLK=ctx.block_size,
+            BITPACKED=(selc.dtype == torch.int32),
             num_warps=8,
             num_stages=1,
         )
