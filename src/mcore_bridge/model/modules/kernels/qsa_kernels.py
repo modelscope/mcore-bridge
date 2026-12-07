@@ -33,7 +33,7 @@ import torch
 
 from mcore_bridge.utils import get_env_args, get_logger
 
-from .qsa_block_sparse_attn import qsa_block_sparse_attention
+from .qsa_block_sparse_attn import pack_indices_to_bits, qsa_block_sparse_attention
 
 logger = get_logger()
 
@@ -219,9 +219,28 @@ def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
         raise ValueError(f'QSA packed attention needs cu_seqlens whose last entry is {q.shape[0]}, '
                          f'got {None if cu_seqlens is None else cu_seqlens.tolist()}.')
     layout = _PackedBlockLayout(cu, block_size, q.device)
-    sel, lo, hi, blk_base, tok_base, block_first, block_last = _block_form(indices.contiguous(), layout, block_size)
-    return qsa_block_sparse_attention(q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale,
-                                      block_size)
+    total = indices.shape[0]
+    tok_base = layout.token_start.to(torch.int32)
+    blk_base = layout.token_block_start.to(torch.int32)
+    sel_bits = pack_indices_to_bits(indices.contiguous(), blk_base, tok_base, layout.num_blocks, block_size)
+    lo = tok_base
+    hi = torch.arange(total, dtype=torch.int32, device=q.device)
+    block_first = layout.block_first_token.to(torch.int32)
+    block_last = layout.block_last_token.to(torch.int32)
+    return qsa_block_sparse_attention(
+        q,
+        k,
+        v,
+        sel_bits,
+        lo,
+        hi,
+        blk_base,
+        tok_base,
+        block_first,
+        block_last,
+        scale,
+        block_size,
+        num_blocks=layout.num_blocks)
 
 
 def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
