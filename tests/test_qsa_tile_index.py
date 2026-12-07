@@ -159,8 +159,8 @@ def test_bitpacked_sel_matches_uint8_tile_lists(lens, ratio):
     valid = idx >= 0
     if bool(valid.any()):
         rows = torch.arange(idx.shape[0]).unsqueeze(1).expand_as(idx)
-        blk = (blk_base.unsqueeze(1).long() + (idx - tok_base.unsqueeze(1)).div(ratio, rounding_mode='floor')).clamp_(
-            0, layout.num_blocks - 1)
+        blk = (blk_base.unsqueeze(1).long() +
+               (idx - tok_base.unsqueeze(1)).div(ratio, rounding_mode='floor')).clamp_(0, layout.num_blocks - 1)
         sel_u8[rows[valid], blk[valid]] = 1
 
     for bk in (64, 32):

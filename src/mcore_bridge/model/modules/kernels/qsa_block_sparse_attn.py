@@ -367,12 +367,17 @@ def selection_to_block_bitmap(indices: Tensor, num_tokens: int, block_size: int)
     return flags
 
 
-
 @triton.jit
 def _set_sel_bits_kernel(
-    INDICES, BLKBASE, TOKBASE, SEL,
-    stride_it, stride_st,
-    T, K, NB,
+    INDICES,
+    BLKBASE,
+    TOKBASE,
+    SEL,
+    stride_it,
+    stride_st,
+    T,
+    K,
+    NB,
     BLK: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -387,15 +392,22 @@ def _set_sel_bits_kernel(
     b = bb + (idx - tb) // BLK
     b = tl.minimum(tl.maximum(b, 0), NB - 1)
     word = (b >> 5).to(tl.int64)
-    bit = tl.full((BLOCK_K,), 1, tl.int32) << (b & 31)
+    bit = tl.full((BLOCK_K, ), 1, tl.int32) << (b & 31)
     tl.atomic_or(SEL + row * stride_st + word, bit, mask=valid)
 
 
 @triton.jit
 def _bitpacked_tile_mask_kernel(
-    SEL, BLOCK_FIRST, BLOCK_LAST, TILE,
-    stride_st, stride_tile,
-    T, NW, NB, NKT,
+    SEL,
+    BLOCK_FIRST,
+    BLOCK_LAST,
+    TILE,
+    stride_st,
+    stride_tile,
+    T,
+    NW,
+    NB,
+    NKT,
     BQ: tl.constexpr,
     BK: tl.constexpr,
 ):
@@ -419,7 +431,8 @@ def _bitpacked_tile_mask_kernel(
                     tl.store(TILE + qt * stride_tile + bl, tl.cast(1, tl.uint8), mask=bl < NKT)
 
 
-def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num_blocks: int, block_size: int) -> Tensor:
+def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num_blocks: int,
+                        block_size: int) -> Tensor:
     T, K = indices.shape
     nw = (num_blocks + 31) // 32
     sel = torch.zeros(T, nw, dtype=torch.int32, device=indices.device)
@@ -429,10 +442,8 @@ def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num
         valid = indices >= 0
         if bool(valid.any()):
             rows = torch.arange(T, device=indices.device).unsqueeze(1).expand_as(indices)
-            blk = (
-                blk_base.unsqueeze(1).long()
-                + (indices - tok_base.unsqueeze(1)).div(block_size, rounding_mode='floor')
-            ).clamp_(0, num_blocks - 1)
+            blk = (blk_base.unsqueeze(1).long() +
+                   (indices - tok_base.unsqueeze(1)).div(block_size, rounding_mode='floor')).clamp_(0, num_blocks - 1)
             dense = torch.zeros(T, nw * 32, dtype=torch.int64, device=indices.device)
             dense[rows[valid], blk[valid]] = 1
             shifts = torch.arange(32, dtype=torch.int64, device=indices.device)
@@ -442,12 +453,20 @@ def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num
     BLOCK_K = 256
     grid = (T, triton.cdiv(K, BLOCK_K))
     _set_sel_bits_kernel[grid](
-        idx_c, blk_base.contiguous(), tok_base.contiguous(), sel,
-        idx_c.stride(0), sel.stride(0),
-        T, K, num_blocks,
-        BLK=block_size, BLOCK_K=BLOCK_K,
+        idx_c,
+        blk_base.contiguous(),
+        tok_base.contiguous(),
+        sel,
+        idx_c.stride(0),
+        sel.stride(0),
+        T,
+        K,
+        num_blocks,
+        BLK=block_size,
+        BLOCK_K=BLOCK_K,
     )
     return sel
+
 
 def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> Tensor:
     """``[NQT, NKT]`` bool: some query in query tile ``i`` selected a block with a token in key tile ``j``.
@@ -471,10 +490,18 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
             tile = torch.zeros(nqt, nkt, dtype=torch.uint8, device=sel.device)
             if nw > 0 and nqt > 0:
                 _bitpacked_tile_mask_kernel[(nqt, nw)](
-                    sel, block_first.contiguous(), block_last.contiguous(), tile,
-                    sel.stride(0), tile.stride(0),
-                    T, nw, nb, nkt,
-                    BQ=bq, BK=bk,
+                    sel,
+                    block_first.contiguous(),
+                    block_last.contiguous(),
+                    tile,
+                    sel.stride(0),
+                    tile.stride(0),
+                    T,
+                    nw,
+                    nb,
+                    nkt,
+                    BQ=bq,
+                    BK=bk,
                 )
             return tile > 0
     nb = sel.shape[1]
