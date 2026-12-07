@@ -35,7 +35,7 @@ env:
 jobs:
   test:
     name: test (cuda)
-    runs-on: [self-hosted, ms-ci2]
+    runs-on: [self-hosted, gpu]
     timeout-minutes: 240
     container:
       image: ${{ vars.CI_GPU_IMAGE }}
