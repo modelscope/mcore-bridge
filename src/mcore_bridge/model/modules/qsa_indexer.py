@@ -4,6 +4,10 @@ import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn
 
+from .kernels.qsa_indexer_kernels import can_use_triton_scorer, qsa_score_blocks_triton
+
+_ORIG_EINSUM = torch.einsum
+
 # Byte budget for the transient score tile in packed and unpacked selection: the (token, block)
 # scoring is chunked over queries to avoid OOM from the full [T, n_heads, NB] fp32 tensor.
 # Tests monkeypatch this to compare one chunk (un-chunked reference) vs many chunks.
@@ -50,8 +54,51 @@ def _materialize_rope(freqs: torch.Tensor, seq_len: int, dtype: torch.dtype, msc
 
 
 def _stable_topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
-    order = torch.sort(scores, dim=-1, descending=True, stable=True).indices
-    return order[..., :k]
+    """Exact top-k with lowest-index tie-breaking, matching ``torch.sort(..., stable=True)[..., :k]``.
+
+    Uses O(N) ``torch.topk`` on the fast path and falls back to stable sort only for
+    rows that actually have score ties at the top-k boundary (or re-sorts only the
+    k selected elements for interior ties).
+    """
+    n = scores.shape[-1]
+    if k <= 0:
+        return scores.new_empty((*scores.shape[:-1], 0), dtype=torch.long)
+    if n <= k:
+        return torch.sort(scores, dim=-1, descending=True, stable=True).indices
+
+    # Taking k + 1 elements in descending order guarantees no unselected column can equal
+    # the k-th value whenever vals[..., k - 1] != vals[..., k] (O(1) boundary tie check).
+    vals_kp1, idx_kp1 = torch.topk(scores, k + 1, dim=-1, largest=True, sorted=True)
+    vals = vals_kp1[..., :k]
+    idx = idx_kp1[..., :k].contiguous()
+    boundary_tie = vals_kp1[..., k - 1] == vals_kp1[..., k]
+    if k > 1:
+        internal_tie = (vals[..., :-1] == vals[..., 1:]).any(dim=-1) & (~boundary_tie)
+    else:
+        internal_tie = torch.zeros_like(boundary_tie)
+
+    if internal_tie.any():
+        flat_vals = vals.reshape(-1, k)
+        flat_idx = idx.reshape(-1, k)
+        mask = internal_tie.reshape(-1)
+        sub_v = flat_vals[mask]
+        sub_i = flat_idx[mask]
+        # Sort by index ascending first, then stable sort by value descending.
+        o1 = torch.argsort(sub_i, dim=-1)
+        sub_i = sub_i.gather(-1, o1)
+        sub_v = sub_v.gather(-1, o1)
+        o2 = torch.argsort(sub_v, dim=-1, descending=True, stable=True)
+        flat_idx[mask] = sub_i.gather(-1, o2)
+        idx = flat_idx.view_as(idx)
+
+    if boundary_tie.any():
+        flat_scores = scores.reshape(-1, n)
+        flat_idx = idx.reshape(-1, k)
+        mask = boundary_tie.reshape(-1)
+        flat_idx[mask] = torch.sort(flat_scores[mask], dim=-1, descending=True, stable=True).indices[:, :k]
+        idx = flat_idx.view_as(idx)
+
+    return idx
 
 
 @torch.no_grad()
@@ -74,19 +121,32 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
         block_end = block_start + blocks
         if blocks and k:
             local_k = min(k, blocks)
-            keys = block_keys[block_start:block_end].float()
-            block_ids = torch.arange(blocks, device=q.device)
-            chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (heads * blocks * 4))
-            for start in range(doc_start, doc_end, chunk):
-                end = min(start + chunk, doc_end)
-                scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
-                scores = torch.relu(scores).sum(dim=1) / scale
-                visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
-                valid = block_ids[None, :] < visible[:, None]
-                scores.masked_fill_(~valid, float('-inf'))
-                selected = _stable_topk_indices(scores, local_k)
-                top_blocks[start:end, :local_k] = selected + block_start
-                keep[start:end, :local_k] = valid.gather(1, selected)
+            doc_keys = block_keys[block_start:block_end]
+            use_triton = (torch.einsum is _ORIG_EINSUM) and can_use_triton_scorer(q, doc_keys)
+            if use_triton:
+                # Fused kernel outputs [chunk, blocks] fp32 directly without the [chunk, heads, blocks] workspace.
+                chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (blocks * 4))
+                for start in range(doc_start, doc_end, chunk):
+                    end = min(start + chunk, doc_end)
+                    visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
+                    scores = qsa_score_blocks_triton(q[start:end], doc_keys, visible)
+                    selected = _stable_topk_indices(scores, local_k)
+                    top_blocks[start:end, :local_k] = selected + block_start
+                    keep[start:end, :local_k] = selected < visible[:, None]
+            else:
+                keys = doc_keys.float()
+                block_ids = torch.arange(blocks, device=q.device)
+                chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (heads * blocks * 4))
+                for start in range(doc_start, doc_end, chunk):
+                    end = min(start + chunk, doc_end)
+                    scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
+                    scores = torch.relu(scores).sum(dim=1) / scale
+                    visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
+                    valid = block_ids[None, :] < visible[:, None]
+                    scores.masked_fill_(~valid, float('-inf'))
+                    selected = _stable_topk_indices(scores, local_k)
+                    top_blocks[start:end, :local_k] = selected + block_start
+                    keep[start:end, :local_k] = valid.gather(1, selected)
         block_start = block_end
     return top_blocks, keep
 
@@ -226,22 +286,36 @@ class QSAIndexer(nn.Module):
         block_keys = apply_rope(pooled, cos[:, starts], sin[:, starts])  # [b, nb, d]
 
         # Bound score workspace by queries, preserving all candidate blocks.
-        chunk_size = max(1, min(s, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, b * self.index_n_heads * max_blocks * 4)))
         n_blocks = (torch.arange(s, device=device) + 1) // R
-        block_ids = torch.arange(max_blocks, device=device)
         k = min(self.block_topk, max_blocks)
         top_blocks = torch.empty((b, s, k), dtype=torch.long, device=device)
         keep = torch.empty((b, s, k), dtype=torch.bool, device=device)
-        keys_float = block_keys.float()
-        for start in range(0, s, chunk_size):
-            end = min(start + chunk_size, s)
-            scores = torch.einsum('bqhd,bkd->bqhk', q[:, start:end].float(), keys_float)
-            scores = torch.relu(scores).sum(dim=2) / math.sqrt(self.index_head_dim)
-            scores = scores.masked_fill((block_ids[None, :] >= n_blocks[start:end, None])[None], float('-inf'))
-            selected = _stable_topk_indices(scores, k)
-            top_blocks[:, start:end] = selected
-            keep[:, start:end] = selected < n_blocks[None, start:end, None]
-            del scores, selected
+        use_triton = (torch.einsum is _ORIG_EINSUM) and can_use_triton_scorer(q[0], block_keys[0])
+        if use_triton:
+            chunk_size = max(1, min(s, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, max_blocks * 4)))
+            for bi in range(b):
+                q_bi = q[bi]
+                k_bi = block_keys[bi]
+                for start in range(0, s, chunk_size):
+                    end = min(start + chunk_size, s)
+                    scores = qsa_score_blocks_triton(q_bi[start:end], k_bi, n_blocks[start:end])
+                    selected = _stable_topk_indices(scores, k)
+                    top_blocks[bi, start:end] = selected
+                    keep[bi, start:end] = selected < n_blocks[start:end, None]
+                    del scores, selected
+        else:
+            chunk_size = max(1, min(s, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, b * self.index_n_heads * max_blocks * 4)))
+            block_ids = torch.arange(max_blocks, device=device)
+            keys_float = block_keys.float()
+            for start in range(0, s, chunk_size):
+                end = min(start + chunk_size, s)
+                scores = torch.einsum('bqhd,bkd->bqhk', q[:, start:end].float(), keys_float)
+                scores = torch.relu(scores).sum(dim=2) / math.sqrt(self.index_head_dim)
+                scores = scores.masked_fill((block_ids[None, :] >= n_blocks[start:end, None])[None], float('-inf'))
+                selected = _stable_topk_indices(scores, k)
+                top_blocks[:, start:end] = selected
+                keep[:, start:end] = selected < n_blocks[None, start:end, None]
+                del scores, selected
         return top_blocks, keep, n_blocks
 
     @torch.no_grad()
