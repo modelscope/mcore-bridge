@@ -7,6 +7,7 @@ from mcore_bridge.model.modules.ple import Qwen4ExpTextPLELayer
 
 
 class _StubPLELayer(Qwen4ExpTextPLELayer):
+
     def __init__(self, sp_size: int, cp_size: int, context_rows: int = 11):
         self._sp = sp_size
         self._cp = cp_size
@@ -140,7 +141,8 @@ def test_ple_multi_rank_halo_matches_full_sequence_fwd_and_bwd(name, sp_size, cp
                     else:
                         win = own_slice
                     if win.shape[0] < context_rows + 1:
-                        win = torch.cat([torch.zeros(context_rows + 1 - win.shape[0], dim, dtype=torch.float64), win], dim=0)
+                        win = torch.cat([torch.zeros(context_rows + 1 - win.shape[0], dim, dtype=torch.float64), win],
+                                        dim=0)
                     test_out[gpos] = (win * w_conv).sum(dim=0)
 
     assert (test_out - ref_out.detach()).abs().max().item() < 1e-12

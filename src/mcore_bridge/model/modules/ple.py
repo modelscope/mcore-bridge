@@ -751,9 +751,11 @@ class Qwen4ExpTextPLELayer(nn.Module):
             return cp_local // local_len, cp_rank, 2 * doc_index + half
         raise ValueError(f'PLE: global token {token} lies outside the documents.')
 
-
     def _halo_slices(self, total: int, documents: List[tuple], global_position: int, need: int) -> List[tuple]:
-        """Ordered `(owner_rank, slot, idx_start, idx_end)` into `halo` covering `[global_position - need, global_position)`."""
+        """Ordered `(owner_rank, slot, idx_start, idx_end)` into `halo`.
+
+        Covers `[global_position - need, global_position)`.
+        """
         if need <= 0:
             return []
         offsets = self._cp_local_offsets(documents)
@@ -972,8 +974,17 @@ class Qwen4ExpTextPLELayer(nn.Module):
             for piece in plan:
                 if not cp_start <= piece.start + tp_base < cp_start + piece_len:
                     continue
-                tensor, retained = self._compute_piece(source, window, halo, piece, chunk_rows, source_is_global,
-                                                       window_start, retained, total=total, documents=documents)
+                tensor, retained = self._compute_piece(
+                    source,
+                    window,
+                    halo,
+                    piece,
+                    chunk_rows,
+                    source_is_global,
+                    window_start,
+                    retained,
+                    total=total,
+                    documents=documents)
                 located.append((piece.start, tensor))
         if sorted(start for start, _bytes in located) != [piece.start for piece in plan]:
             raise ValueError(f'PLE matched {len(located)} pieces to the lookup blocks, expected the {len(plan)} '
@@ -989,9 +1000,17 @@ class Qwen4ExpTextPLELayer(nn.Module):
         pieces = [tensor for _start, tensor in located]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
 
-    def _compute_piece(self, source: torch.Tensor, embeddings: torch.Tensor, halo, piece: _PlePiece, chunk_rows: int,
-                       source_is_global: bool, window_global_start: int, retained: int,
-                       total: int = 0, documents: Optional[List[tuple]] = None) -> tuple:
+    def _compute_piece(self,
+                       source: torch.Tensor,
+                       embeddings: torch.Tensor,
+                       halo,
+                       piece: _PlePiece,
+                       chunk_rows: int,
+                       source_is_global: bool,
+                       window_global_start: int,
+                       retained: int,
+                       total: int = 0,
+                       documents: Optional[List[tuple]] = None) -> tuple:
         """Chunk one piece, each chunk with the ``context_rows`` window the full-sequence path sees.
 
         ``retained`` is how many rows this rank already holds un-recomputed fp32 state for; a chunk
