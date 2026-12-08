@@ -575,6 +575,38 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         finally:
             self._converting_ple = False
 
+    def load_offloaded_ple_tables(self, mg_models, hf_model_dir: str) -> int:
+        """Populate CPU-offloaded PLE n-gram host tables from an HF checkpoint directory.
+
+        When ``NGRAM_EMBEDDING_CPU_OFFLOAD=1``, ``Qwen4ExpTextNGramEmbedding.host_table`` is a
+        non-registered host tensor and is intentionally excluded from Megatron ``distcp``
+        checkpoints. Resuming from a Megatron ``distcp`` checkpoint (``--mcore_model``) skips
+        ``bridge.load_weights()`` and would otherwise leave ``host_table`` uninitialized.
+        Call this helper after loading a Megatron checkpoint so each owning pipeline stage
+        reloads its local TP slice of the frozen n-gram table from ``hf_model_dir``.
+        """
+        from mcore_bridge.utils import SafetensorLazyLoader
+
+        models = mg_models if isinstance(mg_models, (list, tuple)) else [mg_models]
+        targets = []
+        for mg_model in models:
+            for module in mg_model.modules():
+                ple = getattr(module, 'ple', None)
+                ple_emb = getattr(ple, 'ple_embedding', None) if ple is not None else None
+                if (ple_emb is not None and ple_emb.cpu_offload and not getattr(ple_emb, '_host_table_loaded', True)):
+                    layer_num = getattr(module, 'layer_number', None)
+                    if layer_num is not None:
+                        targets.append((layer_num - 1, ple_emb))
+        if not targets:
+            return 0
+        with SafetensorLazyLoader(hf_model_dir) as loader:
+            hf_sd = loader.get_state_dict()
+            for layer_idx, ple_emb in targets:
+                layer_prefix = f'{self.hf_layers_prefix}.{layer_idx}.'
+                layer_sd = self._remove_prefix(hf_sd, layer_prefix)
+                ple_emb.fill_table_from_hf(layer_sd)
+        return len(targets)
+
     def _set_layer_state(self, mg_layer, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         hf_prefix = f'{hf_prefix}{layer_idx}.'
         if to_mcore:
