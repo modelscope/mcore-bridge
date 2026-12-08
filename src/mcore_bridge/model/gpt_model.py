@@ -559,6 +559,27 @@ class GPTModel(McoreGPTModel):
                 # (so that the output layer, which expects S×B×H, receives only the final token)
                 hidden_states = inference_context.last_token_logits(hidden_states.squeeze(1).unsqueeze(0)).unsqueeze(1)
 
+        from .modules.chunked_lm_head_ce import can_use_chunked_lm_head_ce, chunked_lm_head_cross_entropy
+        if (self.config.task_type == 'causal_lm' and not in_inference_mode
+                and not has_config_logger_enabled(self.config)
+                and not getattr(self.config, 'fp16_lm_cross_entropy', False) and can_use_chunked_lm_head_ce(
+                    self.output_layer,
+                    labels,
+                    runtime_gather_output=runtime_gather_output,
+                    has_custom_output_transform=(type(self)._forward_output_layer
+                                                 is not GPTModel._forward_output_layer),
+                )):
+            scale_fn = self._scale_logits if getattr(self.config, 'use_mup', False) else None
+            return chunked_lm_head_cross_entropy(
+                hidden_states,
+                labels,
+                self.output_layer,
+                self.compute_language_model_loss,
+                output_weight=output_weight,
+                tp_group=self.pg_collection.tp,
+                scale_logits_fn=scale_fn,
+            )
+
         if self.config.task_type == 'embedding':
             logits = F.normalize(hidden_states, p=2, dim=-1)
         elif self.config.task_type == 'generative_reranker':
