@@ -190,10 +190,18 @@ class Qwen4ExpLayer(TransformerLayer):
     def _qsa_select_indices_sbhd(self, hidden_states, rotary_pos_emb):
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
+        q_pos = None
         if self.config.context_parallel_size > 1:
+            from megatron.core import mpu
+
+            from ..modules.kernels.qsa_kernels import _cp_query_global_positions
             hidden_states = reconstruct_tensor_cp(hidden_states, None, dim=0)
             rotary_pos_emb = reconstruct_tensor_cp(rotary_pos_emb, None, dim=0)
-        return self.self_attention.indexer.selection_as_token_indices(hidden_states, rotary_pos_emb)
+            cp_size = mpu.get_context_parallel_world_size()
+            cp_rank = mpu.get_context_parallel_rank()
+            q_pos = _cp_query_global_positions(hidden_states.shape[0], cp_size, cp_rank, hidden_states.device)
+        return self.self_attention.indexer.selection_as_token_indices(
+            hidden_states, rotary_pos_emb, query_positions=q_pos)
 
     def _qsa_select_indices_thd(self, hidden_states, rotary_pos_emb, packed_seq_params, position_ids=None):
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
@@ -244,8 +252,16 @@ class Qwen4ExpLayer(TransformerLayer):
                                'boundaries, but it is missing.')
         cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
         hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
+        q_pos = None
+        if self.config.context_parallel_size > 1:
+            from megatron.core import mpu
+
+            from ..modules.kernels.qsa_kernels import _cp_query_global_positions_thd
+            cp_size = mpu.get_context_parallel_world_size()
+            cp_rank = mpu.get_context_parallel_rank()
+            q_pos = _cp_query_global_positions_thd(cu, cp_size, cp_rank, hidden_tok.device)
         return self.self_attention.indexer.select_token_indices_thd(
-            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1)
+            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1, query_positions=q_pos)
 
     def _qsa_select_mask(self, hidden_states, attn_kwargs):
         # Bool-mask QSA on TE's `arbitrary` mask, only for sbhd with CP==1; None means full

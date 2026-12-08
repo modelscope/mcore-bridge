@@ -39,7 +39,8 @@ def _qsa_bs_fwd_kernel(
     stride_kl,
     stride_ot,
     stride_oh,
-    T,
+    TQ,
+    TK,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -54,7 +55,7 @@ def _qsa_bs_fwd_kernel(
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
     offs_d = tl.arange(0, D)
-    q_mask = offs_q < T
+    q_mask = offs_q < TQ
 
     q = tl.load(
         Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :],
@@ -75,7 +76,7 @@ def _qsa_bs_fwd_kernel(
     for i in range(0, n_tiles):
         kt = tl.load(KLIST + pid_t * stride_kl + i).to(tl.int64)
         offs_k = kt * BK + tl.arange(0, BK)
-        k_in = offs_k < T
+        k_in = offs_k < TK
 
         # per-token block lookup: a packed sequence's blocks start at its own first token,
         # which need not be a multiple of BLK
@@ -119,7 +120,7 @@ def _qsa_bs_fwd_kernel(
         mask=q_mask[:, None],
     )
     lse = tl.where(m_i == float('-inf'), float('-inf'), m_i + tl.log(l_safe))
-    tl.store(LSE + pid_h * T + offs_q, lse, mask=q_mask)
+    tl.store(LSE + pid_h.to(tl.int64) * TQ + offs_q, lse, mask=q_mask)
 
 
 @triton.jit
@@ -149,7 +150,8 @@ def _qsa_bs_dq_kernel(
     stride_kl,
     stride_ot,
     stride_oh,
-    T,
+    TQ,
+    TK,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -164,13 +166,13 @@ def _qsa_bs_dq_kernel(
 
     offs_q = pid_t * BQ + tl.arange(0, BQ)
     offs_d = tl.arange(0, D)
-    q_mask = offs_q < T
+    q_mask = offs_q < TQ
 
     q = tl.load(Q + offs_q[:, None] * stride_qt + pid_h * stride_qh + offs_d[None, :], mask=q_mask[:, None], other=0.0)
     do = tl.load(
         DO + offs_q[:, None] * stride_ot + pid_h * stride_oh + offs_d[None, :], mask=q_mask[:, None], other=0.0)
-    lse = tl.load(LSE + pid_h * T + offs_q, mask=q_mask, other=0.0)
-    delta = tl.load(DELTA + pid_h * T + offs_q, mask=q_mask, other=0.0)
+    lse = tl.load(LSE + pid_h.to(tl.int64) * TQ + offs_q, mask=q_mask, other=0.0)
+    delta = tl.load(DELTA + pid_h.to(tl.int64) * TQ + offs_q, mask=q_mask, other=0.0)
     lse_safe = tl.where(lse == float('-inf'), 0.0, lse)
     alive = lse != float('-inf')
 
@@ -184,7 +186,7 @@ def _qsa_bs_dq_kernel(
     for i in range(0, n_tiles):
         kt = tl.load(KLIST + pid_t * stride_kl + i).to(tl.int64)
         offs_k = kt * BK + tl.arange(0, BK)
-        k_in = offs_k < T
+        k_in = offs_k < TK
 
         # per-token block lookup, as in the forward kernel
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
@@ -243,7 +245,8 @@ def _qsa_bs_dkdv_kernel(
     stride_ql,
     stride_ot,
     stride_oh,
-    T,
+    TQ,
+    TK,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -262,7 +265,7 @@ def _qsa_bs_dkdv_kernel(
 
     offs_k = pid_k * BK + tl.arange(0, BK)
     offs_d = tl.arange(0, D)
-    k_in = offs_k < T
+    k_in = offs_k < TK
 
     k_tile = tl.load(
         K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :], mask=k_in[:, None], other=0.0)
@@ -275,7 +278,7 @@ def _qsa_bs_dkdv_kernel(
     for i in range(0, n_q):
         qt = tl.load(QLIST + pid_k * stride_ql + i).to(tl.int64)
         offs_q = qt * BQ + tl.arange(0, BQ)
-        q_mask = offs_q < T
+        q_mask = offs_q < TQ
         lo = tl.load(LO + offs_q, mask=q_mask, other=0)
         hi = tl.load(HI + offs_q, mask=q_mask, other=-1)
         blk_base = tl.load(BLKBASE + offs_q, mask=q_mask, other=0)
@@ -305,8 +308,9 @@ def _qsa_bs_dkdv_kernel(
                 mask=q_mask[:, None],
                 other=0.0,
             )
-            lse = tl.load(LSE + qh * T + offs_q, mask=q_mask, other=0.0)
-            delta = tl.load(DELTA + qh * T + offs_q, mask=q_mask, other=0.0)
+            qh64 = tl.cast(qh, tl.int64)
+            lse = tl.load(LSE + qh64 * TQ + offs_q, mask=q_mask, other=0.0)
+            delta = tl.load(DELTA + qh64 * TQ + offs_q, mask=q_mask, other=0.0)
             okh = ok & (lse[:, None] != float('-inf'))
 
             lse_safe = tl.where(lse == float('-inf'), 0.0, lse)
@@ -340,16 +344,50 @@ def selection_to_block_bitmap(indices: Tensor, num_tokens: int, block_size: int)
     return flags
 
 
-def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> Tensor:
+@triton.jit
+def _compact_tile_mask_kernel(
+    MAT,
+    COLS,
+    stride_mr,
+    stride_cr,
+    R,
+    C,
+    BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    if r >= R:
+        return
+    pos = tl.zeros((), dtype=tl.int32)
+    for c0 in range(0, C, BLOCK_C):
+        offs_c = c0 + tl.arange(0, BLOCK_C)
+        mask = offs_c < C
+        val = tl.load(MAT + r * stride_mr + offs_c, mask=mask, other=0) != 0
+        val_i32 = val.to(tl.int32)
+        local_idx = tl.cumsum(val_i32, axis=0) - 1
+        tl.store(COLS + r * stride_cr + pos + local_idx, offs_c.to(tl.int32), mask=val)
+        pos += tl.sum(val_i32, axis=0)
+
+
+def _tile_mask(
+    sel: Tensor,
+    block_first: Tensor,
+    block_last: Tensor,
+    bq: int,
+    bk: int,
+    num_k_tokens: int | None = None,
+) -> Tensor:
     """``[NQT, NKT]`` bool: some query in query tile ``i`` selected a block with a token in key tile ``j``.
 
     Key tiles are absolute token ranges ``[j * bk, (j + 1) * bk)``, as the kernels walk them.
     ``block_first`` / ``block_last`` ``[NB]`` are each block's inclusive token span; packed
     block ids drift from ``token // block_size`` once a sequence length is off the grid.
+    When ``num_k_tokens`` is given (CP query sharding where ``TQ != TK``), key tiles span
+    ``[0, num_k_tokens)`` while query tiles span ``[0, sel.shape[0])``.
     """
     T, nb = sel.shape
+    TK = T if num_k_tokens is None else int(num_k_tokens)
     nqt = -(-T // bq)
-    nkt = -(-T // bk)
+    nkt = -(-TK // bk)
     pad_q = nqt * bq - T
     if pad_q:
         sel = torch.nn.functional.pad(sel, (0, 0, 0, pad_q))
@@ -363,28 +401,57 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
 
 def _compact_tile_mask(mat: Tensor) -> tuple[Tensor, Tensor]:
     """``[R, C]`` bool -> (ascending column ids per row ``[R, maxc]`` int32, counts ``[R]`` int32)."""
+    R, C = mat.shape
     cnt = mat.sum(dim=1).to(torch.int32)
-    maxc = max(int(cnt.max().item()), 1)
+    maxc = max(int(cnt.max().item()), 1) if R > 0 else 1
+    if mat.is_cuda and R > 0 and C > 0:
+        cols = torch.zeros(R, maxc, dtype=torch.int32, device=mat.device)
+        if int(cnt.max().item()) > 0:
+            mat_u8 = mat.to(torch.uint8).contiguous()
+            _compact_tile_mask_kernel[(R, )](
+                mat_u8,
+                cols,
+                mat_u8.stride(0),
+                cols.stride(0),
+                R,
+                C,
+                BLOCK_C=1024,
+            )
+        return cols, cnt
     order = torch.argsort((~mat).to(torch.int8), dim=1, stable=True)
     return order[:, :maxc].contiguous().to(torch.int32), cnt
 
 
-def build_tile_index(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> tuple[Tensor, Tensor]:
-    """``[T, NB]`` block flags -> (``klist`` [NQT, maxc] int32, ``kcnt`` [NQT] int32).
+def build_tile_index(
+    sel: Tensor,
+    block_first: Tensor,
+    block_last: Tensor,
+    bq: int,
+    bk: int,
+    num_k_tokens: int | None = None,
+) -> tuple[Tensor, Tensor]:
+    """``[TQ, NB]`` block flags -> (``klist`` [NQT, maxc] int32, ``kcnt`` [NQT] int32).
 
     ``klist[i]`` lists, ascending, the key tiles that at least one query in query-tile
     ``i`` selected. Per-query exactness still comes from the in-kernel mask; this only
     decides which tiles are worth visiting.
     """
-    return _compact_tile_mask(_tile_mask(sel, block_first, block_last, bq, bk))
+    return _compact_tile_mask(_tile_mask(sel, block_first, block_last, bq, bk, num_k_tokens=num_k_tokens))
 
 
-def build_tile_index_pair(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int):
+def build_tile_index_pair(
+    sel: Tensor,
+    block_first: Tensor,
+    block_last: Tensor,
+    bq: int,
+    bk: int,
+    num_k_tokens: int | None = None,
+):
     """Both directions of the tile map: (klist, kcnt) per query tile, (qlist, qcnt) per key tile.
 
     The transposed half is what lets dK/dV be keyed on the key tile and so avoid atomics.
     """
-    tile = _tile_mask(sel, block_first, block_last, bq, bk)
+    tile = _tile_mask(sel, block_first, block_last, bq, bk, num_k_tokens=num_k_tokens)
     klist, kcnt = _compact_tile_mask(tile)
     qlist, qcnt = _compact_tile_mask(tile.t().contiguous())
     return klist, kcnt, qlist, qcnt
@@ -394,17 +461,17 @@ class _QSABlockSparseAttn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size):
-        T, Hq, D = q.shape
-        S, Hkv, _ = k.shape
+        TQ, Hq, D = q.shape
+        TK, Hkv, _ = k.shape
         assert Hq % Hkv == 0
         group = Hq // Hkv
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         selc = sel.contiguous()
         BQ, BK = 64, 64
-        klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK)
-        o = torch.empty(T, Hq, D, device=q.device, dtype=torch.float32)
-        lse = torch.empty(Hq, T, device=q.device, dtype=torch.float32)
-        grid = (triton.cdiv(T, BQ), Hq)
+        klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK, num_k_tokens=TK)
+        o = torch.empty(TQ, Hq, D, device=q.device, dtype=torch.float32)
+        lse = torch.empty(Hq, TQ, device=q.device, dtype=torch.float32)
+        grid = (triton.cdiv(TQ, BQ), Hq)
         _qsa_bs_fwd_kernel[grid](
             qc,
             kc,
@@ -428,7 +495,8 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             klist.stride(0),
             o.stride(0),
             o.stride(1),
-            T,
+            TQ,
+            TK,
             selc.shape[1],
             scale,
             GROUP=group,
@@ -448,16 +516,17 @@ class _QSABlockSparseAttn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse = ctx.saved_tensors
-        T, Hq, D = qc.shape
+        TQ, Hq, D = qc.shape
+        TK = kc.shape[0]
         do = grad_out.contiguous().to(qc.dtype)
         # delta once, in torch: both backward kernels need it and neither should redo it
         delta = (do.float() * o.float()).sum(-1).transpose(0, 1).contiguous()
-        dq = torch.empty(T, Hq, D, device=qc.device, dtype=torch.float32)
+        dq = torch.empty(TQ, Hq, D, device=qc.device, dtype=torch.float32)
         dk = torch.zeros(kc.shape, device=kc.device, dtype=torch.float32)
         dv = torch.zeros(vc.shape, device=vc.device, dtype=torch.float32)
 
         BQ, BK = 64, 32
-        klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK)
+        klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK, num_k_tokens=TK)
         common = (
             qc.stride(0),
             qc.stride(1),
@@ -467,7 +536,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             vc.stride(1),
             selc.stride(0),
         )
-        _qsa_bs_dq_kernel[(triton.cdiv(T, BQ), Hq)](
+        _qsa_bs_dq_kernel[(triton.cdiv(TQ, BQ), Hq)](
             qc,
             kc,
             vc,
@@ -487,7 +556,8 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             klist.stride(0),
             do.stride(0),
             do.stride(1),
-            T,
+            TQ,
+            TK,
             selc.shape[1],
             ctx.scale,
             GROUP=ctx.group,
@@ -498,7 +568,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             num_warps=8,
             num_stages=1,
         )
-        _qsa_bs_dkdv_kernel[(triton.cdiv(T, BK), kc.shape[1])](
+        _qsa_bs_dkdv_kernel[(triton.cdiv(TK, BK), kc.shape[1])](
             qc,
             kc,
             vc,
@@ -518,7 +588,8 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             qlist.stride(0),
             do.stride(0),
             do.stride(1),
-            T,
+            TQ,
+            TK,
             selc.shape[1],
             ctx.scale,
             GROUP=ctx.group,
