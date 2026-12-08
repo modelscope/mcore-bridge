@@ -392,7 +392,7 @@ def _set_sel_bits_kernel(
     b = bb + (idx - tb) // BLK
     b = tl.minimum(tl.maximum(b, 0), NB - 1)
     word = (b >> 5).to(tl.int64)
-    bit = tl.full((BLOCK_K, ), 1, tl.int32) << (b & 31)
+    bit = tl.full((BLOCK_K, ), 1, tl.int32) << (b & 31).to(tl.int32)
     tl.atomic_or(SEL + row * stride_st + word, bit, mask=valid)
 
 
@@ -410,25 +410,28 @@ def _bitpacked_tile_mask_kernel(
     NKT,
     BQ: tl.constexpr,
     BK: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
     qt = tl.program_id(0).to(tl.int64)
-    w = tl.program_id(1).to(tl.int64)
+    w_blk = tl.program_id(1).to(tl.int64)
+    offs_w = w_blk * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = offs_w < NW
     r0 = qt * BQ
-    acc = tl.zeros((), dtype=tl.int32)
+    acc = tl.zeros((BLOCK_W, ), dtype=tl.int32)
     for dr in range(0, BQ):
         r = r0 + dr
-        val = tl.load(SEL + r * stride_st + w, mask=r < T, other=0)
+        val = tl.load(SEL + r * stride_st + offs_w, mask=(r < T) & w_mask, other=0)
         acc = acc | val
-    if acc != 0:
-        base_b = w * 32
+    if tl.sum((acc != 0).to(tl.int32), axis=0) != 0:
+        base_b = offs_w * 32
+        ones = tl.full((BLOCK_W, ), 1, dtype=tl.uint8)
         for bit_i in range(0, 32):
-            if ((acc >> bit_i) & 1) != 0:
-                b = base_b + bit_i
-                if b < NB:
-                    bf = tl.load(BLOCK_FIRST + b) // BK
-                    bl = tl.load(BLOCK_LAST + b) // BK
-                    tl.store(TILE + qt * stride_tile + bf, tl.cast(1, tl.uint8), mask=bf < NKT)
-                    tl.store(TILE + qt * stride_tile + bl, tl.cast(1, tl.uint8), mask=bl < NKT)
+            b = base_b + bit_i
+            active = (((acc >> bit_i) & 1) != 0) & w_mask & (b < NB)
+            bf = tl.load(BLOCK_FIRST + b, mask=active, other=0) // BK
+            bl = tl.load(BLOCK_LAST + b, mask=active, other=0) // BK
+            tl.store(TILE + qt * stride_tile + bf, ones, mask=active & (bf < NKT))
+            tl.store(TILE + qt * stride_tile + bl, ones, mask=active & (bl < NKT))
 
 
 def build_bitpacked_sel(indices: Tensor, blk_base: Tensor, tok_base: Tensor, num_blocks: int,
@@ -487,14 +490,17 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
             shifts = torch.arange(32, dtype=torch.int64, device=sel.device)
             sel = ((sel.to(torch.int64).unsqueeze(-1) >> shifts) & 1).view(T, nw * 32)[:, :nb].to(torch.uint8)
         else:
+            sel_c = sel.contiguous() if sel.stride(1) != 1 else sel
             tile = torch.zeros(nqt, nkt, dtype=torch.uint8, device=sel.device)
             if nw > 0 and nqt > 0:
-                _bitpacked_tile_mask_kernel[(nqt, nw)](
-                    sel,
+                block_w = 128
+                grid = (nqt, triton.cdiv(nw, block_w))
+                _bitpacked_tile_mask_kernel[grid](
+                    sel_c,
                     block_first.contiguous(),
                     block_last.contiguous(),
                     tile,
-                    sel.stride(0),
+                    sel_c.stride(0),
                     tile.stride(0),
                     T,
                     nw,
@@ -502,6 +508,7 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
                     nkt,
                     BQ=bq,
                     BK=bk,
+                    BLOCK_W=block_w,
                 )
             return tile > 0
     nb = sel.shape[1]
