@@ -4,8 +4,7 @@ import pytest
 import random
 
 from mcore_bridge.model.modules.kernels import qsa_kernels as qk
-from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import (_tile_mask, build_tile_index,
-                                                                      build_tile_index_pair)
+from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import _tile_mask, build_tile_index, build_tile_index_pair
 
 torch = pytest.importorskip('torch')
 pytest.importorskip('triton')
