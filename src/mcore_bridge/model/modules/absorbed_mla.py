@@ -4,14 +4,11 @@ import torch
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    gather_from_tensor_model_parallel_region,
-    scatter_to_sequence_parallel_region,
-)
-from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
-    AbsorbedMLASelfAttention as McoreAbsorbedMLASelfAttention,
-)
+from megatron.core.tensor_parallel.mappings import (gather_from_sequence_parallel_region,
+                                                    gather_from_tensor_model_parallel_region,
+                                                    scatter_to_sequence_parallel_region)
+from megatron.core.transformer.experimental_attention_variant.absorbed_mla import \
+    AbsorbedMLASelfAttention as McoreAbsorbedMLASelfAttention
 from megatron.core.utils import deprecate_inference_params
 
 
@@ -32,7 +29,7 @@ class AbsorbedMLASelfAttention(McoreAbsorbedMLASelfAttention):
         """
         # s = sequence length, b = batch size, h = hidden size
         from megatron.core.utils import get_pg_size
-        assert (hidden_states.ndim == 3), f"hidden_states should be 3D, [s, b, h], got {hidden_states.ndim}D"
+        assert (hidden_states.ndim == 3), f'hidden_states should be 3D, [s, b, h], got {hidden_states.ndim}D'
         if packed_seq_params is not None:
             assert (packed_seq_params.local_cp_size
                     is None), 'dynamic context parallel is not supported with MLA yet and is planned for future. \
@@ -217,9 +214,7 @@ class AbsorbedMLASelfAttention(McoreAbsorbedMLASelfAttention):
         inference_params=None,
     ):
         from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
-            _apply_absorbed_v_up_projection,
-            _restore_packed_thd_batch_dim,
-        )
+            _apply_absorbed_v_up_projection, _restore_packed_thd_batch_dim)
         """Forward pass for multi-latent attention with matrix absorption"""
         assert attention_bias is None, 'Attention bias should not be passed into MLA.'
         assert (rotary_pos_cos is None and rotary_pos_sin is None), 'MLA does not support Flash Decoding'
@@ -295,9 +290,9 @@ class AbsorbedMLASelfAttention(McoreAbsorbedMLASelfAttention):
 
         assert core_attn_out.ndim == hidden_states.ndim
         assert core_attn_out.shape[0] == (hidden_states.shape[0] * self.config.tensor_model_parallel_size), (
-            f"{core_attn_out.shape[0]} != "
-            f"{hidden_states.shape[0]} * "
-            f"{self.config.tensor_model_parallel_size}")
+            f'{core_attn_out.shape[0]} != '
+            f'{hidden_states.shape[0]} * '
+            f'{self.config.tensor_model_parallel_size}')
         assert core_attn_out.shape[1:-1] == hidden_states.shape[1:-1]
         assert core_attn_out.size(-1) == (self.config.v_head_dim * self.num_attention_heads_per_partition)
 

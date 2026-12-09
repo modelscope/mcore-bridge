@@ -1,10 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Gemma 4 attention dims must be read the same way before and after transformers 5.15 per-layer configs."""
 import ast
+import pytest
 from pathlib import Path
 from typing import Any, Dict, Tuple
-
-import pytest
 
 gemma4_config = pytest.importorskip('transformers.models.gemma4.configuration_gemma4')
 

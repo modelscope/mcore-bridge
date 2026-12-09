@@ -7,14 +7,13 @@ The MTP template must come from the full, patched, un-sliced layer list instead.
 """
 import importlib
 import inspect
-from copy import deepcopy
-from unittest import mock
-
 import pytest
 import torch
+from copy import deepcopy
 from megatron.core import parallel_state
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
+from unittest import mock
 
 import mcore_bridge  # noqa: F401  (applies runtime patches at import)
 from mcore_bridge.model.modules import TransformerLayer as BridgeTransformerLayer

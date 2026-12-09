@@ -1,8 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
 import math
-from typing import List, NamedTuple, Optional
-
 import torch
 import torch.nn.functional as F
 from megatron.core import parallel_state
@@ -11,13 +9,11 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_context_parallel import _undo_attention_load_balancing
 from megatron.core.tensor_parallel import VocabParallelEmbedding
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
+from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
+                                             sharded_state_dict_default)
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from typing import List, NamedTuple, Optional
 
 from ...utils import get_env_args, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.constants import EXPORT_CHUNK_BYTES

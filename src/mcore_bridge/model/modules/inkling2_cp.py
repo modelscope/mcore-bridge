@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
 import os
-from collections import OrderedDict
-
 import torch
+from collections import OrderedDict
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 

@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
-
 import pytest
 import torch
+from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 from mcore_bridge.model.gpts.deepseek_v4 import DeepseekV4Bridge
 from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Bridge

@@ -10,18 +10,17 @@ tiny checkpoint). Two HF quirks shape the harness:
   HF ``MiMoV2DecoderLayer`` (SWA + dense) plus enorm/hnorm/eh_proj/final_layernorm.
 """
 import copy
+import json
 import os
+import pytest
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace as NS
-
-import json
-import pytest
 import torch
 import torch.nn.functional as F
 from transformers import AutoConfig
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from types import SimpleNamespace as NS
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.config.parser import hf_to_mcore_config
@@ -1622,7 +1621,6 @@ def test_sharded_state_dict_sink_and_qkv_layout(remote_dir):
 
 def _packed_inputs(lengths, vocab=128):
     import itertools
-
     from megatron.core.packed_seq_params import PackedSeqParams
 
     total = sum(lengths)
@@ -2030,7 +2028,10 @@ def test_real_weight_loading_bit_exact(real_weights_dir):
                     pairs.append((f'l{idx}.fc2', ml.mlp.linear_fc2.weight, hl.mlp.down_proj.weight))
             for name, actual, expected in pairs:
                 torch.testing.assert_close(
-                    actual.detach().float(), expected.detach().float(), atol=0, rtol=0,
+                    actual.detach().float(),
+                    expected.detach().float(),
+                    atol=0,
+                    rtol=0,
                     msg=lambda m, name=name: f'{name}: {m}')
         finally:
             del hf, model

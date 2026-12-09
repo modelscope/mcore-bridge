@@ -16,10 +16,9 @@ size:
 """
 
 import os
-import uuid
-
 import pytest
 import torch
+import uuid
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
 

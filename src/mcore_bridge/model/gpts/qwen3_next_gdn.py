@@ -1,30 +1,28 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
-from typing import Optional
-
 import torch
 import torch.distributed as dist
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.transformer.attention import SelfAttention
 from transformers.utils import is_torch_npu_available
+from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import get_env_args
+
 from ..constant import ModelType
 from ..modules import GatedDeltaNet, GatedSelfAttention
 from ..register import ModelLoader, ModelMeta, register_model
 from .qwen3_next import Qwen3NextBridge
 
 try:
-    from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-        get_transformer_layer_with_experimental_attention_variant_spec as _build_all_layer_specs,
-    )
+    from megatron.core.models.gpt.experimental_attention_variant_module_specs import \
+        get_transformer_layer_with_experimental_attention_variant_spec as _build_all_layer_specs
 except ImportError:  # megatron-core 0.18: block-level entry point only
     _build_all_layer_specs = None
-from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-    get_transformer_block_with_experimental_attention_variant_spec as _build_block_spec,
-)
+from megatron.core.models.gpt.experimental_attention_variant_module_specs import \
+    get_transformer_block_with_experimental_attention_variant_spec as _build_block_spec
 
 
 class Qwen3NextGDNBridgeMixin(GPTBridge):

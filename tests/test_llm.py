@@ -14,6 +14,7 @@ def _test_model(model_id, **kwargs):
     import pytest
     from modelscope import snapshot_download
     from swift import ExportArguments, export_main
+
     # These conversion-precision e2e ride whatever the warm cache holds; a cold miss skips
     # rather than pulling a 100B+ snapshot into a test run (daily tier, manual warm-up).
     try:

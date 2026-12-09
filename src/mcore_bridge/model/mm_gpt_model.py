@@ -1,16 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from contextlib import contextmanager
-from typing import Optional
-
 import torch
+from contextlib import contextmanager
 from megatron.core import InferenceParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import VocabParallelEmbedding, scatter_to_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
+from typing import Optional
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import reconstruct_tensor_cp, split_cp_inputs
+
 from .gpt_model import GPTModel
 
 
@@ -74,8 +74,7 @@ class MultimodalGPTModel(MegatronModule):
             if self.visual is not None:
                 if self.config.language_model_only:
                     res = self.visual.get_inputs_embeds_language_model(res, **kwargs)
-                elif (self.enable_text_vision_skip
-                      and getattr(self.visual, 'text_only_embedding_is_identity', False)
+                elif (self.enable_text_vision_skip and getattr(self.visual, 'text_only_embedding_is_identity', False)
                       and _pure_text_batch(kwargs, self.visual.media_input_keys)):
                     _check_no_media_placeholders(kwargs)
                     # Keep res: with no media the tower's write-back is the identity, so the
@@ -136,8 +135,8 @@ class MultimodalGPTModel(MegatronModule):
             input_ids_ = input_ids if needs_split else reconstruct_tensor_cp(
                 input_ids, packed_seq_params, dim=1, cp_partition_mode=cp_partition_mode)
             kwargs.update({'input_ids': input_ids_, 'packed_seq_params': packed_seq_params})
-        # mm_token_type_ids must track input_ids' CP transform so get_inputs_embeds
-        # sees matching shapes (it validates token_types.shape == input_ids.shape under CP>1).
+            # mm_token_type_ids must track input_ids' CP transform so get_inputs_embeds
+            # sees matching shapes (it validates token_types.shape == input_ids.shape under CP>1).
             _tt = kwargs.get('mm_token_type_ids')
             if _tt is not None and cp_size > 1:
                 kwargs['mm_token_type_ids'] = _tt if needs_split else reconstruct_tensor_cp(

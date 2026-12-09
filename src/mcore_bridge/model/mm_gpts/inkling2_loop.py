@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import os
-
 import json
+import os
 import torch
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from peft.tuners.tuners_utils import BaseTunerLayer
@@ -11,16 +10,12 @@ from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_logger, is_master
 from mcore_bridge.utils.safetensors import LazyTensor
+
 from ..constant import ModelType
 from ..gpt_model import GPTModel
 from ..mm_gpt_model import MultimodalGPTModel
-from ..modules.inkling2_loop_block import (
-    ATTENTION_PROJECTIONS,
-    Inkling2LoopBlock,
-    _apply_with_fp32_buffers,
-    _sharded_children,
-    require_mark_keep_in_fp32,
-)
+from ..modules.inkling2_loop_block import (ATTENTION_PROJECTIONS, Inkling2LoopBlock, _apply_with_fp32_buffers,
+                                           _sharded_children, require_mark_keep_in_fp32)
 from ..register import ModelLoader, ModelMeta, register_model
 from .utils import HuggingFaceVit
 

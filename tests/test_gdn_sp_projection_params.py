@@ -2,13 +2,12 @@
 """The GDN sequence-parallel toggle must clear ``sequence_parallel`` on the projection parameters:
 their gradients are already complete on every TP rank, so the finalizer must not sum them again."""
 import os
-import types
-
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
+import types
 
 TP = 2
 PROJECTIONS = ('in_proj', 'in_proj_qkvz', 'in_proj_ba', 'out_proj')

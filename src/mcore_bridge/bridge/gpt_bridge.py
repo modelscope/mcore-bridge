@@ -2,12 +2,10 @@
 import math
 import os
 import re
-from contextlib import contextmanager
-from typing import Callable, List, Optional, Union
-
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from contextlib import contextmanager
 from megatron.core import mpu
 from megatron.core.utils import unwrap_model
 from peft import PeftModel
@@ -16,19 +14,12 @@ from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 from transformers import PreTrainedModel
 from transformers.utils import ContextManagers
+from typing import Callable, List, Optional, Union
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.tuners import LoraParallelLinear
-from mcore_bridge.utils import (
-    MxFp4Dequantizer,
-    PackedDequantizer,
-    SafetensorLazyLoader,
-    StreamingSafetensorSaver,
-    deep_getattr,
-    gc_collect,
-    get_logger,
-    is_master,
-)
+from mcore_bridge.utils import (MxFp4Dequantizer, PackedDequantizer, SafetensorLazyLoader, StreamingSafetensorSaver,
+                                deep_getattr, gc_collect, get_logger, is_master)
 from mcore_bridge.utils.constants import EXPORT_CHUNK_BYTES
 
 logger = get_logger()
@@ -236,9 +227,8 @@ class GPTBridge:
         """
         data = param.data
         if isinstance(data, DTensor):
-            from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-                gather_and_compute_chunk_metadata,
-            )
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import \
+                gather_and_compute_chunk_metadata
             meta = gather_and_compute_chunk_metadata(data)
             chunk = tuple(slice(o, o + s) for o, s in zip(meta.offsets, meta.sizes))
             data.to_local().copy_(tensor[chunk])
@@ -904,8 +894,10 @@ class GPTBridge:
             present = [name for name in members if f'{name}.lora_A.weight' in hf_state_dict
                        or f'{name}.lora_B.weight' in hf_state_dict] \
                 if isinstance(mg_attn.linear_qkv, LoraParallelLinear) else []
-            unpaired = [name for name in present
-                        if (f'{name}.lora_A.weight' in hf_state_dict) != (f'{name}.lora_B.weight' in hf_state_dict)]
+            unpaired = [
+                name for name in present
+                if (f'{name}.lora_A.weight' in hf_state_dict) != (f'{name}.lora_B.weight' in hf_state_dict)
+            ]
             if unpaired:
                 raise ValueError(f'LoRA adapter members carry only one of lora_A/lora_B: {unpaired}')
             if present:
@@ -920,12 +912,12 @@ class GPTBridge:
                 blocks = []
                 for name in members:
                     if name in present:
-                        blocks.append(
-                            hf_state_dict[f'{name}.lora_B.weight'].load().reshape((num_query_groups, -1, rank)))
+                        blocks.append(hf_state_dict[f'{name}.lora_B.weight'].load().reshape(
+                            (num_query_groups, -1, rank)))
                     else:
                         rows = q_dim if name == 'q_proj' else kv_channels
-                        blocks.append(torch.zeros((num_query_groups, rows, rank),
-                                                  dtype=reference.dtype, device=reference.device))
+                        blocks.append(
+                            torch.zeros((num_query_groups, rows, rank), dtype=reference.dtype, device=reference.device))
                 lora_B = torch.cat(blocks, dim=1).reshape((-1, rank))
                 self._set_weight(mg_attn.linear_qkv.lora_A[self._adapter_name].weight, lora_A,
                                  'linear_qkv.lora_A.weight')
@@ -1174,6 +1166,7 @@ class GPTBridge:
         # linear_fc1
         if to_mcore:
             has_scale_inv = any('_scale_inv' in k for k in hf_state_dict.keys())
+
             # Probe with the SAME key shape the branch consumes (experts prefix the expert index).
             # Partial fc1 member sets are legal; a member with only one of lora_A/lora_B is corrupt.
             def _member_keys(name, part):
@@ -1190,12 +1183,14 @@ class GPTBridge:
                 # lists; keep the expert index prefix and swap only the lora part.
                 return key.replace('.lora_A.', '.lora_B.') if '.lora_A.' in key else key.replace('.lora_B.', '.lora_A.')
 
-            members = ('gate_up_proj',) if is_gate_up else ('gate_proj', 'up_proj')
+            members = ('gate_up_proj', ) if is_gate_up else ('gate_proj', 'up_proj')
             present = [name for name in members if _present_keys(name, 'A') or _present_keys(name, 'B')] \
                 if isinstance(mg_mlp.linear_fc1, LoraParallelLinear) else []
-            unpaired = [name for name in present
-                        if any(_counterpart(key) not in hf_state_dict
-                               for key in _present_keys(name, 'A') + _present_keys(name, 'B'))]
+            unpaired = [
+                name for name in present if any(
+                    _counterpart(key) not in hf_state_dict
+                    for key in _present_keys(name, 'A') + _present_keys(name, 'B'))
+            ]
             if unpaired:
                 raise ValueError(f'LoRA adapter members carry only one of lora_A/lora_B: {unpaired}')
             if present:
@@ -1222,43 +1217,48 @@ class GPTBridge:
                         a_parts, weight_list = [], []
                         for i in range(num_local_experts):
                             expert = f'{i + ep_rank * num_local_experts}.'
-                            member_a = {name: hf_state_dict[f'{expert}{name}.lora_A.weight'].load()
-                                        for name in ('gate_proj', 'up_proj')
-                                        if f'{expert}{name}.lora_A.weight' in hf_state_dict}
+                            member_a = {
+                                name: hf_state_dict[f'{expert}{name}.lora_A.weight'].load()
+                                for name in ('gate_proj', 'up_proj') if f'{expert}{name}.lora_A.weight' in hf_state_dict
+                            }
                             assert member_a, f'expert {expert} carries no lora_A member'
                             ref_a = next(iter(member_a.values()))
                             assert all((ref_a == a).all() for a in member_a.values()), \
                                 'Need to ensure lora_A consistency between gate_proj and up_proj'
                             a_parts.append(ref_a)
-                            member_b = {name: hf_state_dict[f'{expert}{name}.lora_B.weight'].load()
-                                        for name in ('gate_proj', 'up_proj')
-                                        if f'{expert}{name}.lora_B.weight' in hf_state_dict}
+                            member_b = {
+                                name: hf_state_dict[f'{expert}{name}.lora_B.weight'].load()
+                                for name in ('gate_proj', 'up_proj') if f'{expert}{name}.lora_B.weight' in hf_state_dict
+                            }
                             if not member_b:
                                 # An expert that carries lora_A but no lora_B has no adapter to load;
                                 # ``next()`` below would stop on an empty dict and name nothing.
                                 raise ValueError(f'LoRA adapter expert {expert!r} carries lora_A but no lora_B member '
                                                  '(gate_proj / up_proj)')
                             reference = next(iter(member_b.values()))
-                            weight_list.append(torch.stack(
-                                [member_b['gate_proj'] if 'gate_proj' in member_b
-                                 else torch.zeros_like(reference),
-                                 member_b['up_proj'] if 'up_proj' in member_b
-                                 else torch.zeros_like(reference)], dim=0))
+                            weight_list.append(
+                                torch.stack([
+                                    member_b['gate_proj'] if 'gate_proj' in member_b else torch.zeros_like(reference),
+                                    member_b['up_proj'] if 'up_proj' in member_b else torch.zeros_like(reference)
+                                ],
+                                            dim=0))
                         lora_A = torch.concat(a_parts)
                         lora_B = torch.concat(weight_list, dim=0)
                     else:
-                        parts = {name: (hf_state_dict[f'{name}.lora_A.weight'].load(),
-                                       hf_state_dict[f'{name}.lora_B.weight'].load())
-                                 if name in present else (None, None) for name in ('gate_proj', 'up_proj')}
+                        parts = {
+                            name: (hf_state_dict[f'{name}.lora_A.weight'].load(),
+                                   hf_state_dict[f'{name}.lora_B.weight'].load()) if name in present else (None, None)
+                            for name in ('gate_proj', 'up_proj')
+                        }
                         lora_A = next(a for a, _ in parts.values() if a is not None)
                         assert all((lora_A == a).all() for a, _ in parts.values() if a is not None), \
                             'Need to ensure lora_A consistency between gate_proj and up_proj'
                         reference = next(b for _, b in parts.values() if b is not None)
-                        lora_B = torch.stack(
-                            [parts['gate_proj'][1] if parts['gate_proj'][1] is not None
-                             else torch.zeros_like(reference),
-                             parts['up_proj'][1] if parts['up_proj'][1] is not None
-                             else torch.zeros_like(reference)], dim=0)
+                        lora_B = torch.stack([
+                            parts['gate_proj'][1] if parts['gate_proj'][1] is not None else torch.zeros_like(reference),
+                            parts['up_proj'][1] if parts['up_proj'][1] is not None else torch.zeros_like(reference)
+                        ],
+                                             dim=0)
                 mg_lora_A = mg_mlp.linear_fc1.lora_A[self._adapter_name]
                 mg_lora_A = [getattr(mg_lora_A, f'weight{i}')
                              for i in range(num_local_experts)] if is_expert else mg_lora_A.weight

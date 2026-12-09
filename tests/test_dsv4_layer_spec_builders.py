@@ -2,11 +2,10 @@
 """Exercise the V4 loader's builder adapter without importing GPU dependencies."""
 import ast
 import copy
+import pytest
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-
-import pytest
 
 
 class _Module:

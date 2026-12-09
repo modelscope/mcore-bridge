@@ -5,12 +5,11 @@
 import importlib
 import importlib.util
 import os
+import pytest
 import sys
+import torch
 import types
 from types import SimpleNamespace
-
-import pytest
-import torch
 
 import mcore_bridge.model.modules.engram_fp8 as engram_fp8
 

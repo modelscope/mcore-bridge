@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """FP8 checkpoints store PLE ngram shards as F8_E4M3 plus a scalar ``weight_scale``
 (true value = weight * scale); bf16 checkpoints have no such key."""
 import os

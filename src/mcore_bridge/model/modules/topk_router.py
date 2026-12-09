@@ -1,13 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import copy
-from typing import Optional
-
 import torch
 from megatron.core import tensor_parallel
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from typing import Optional
 
 from .router_replay import MaskedRouterReplay
 
@@ -100,17 +99,15 @@ class TopKRouter(McoreTopKRouter):
                 use_dense_indices = routing_map.dtype != torch.bool
                 if padding_mask is not None:
                     flat_mask = padding_mask.reshape(-1)
-                    assert (
-                        flat_mask.shape[0] == routing_map.shape[0]
-                    ), f'padding_mask flat {flat_mask.shape} vs routing_map {routing_map.shape}'
+                    assert (flat_mask.shape[0] == routing_map.shape[0]
+                            ), f'padding_mask flat {flat_mask.shape} vs routing_map {routing_map.shape}'
                     if use_dense_indices:
                         routing_map = routing_map[~flat_mask]
                     else:
                         routing_map = routing_map & (~flat_mask).unsqueeze(-1)
                 if use_dense_indices:
                     expert_indices = routing_map.reshape(-1).to(torch.long)
-                    token_counts = torch.ones_like(
-                        expert_indices, dtype=self.local_tokens_per_expert.dtype)
+                    token_counts = torch.ones_like(expert_indices, dtype=self.local_tokens_per_expert.dtype)
                     if torch.are_deterministic_algorithms_enabled():
                         self.local_tokens_per_expert.index_add_(0, expert_indices, token_counts)
                     else:

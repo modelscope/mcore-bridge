@@ -1,14 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """An expert carrying lora_A but no lora_B must raise ValueError naming lora_B, not StopIteration."""
 import ast
+import pytest
 import re
 import textwrap
+import torch
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-
-import pytest
-import torch
 
 SRC = Path(__file__).resolve().parents[1] / 'src' / 'mcore_bridge' / 'bridge' / 'gpt_bridge.py'
 
@@ -22,9 +21,13 @@ def _extract_set_mlp_state():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'GPTBridge')
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_set_mlp_state')
     source = textwrap.dedent(ast.get_source_segment(SRC.read_text(), fn))
-    namespace = {'re': re, 'torch': torch, 'Optional': Optional,
-                 'LoraParallelLinear': _LoraParallelLinearStub,
-                 'logger': SimpleNamespace(warning_once=lambda *a, **k: None)}
+    namespace = {
+        're': re,
+        'torch': torch,
+        'Optional': Optional,
+        'LoraParallelLinear': _LoraParallelLinearStub,
+        'logger': SimpleNamespace(warning_once=lambda *a, **k: None)
+    }
     exec(compile(source, str(SRC), 'exec'), namespace)
     return namespace['_set_mlp_state']
 
@@ -34,6 +37,7 @@ def _lazy(tensor):
 
 
 def _bridge(set_weight_calls):
+
     def _set_weight(mg, hf, key, is_expert=False, hf_scale_inv=None):
         set_weight_calls.append(key)
 
@@ -42,16 +46,20 @@ def _bridge(set_weight_calls):
         ep_size=1,
         _adapter_name='default',
         _peft_format=True,
-        _remove_prefix=lambda d, prefix: {k[len(prefix):] if k.startswith(prefix) else k: v
-                                          for k, v in d.items()},
+        _remove_prefix=lambda d, prefix: {
+            k[len(prefix):] if k.startswith(prefix) else k: v
+            for k, v in d.items()
+        },
         _get_need_transpose=lambda: False,
         _set_weight=_set_weight,
     )
 
 
 def _mg_mlp():
-    weights = {part: SimpleNamespace(weight0=torch.zeros(4, 2), weight1=torch.zeros(4, 2))
-               for part in ('lora_A', 'lora_B')}
+    weights = {
+        part: SimpleNamespace(weight0=torch.zeros(4, 2), weight1=torch.zeros(4, 2))
+        for part in ('lora_A', 'lora_B')
+    }
     fc1 = _LoraParallelLinearStub()
     fc1.lora_A = {'default': SimpleNamespace(weight0=torch.zeros(2, 4), weight1=torch.zeros(2, 4))}
     fc1.lora_B = {'default': weights['lora_B']}

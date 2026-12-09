@@ -8,6 +8,7 @@ disables the kernel (full attention under thd/CP>1, bool mask otherwise).
 import torch
 
 from mcore_bridge.utils import get_env_args, get_logger
+
 from .qsa_block_sparse_attn import qsa_block_sparse_attention
 
 logger = get_logger()

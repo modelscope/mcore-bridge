@@ -17,13 +17,12 @@ setup with frozen base weights): they inherit the base's sync flag through
 """
 import itertools
 import os
-import types
-from datetime import timedelta
-
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import types
+from datetime import timedelta
 from megatron.core.packed_seq_params import PackedSeqParams
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
@@ -189,10 +188,8 @@ def _worker(rank, tp_size, init_file, layout, fused, lora=False):
 
 
 def _run_case(rank, tp_size, device, layout, fused, lora=False):
-    from megatron.core.distributed.finalize_model_grads import (
-        _allreduce_non_tensor_model_parallel_grads,
-        finalize_model_grads,
-    )
+    from megatron.core.distributed.finalize_model_grads import (_allreduce_non_tensor_model_parallel_grads,
+                                                                finalize_model_grads)
 
     case = f'layout={layout} fused={fused} tp={tp_size}' + (' lora' if lora else '')
     config = _config(tp_size)
@@ -245,11 +242,7 @@ def _run_case(rank, tp_size, device, layout, fused, lora=False):
         summed = pre[name].clone()
         dist.all_reduce(summed, group=parallel_state.get_tensor_model_parallel_group())
         torch.testing.assert_close(
-            summed,
-            ref[name],
-            rtol=1e-4,
-            atol=1e-5,
-            msg=lambda m, name=name: f'{case} pre-finalize {name}: {m}')
+            summed, ref[name], rtol=1e-4, atol=1e-5, msg=lambda m, name=name: f'{case} pre-finalize {name}: {m}')
 
     # --- the regression assertion: the real finalizer keeps the grads at 1x ---
     _, _, post = backward_then_finalize()

@@ -1,15 +1,15 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import Optional
-
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.mlp import MLP, apply_swiglu_sharded_factory
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.utils import sharded_state_dict_default
+from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.config import ModelConfig
+
 from ..constant import ModelType
 from ..register import ModelLoader, ModelMeta, register_model
 
@@ -70,8 +70,8 @@ class Glm4MLP(MLP):
         # tp_group yields identical replica_id on every TP rank (duplicate sharding at TP>1).
         tp_group = self.tp_group
         for name, module in self._modules.items():
-            sub_sd = sharded_state_dict_default(module, f'{prefix}{name}.', sharded_offsets, metadata,
-                                                tp_group=tp_group)
+            sub_sd = sharded_state_dict_default(
+                module, f'{prefix}{name}.', sharded_offsets, metadata, tp_group=tp_group)
             if self.config.gated_linear_unit and name == 'linear_fc1':
                 for k, v in sub_sd.items():
                     if k in (f'{prefix}{name}.weight', f'{prefix}{name}.bias'):

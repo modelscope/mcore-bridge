@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
-
 import pytest
 import torch
 import torch.distributed as dist
@@ -9,9 +8,7 @@ import torch.multiprocessing as mp
 pytest.importorskip('megatron.core')
 
 from megatron.core import parallel_state  # noqa: E402
-from megatron.core.models.gpt.gpt_layer_specs import (  # noqa: E402
-    get_gpt_layer_with_transformer_engine_spec,
-)
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec  # noqa: E402
 from megatron.core.transformer import TransformerConfig  # noqa: E402
 
 from mcore_bridge.model.modules.transformer_layer import TransformerLayer  # noqa: E402
@@ -63,8 +60,7 @@ def _worker(rank, world_size, init_file, record):
     try:
         torch.cuda.set_device(rank)
         device = torch.device('cuda', rank)
-        dist.init_process_group(backend='nccl', init_method=f'file://{init_file}',
-                                rank=rank, world_size=world_size)
+        dist.init_process_group(backend='nccl', init_method=f'file://{init_file}', rank=rank, world_size=world_size)
         parallel_state.initialize_model_parallel(context_parallel_size=world_size)
         layer = _layer(world_size, device)
         local_seq = SEQ_GLOBAL // world_size

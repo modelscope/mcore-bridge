@@ -2,11 +2,10 @@
 """Inputs follow the [B, S] model contract and S must far exceed the prediction depth:
 with S <= depth the rolled loss mask goes all-zero and deeper heads produce no loss."""
 import os
-import uuid
-from contextlib import contextmanager
-
 import pytest
 import torch
+import uuid
+from contextlib import contextmanager
 from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed

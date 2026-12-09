@@ -3,16 +3,10 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, List, Optional, Tuple, Type, Union
-
 from megatron.core import mpu
 from megatron.core.enums import ModelType
-from megatron.core.extensions.transformer_engine import (
-    TEGroupedLinear,
-    TELayerNormColumnParallelLinear,
-    TELinear,
-    TENorm,
-)
+from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear, TELinear,
+                                                         TENorm)
 from megatron.core.models.gpt import gpt_model
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs, get_gpt_mtp_block_spec
 from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
@@ -21,24 +15,19 @@ from megatron.core.transformer.multi_token_prediction import get_mtp_num_layers_
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
 from torch import nn
+from typing import TYPE_CHECKING, List, Optional, Tuple, Type, Union
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_local_layer_specs, get_logger
-from .modules import (
-    AbsorbedMLASelfAttention,
-    DSAIndexer,
-    MLASelfAttention,
-    TopKRouter,
-    TransformerBlock,
-    TransformerLayer,
-)
+
+from .modules import (AbsorbedMLASelfAttention, DSAIndexer, MLASelfAttention, TopKRouter, TransformerBlock,
+                      TransformerLayer)
 from .mtp import adapt_mtp_block_spec, get_mtp_block_cls
 
 try:
-    from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-        get_transformer_layer_with_experimental_attention_variant_spec as _build_experimental_layer_specs,
-    )
+    from megatron.core.models.gpt.experimental_attention_variant_module_specs import \
+        get_transformer_layer_with_experimental_attention_variant_spec as _build_experimental_layer_specs
 except ImportError:  # megatron-core 0.18: layer-level entry point absent
     _build_experimental_layer_specs = None
 

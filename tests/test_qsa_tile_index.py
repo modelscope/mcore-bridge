@@ -1,10 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """CPU-only: a packed selection must attend exactly its keys, and the tile map must
 list every attended key's tile."""
-import random
-
 import pytest
+import random
 
 from mcore_bridge.model.modules.kernels import qsa_kernels as qk
 from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import build_tile_index, build_tile_index_pair

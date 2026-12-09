@@ -4,9 +4,8 @@ checkpoint layout on export: fp8-e4m3 with 32x32-block e8m0 scales for linears, 
 scales for routed experts. Numerics mirror the DeepGEMM reference (``deep_gemm/utils/math.py``).
 """
 import re
-from typing import Optional, Tuple
-
 import torch
+from typing import Optional, Tuple
 
 _UE8M0_EXP_MIN = 1
 _UE8M0_EXP_MAX = 254

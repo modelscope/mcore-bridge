@@ -1,15 +1,15 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
 import re
+import torch
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import Optional
-
-import torch
 from transformers import PretrainedConfig
+from typing import Optional
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils.safetensors import LazyTensor
+
 from ..constant import ModelType
 from ..gpts.nemotron_h import NemotronHBridge, NemotronHLoader
 from ..hybrid_model import HybridModel
@@ -260,7 +260,7 @@ class NemoSpeechLMVit(HuggingFaceVit):
     _vision_tower = ['perception.encoder']
     _aligner = ['perception.proj']
     test_mm_type = 'audio'
-    media_input_keys = ('input_features',)
+    media_input_keys = ('input_features', )
 
     def prepare_model(self, hf_config: PretrainedConfig):
         self.perception = _TransformersPerception(hf_config)

@@ -2,10 +2,9 @@
 """Fp8EngramEmbedding against the real Megatron Engram embedding; skipped without the upstream package
 (stub-based coverage lives in ``test_engram_fp8_tables.py``).
 """
-from types import SimpleNamespace
-
 import pytest
 import torch
+from types import SimpleNamespace
 
 upstream_embedding = pytest.importorskip('megatron.core.models.engram.distributed_embedding')
 

@@ -1,25 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
-import warnings
-from contextlib import contextmanager, nullcontext
-from typing import Any, List, Optional, Tuple
-
 import peft
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformer_engine
+import warnings
+from contextlib import contextmanager, nullcontext
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.extensions.transformer_engine import (
-    TEColumnParallelGroupedLinear,
-    TEColumnParallelLinear,
-    TEGroupedLinear,
-    TELayerNormColumnParallelLinear,
-    TELinear,
-    TERowParallelGroupedLinear,
-    TERowParallelLinear,
-)
+from megatron.core.extensions.transformer_engine import (TEColumnParallelGroupedLinear, TEColumnParallelLinear,
+                                                         TEGroupedLinear, TELayerNormColumnParallelLinear, TELinear,
+                                                         TERowParallelGroupedLinear, TERowParallelLinear)
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
 from megatron.core.parallel_state import get_expert_tensor_parallel_world_size, get_tensor_model_parallel_world_size
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
@@ -32,8 +24,10 @@ from peft.tuners.lora.layer import LoraLayer
 from peft.tuners.tuners_utils import check_adapters_to_merge
 from peft.utils.other import transpose
 from transformers.utils import is_torch_npu_available
+from typing import Any, List, Optional, Tuple
 
 from mcore_bridge.utils import get_current_device, get_logger
+
 from .npu_lora import NpuGroupedLoraLinear, is_expert_layer
 from .utils import tuners_sharded_state_dict
 

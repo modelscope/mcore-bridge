@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """``save_weights(save_missing_weights=True)`` must restore tensors Megatron never materializes
 (e.g. DSpark ``mtp.*``), which otherwise silently disappear from the export."""
 import os
@@ -10,11 +9,10 @@ os.environ.setdefault('LOCAL_RANK', '0')
 os.environ.setdefault('WORLD_SIZE', '1')
 os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
 
-import shutil  # noqa: E402
-import tempfile  # noqa: E402
-
 import json  # noqa: E402
 import pytest  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import load_file, save_file  # noqa: E402
 
@@ -38,6 +36,7 @@ def _free_master_port(monkeypatch):
         from twinkle.utils.network import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     yield
+
 
 MODEL_ID = 'Qwen/Qwen2-0.5B-Instruct'
 MODEL_TYPE = 'qwen2'  # a copied dir loses the model id, so type/template cannot be inferred

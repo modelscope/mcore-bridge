@@ -2,10 +2,9 @@
 """Mask-aware MoE routing replay for the mcore-bridge ``TopKRouter``: subclasses mcore's
 ``RouterReplay`` to blend replayed and native routes per token via ``replay_mask``.
 With ``replay_mask=None`` it behaves exactly like mcore's built-in whole-sequence replay."""
-from typing import Callable, List, Optional, Tuple
-
 import torch
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from typing import Callable, List, Optional, Tuple
 
 
 class MaskedRouterReplay(RouterReplay):
@@ -56,8 +55,8 @@ class MaskedRouterReplay(RouterReplay):
         topk: int,
         num_groups: Optional[int] = None,
         group_topk: Optional[int] = None,
-        default_compute_topk: Callable[[torch.Tensor, int, Optional[int], Optional[int]],
-                                       Tuple[torch.Tensor, torch.Tensor]] = None,
+        default_compute_topk: Callable[[torch.Tensor, int, Optional[int], Optional[int]], Tuple[torch.Tensor,
+                                                                                                torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k with replay actions, blending replayed and native routes per token under a mask.
         Signature is identical to the base so mcore calls it unchanged; masked-in rows take the
@@ -86,10 +85,9 @@ class MaskedRouterReplay(RouterReplay):
             _, native_indices = default_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
             replay_mask = replay_mask.to(scores.device)
             if top_indices.shape != native_indices.shape or replay_mask.numel() != scores.shape[0]:
-                raise RuntimeError(
-                    'Router replay tensors are not aligned: '
-                    f'scores={tuple(scores.shape)}, targets={tuple(top_indices.shape)}, '
-                    f'native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}')
+                raise RuntimeError('Router replay tensors are not aligned: '
+                                   f'scores={tuple(scores.shape)}, targets={tuple(top_indices.shape)}, '
+                                   f'native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}')
             top_indices = torch.where(replay_mask.bool().unsqueeze(-1), top_indices, native_indices)
         probs = scores.gather(1, top_indices)
         return probs, top_indices

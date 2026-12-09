@@ -3,12 +3,11 @@
 ships ``megatron.core.models.hybrid`` (without it V4.1 is not registered at all)."""
 import copy
 import os
-from dataclasses import dataclass
-
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import transformer_engine
+from dataclasses import dataclass
 from megatron.core import mpu, parallel_state
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
@@ -24,24 +23,20 @@ except ImportError:
         return tensor
 
 
-from types import SimpleNamespace
-from typing import List, Optional, Sequence, Union
-
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_block import TransformerBlock as McoreTransformerBlock
 from torch import nn
 from tqdm import tqdm
+from types import SimpleNamespace
+from typing import List, Optional, Sequence, Union
 
 from mcore_bridge.config import MLAModelConfig
 from mcore_bridge.model.modules.dspark import DeepseekV41DSparkStack
-from mcore_bridge.model.modules.engram import (
-    DeepseekV41Engram,
-    DeepseekV41TransformerLayer,
-    build_deepseek_v41_engram_config,
-    has_native_engram,
-)
+from mcore_bridge.model.modules.engram import (DeepseekV41Engram, DeepseekV41TransformerLayer,
+                                               build_deepseek_v41_engram_config, has_native_engram)
 from mcore_bridge.model.modules.engram_fp8 import fp8_quant_declared, is_fp8_table
 from mcore_bridge.utils import Fp8Dequantizer, is_master, quantize_dsv41_export_value
+
 from ..constant import ModelType
 from ..gpts.deepseek_v4 import DeepseekV4Bridge, DeepseekV4Loader, DSv4HybridSelfAttention, _apply_mla_rope
 from ..mm_gpt_model import MultimodalGPTModel
@@ -776,6 +771,7 @@ if _HYBRID_MODEL_AVAILABLE:
                                      f'{count} sublayers (both must be even, since one block is two sublayers). '
                                      'Leave num_layers_in_first_pipeline_stage / num_layers_in_last_pipeline_stage '
                                      'unset for an even block-aligned split, or pass even values.')
+
         # HybridModel.forward passes rotary_pos_emb=None for MLA; inject the DSv4 {'main','compress'}
         # RoPE dict via a forward pre-hook (also covers PP stages where hidden_states is None).
             self._dsv4_position_ids = None
@@ -975,7 +971,6 @@ class DeepseekV41Loader(DeepseekV4Loader):
     @staticmethod
     def _replace_hybrid_router(spec):
         from functools import partial
-
         from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
 
         from ..modules import TopKRouter
@@ -1088,9 +1083,7 @@ class DeepseekV41Loader(DeepseekV4Loader):
 
     def get_dspark_layer_spec(self):
         from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-            _get_backend_spec_provider,
-            get_transformer_layer_with_experimental_attention_variant_spec,
-        )
+            _get_backend_spec_provider, get_transformer_layer_with_experimental_attention_variant_spec)
 
         dspark_config = copy.copy(self.config)
         dspark_config.hf_config = getattr(self.config.hf_config, 'text_config', self.config.hf_config)

@@ -2,7 +2,6 @@
 """A Megatron-FSDP ``DTensor`` shard must be gathered to a plain local tensor before export
 layout math; ordinary tensors pass through unchanged."""
 import os
-
 import pytest
 import torch
 import torch.distributed as dist

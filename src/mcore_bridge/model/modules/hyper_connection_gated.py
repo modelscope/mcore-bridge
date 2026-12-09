@@ -1,10 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from typing import Tuple
-
 import torch
 import torch.nn.functional as F
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn
+from typing import Tuple
 
 
 def _duplicated_linear(config, input_size: int, output_size: int) -> TELinear:

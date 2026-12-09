@@ -1,13 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import itertools
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
+from types import SimpleNamespace
 
 from mcore_bridge.model.modules import engram as engram_adapter
 

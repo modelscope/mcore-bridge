@@ -9,12 +9,11 @@ control zeroes the published tails (the ``reconstruct_tensor_cp`` semantics) and
 """
 import itertools
 import os
-from datetime import timedelta
-
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from datetime import timedelta
 from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer import TransformerConfig
@@ -164,11 +163,7 @@ def _cp_grad_worker(rank, world_size, init_file):
             torch.testing.assert_close(
                 out, ref_out, atol=1e-5, rtol=1e-5, msg=lambda m, case=case: f'{case} output: {m}')
             torch.testing.assert_close(
-                hidden_grad,
-                ref_hidden_grad,
-                atol=1e-5,
-                rtol=1e-5,
-                msg=lambda m, case=case: f'{case} hidden grad: {m}')
+                hidden_grad, ref_hidden_grad, atol=1e-5, rtol=1e-5, msg=lambda m, case=case: f'{case} hidden grad: {m}')
             assert param_grads.keys() == ref_grads.keys()
             for name in param_grads:
                 torch.testing.assert_close(

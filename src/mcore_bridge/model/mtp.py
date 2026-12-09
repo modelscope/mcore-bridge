@@ -1,20 +1,20 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
+
 import copy
 import inspect
+import torch
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional, Tuple
-
-import torch
 from megatron.core.transformer import multi_token_prediction as _mtp_mod
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock as McoreMultiTokenPredictionBlock
 from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer as McoreMultiTokenPredictionLayer
 from megatron.core.transformer.multi_token_prediction import get_mtp_layer_offset
 from megatron.core.transformer.multi_token_prediction import process_mtp_loss as _upstream_process_mtp_loss
 from megatron.core.transformer.multi_token_prediction import roll_tensor as _upstream_roll_tensor
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from mcore_bridge.utils import get_logger
 
@@ -366,10 +366,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         dec = values[-2]
 
         if pre is not None:
-            from megatron.core.tensor_parallel.mappings import (
-                gather_from_sequence_parallel_region,
-                scatter_to_sequence_parallel_region,
-            )
+            from megatron.core.tensor_parallel.mappings import (gather_from_sequence_parallel_region,
+                                                                scatter_to_sequence_parallel_region)
             sp = (self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1)
             rolled = pre
             if sp:
@@ -431,8 +429,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         caps = get_mtp_capabilities()
         has_containers = any(isinstance(v, (dict, list, tuple)) for v in kwargs.values())
         if self._pending_extras or caps.needs_padding_recompute_fix or has_containers:
-        # Bridge-owned when extras need a graph boundary, 0.18.x lacks padding_mask, or a
-        # container (dict RoPE) cannot go positionally into save_for_backward.
+            # Bridge-owned when extras need a graph boundary, 0.18.x lacks padding_mask, or a
+            # container (dict RoPE) cannot go positionally into save_for_backward.
             return self._bridge_checkpoint(self._proj_and_transformer_layer, kwargs, self._pending_extras)
         return McoreMultiTokenPredictionLayer._checkpointed_forward(self, *args, **kwargs)
 
@@ -499,8 +497,7 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                 return checkpoint_handler()
         elif self.config.recompute_method == 'block':
             # TODO: implement block-based recompute for MTP
-            warnings.warn(
-                "recompute_method == 'block' is not supported for MTP yet. Skipping recompute.", stacklevel=2)
+            warnings.warn("recompute_method == 'block' is not supported for MTP yet. Skipping recompute.", stacklevel=2)
             return custom_forward(*flat_tensors)
         raise ValueError('Invalid activation recompute method.')
 
@@ -600,8 +597,8 @@ class MultiTokenPredictionBlock(McoreMultiTokenPredictionBlock):
         # Unroll count = logical depth (mtp_unroll_steps mirrors mtp_num_layers); accept the
         # v5 mtp_shared_weights spelling of the repeated flag too.
         n = self.config.mtp_unroll_steps or self.config.mtp_num_layers or 0
-        repeated = (getattr(self.config, 'mtp_use_repeated_layer', False)
-                    or getattr(self.config, 'mtp_shared_weights', False))
+        repeated = (
+            getattr(self.config, 'mtp_use_repeated_layer', False) or getattr(self.config, 'mtp_shared_weights', False))
 
         # Keys the upstream layer forward declares go through verbatim;
         # everything else is a bridge extra for the inner TransformerLayer.

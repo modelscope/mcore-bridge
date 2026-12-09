@@ -1,13 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-
 """With the flag on, unsupported ``mtp.*`` (DSpark) weights must survive the round-trip and never
 appear twice under both the native and Megatron ``model.mtp.*`` naming schemes."""
+import json
 import os
+import pytest
 import shutil
 import tempfile
-
-import json
-import pytest
 import torch
 from megatron.core import parallel_state
 from safetensors.torch import load_file, save_file

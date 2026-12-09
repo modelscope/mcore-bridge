@@ -2,13 +2,12 @@
 """``mtp_num_layers`` is the logical depth (never collapsed to 1 for shared weights); repeated
 mode persists exactly one physical MTP weight set. Building a ``ModelConfig`` instantiates its
 bridge, so every case runs inside a single-GPU parallel context."""
-import os
-import uuid
-from contextlib import contextmanager
-
 import json
+import os
 import pytest
 import torch
+import uuid
+from contextlib import contextmanager
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 

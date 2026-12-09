@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Compare sharded TE LoRA forward/backward with an unsharded reference."""
 import importlib.util
-import sys
-
 import pytest
+import sys
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp

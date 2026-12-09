@@ -16,13 +16,11 @@ BF16 split-q/k/v checkpoints are also accepted. Vision uses the HF remote-code
 import copy
 import dataclasses
 import re
+import torch
+import torch.distributed as dist
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import partial
-from types import SimpleNamespace
-
-import torch
-import torch.distributed as dist
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs
@@ -30,6 +28,7 @@ from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
 from transformers import PretrainedConfig
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from types import SimpleNamespace
 
 try:
     from megatron.core.transformer.module import mark_keep_in_fp32
@@ -49,6 +48,7 @@ from mcore_bridge.config import ModelConfig
 from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import Fp8Dequantizer, dequant_mxfp4, get_logger
 from mcore_bridge.utils.safetensors import LazyTensor
+
 from ..constant import ModelType
 from ..gpt_model import GPTModel
 from ..mm_gpt_model import MultimodalGPTModel

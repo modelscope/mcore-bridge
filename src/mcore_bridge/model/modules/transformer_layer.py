@@ -1,17 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import inspect
+import torch
 from contextlib import contextmanager
 from functools import partial
-from typing import Optional
-
-import torch
 from megatron.core.extensions.transformer_engine import TEFusedMLP
 from megatron.core.models.common.embeddings import rope_utils
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    scatter_to_sequence_parallel_region,
-)
+from megatron.core.tensor_parallel.mappings import (gather_from_sequence_parallel_region,
+                                                    scatter_to_sequence_parallel_region)
 from megatron.core.transformer.enums import CudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
@@ -22,6 +18,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules, get_transformer_layer_offset
 from megatron.core.utils import get_pg_rank, make_viewless_tensor
+from typing import Optional
 
 from mcore_bridge.utils import get_logger
 
@@ -428,9 +425,8 @@ class TransformerLayer(McoreTransformerLayer):
             hidden_states = manager.group_offload(hidden_states, forced_released_tensors=[residual])
             self.mlp_norm_manager = None
         elif self.offload_mlp_norm:
-            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-                FineGrainedActivationOffloadingInterface,
-            )
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import \
+                FineGrainedActivationOffloadingInterface
             hidden_states = FineGrainedActivationOffloadingInterface.group_commit(
                 hidden_states, name='mlp_norm', forced_released_tensors=[residual])
         return make_viewless_tensor(inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True)

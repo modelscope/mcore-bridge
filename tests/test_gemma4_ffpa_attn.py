@@ -2,13 +2,12 @@
 """Optional ffpa-attn path for Gemma 4 full-attention layers (GEMMA4_FFPA_ATTN=1). The CUDA tests use the
 31B full-attention shapes under TP4 and need ffpa-attn on a Hopper (SM90) GPU."""
 import ast
-import sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
-
 import pytest
+import sys
 import torch
 import torch.nn.functional as F
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 _NAMES = {'get_ffpa_softmax_scale', 'ffpa_varlen_attention'}
 NUM_HEADS, NUM_KV_HEADS, HEAD_DIM = 8, 1, 512

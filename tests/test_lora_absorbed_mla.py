@@ -13,16 +13,15 @@ lora_bias term silently dropped; (17) package import breaking on a Core revision
 (18) the use-time guard missing a split ``linear_k_up_proj`` / ``linear_v_up_proj`` adapter.
 """
 import os
+import pytest
 import subprocess
 import sys
-import uuid
-from contextlib import contextmanager
-from types import SimpleNamespace
-
-import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import uuid
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 

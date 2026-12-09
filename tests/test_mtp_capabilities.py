@@ -1,17 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from types import SimpleNamespace
-
 import torch
+from types import SimpleNamespace
 
 import mcore_bridge  # noqa: F401  (ensures apply_patch ran at import)
 from mcore_bridge.model import mtp as mtp_mod
-from mcore_bridge.model.mtp import (
-    MultiTokenPredictionBlock,
-    MultiTokenPredictionLayer,
-    adapt_mtp_block_spec,
-    get_mtp_capabilities,
-    prepare_mtp_loss_mask,
-)
+from mcore_bridge.model.mtp import (MultiTokenPredictionBlock, MultiTokenPredictionLayer, adapt_mtp_block_spec,
+                                    get_mtp_capabilities, prepare_mtp_loss_mask)
 
 
 def test_import_does_not_globally_patch_upstream_block():

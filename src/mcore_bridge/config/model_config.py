@@ -2,16 +2,15 @@
 import copy
 import os
 import re
-from dataclasses import dataclass
-from typing import List, Literal, Optional, Union
-
 import torch.nn.functional as F
+from dataclasses import dataclass
 from megatron.core import mpu
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from transformers import PretrainedConfig
 from transformers.utils import is_torch_npu_available
+from typing import List, Literal, Optional, Union
 
 from mcore_bridge.utils import get_logger, json_parse_to_dict
 
@@ -465,6 +464,7 @@ class ModelConfig(TransformerConfig):
         if not self.fp4:
             return
         from megatron.core.utils import is_te_min_version
+
         # Same predicate megatron itself uses in fp4_utils, so the two cannot disagree about which
         # TE versions carry NVFP4BlockScaling.
         assert is_te_min_version('2.7.0.dev0'), (

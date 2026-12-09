@@ -1,17 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
-from copy import deepcopy
-from functools import partial
-from types import SimpleNamespace
-
 import torch
 import torch.nn.functional as F
+from copy import deepcopy
+from functools import partial
 from megatron.core import mpu
-from megatron.core.extensions.transformer_engine import (
-    TEColumnParallelGroupedLinear,
-    TELinear,
-    TERowParallelGroupedLinear,
-)
+from megatron.core.extensions.transformer_engine import (TEColumnParallelGroupedLinear, TELinear,
+                                                         TERowParallelGroupedLinear)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
@@ -19,13 +14,11 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
+from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
+                                             sharded_state_dict_default)
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from types import SimpleNamespace
 
 from mcore_bridge.tuners.lora import LoraParallelLinear
 from mcore_bridge.utils import get_logger

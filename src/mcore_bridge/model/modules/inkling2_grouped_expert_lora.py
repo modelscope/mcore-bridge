@@ -4,9 +4,8 @@ peft wraps `linear_fc1`/`linear_fc2` per expert; export stacks the local factors
 `[E, r, H]` / `[E, 2I, r]` / `[E, r, I]` / `[E, H, r]` per layer (96 keys for 24 layers).
 """
 import re
-from dataclasses import dataclass
-
 import torch
+from dataclasses import dataclass
 
 # --- stacked export / import of expert adapters (fused w13/w2 families) ---
 

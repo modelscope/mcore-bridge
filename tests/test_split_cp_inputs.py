@@ -2,10 +2,9 @@
 """Zigzag CP slicing must keep its index on the activation device."""
 import importlib.util
 import sys
+import torch
 import types
 from pathlib import Path
-
-import torch
 
 
 def _load_megatron_utils():

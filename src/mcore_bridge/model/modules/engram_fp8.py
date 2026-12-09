@@ -8,11 +8,9 @@ from torch import Tensor, nn
 from ...utils import get_current_device, get_logger
 
 try:
-    from megatron.core.models.engram.distributed_embedding import (
-        EPShardedEmbeddingTable,
-        EPShardedMultiTableEmbedding,
-        get_contiguous_row_range,
-    )
+    from megatron.core.models.engram.distributed_embedding import (EPShardedEmbeddingTable,
+                                                                   EPShardedMultiTableEmbedding,
+                                                                   get_contiguous_row_range)
     from megatron.core.transformer.module import MegatronModule
     from megatron.core.utils import get_pg_rank, get_pg_size
 except ImportError:

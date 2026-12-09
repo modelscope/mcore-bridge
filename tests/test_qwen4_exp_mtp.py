@@ -2,11 +2,10 @@
 """The QSA indexer's hard top-k is non-differentiable in the sbhd/bool-mask path, so its params
 legitimately carry no gradient and are excluded from grad-flow assertions."""
 import os
-import uuid
-from contextlib import contextmanager
-
 import pytest
 import torch
+import uuid
+from contextlib import contextmanager
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 

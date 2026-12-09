@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-from typing import Optional, Tuple
-
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint, sharded_state_dict_default
+from typing import Optional, Tuple
 
 
 def tuners_sharded_state_dict(

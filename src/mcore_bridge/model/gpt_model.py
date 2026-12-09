@@ -2,11 +2,9 @@
 import copy
 import math
 import os
-from collections import OrderedDict
-from typing import Optional, Tuple
-
 import torch
 import torch.nn.functional as F
+from collections import OrderedDict
 from megatron.core import mpu, parallel_state
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
@@ -15,23 +13,20 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.gpt import GPTModel as McoreGPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.mappings import (
-    copy_to_tensor_model_parallel_region,
-    gather_from_sequence_parallel_region,
-    reduce_from_tensor_model_parallel_region,
-)
+from megatron.core.tensor_parallel.mappings import (copy_to_tensor_model_parallel_region,
+                                                    gather_from_sequence_parallel_region,
+                                                    reduce_from_tensor_model_parallel_region)
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_token_prediction import (
-    MTPLossAutoScaler,
-    MTPLossLoggingHelper,
-    tie_word_embeddings_state_dict,
-)
+from megatron.core.transformer.multi_token_prediction import (MTPLossAutoScaler, MTPLossLoggingHelper,
+                                                              tie_word_embeddings_state_dict)
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import WrappedTensor, deprecate_inference_params
+from typing import Optional, Tuple
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_logger, roll_tensor
+
 from .rope import dynamic_rope_update, get_rope_inv_freq
 
 logger = get_logger()
@@ -71,8 +66,7 @@ class PeftHeadShardedStateDictMixin:
             metadata: Optional[dict] = None,
     ) -> ShardedStateDict:
         output_layer = getattr(self, 'output_layer', None)
-        has_bare_weight = output_layer is not None and 'weight' in dict(
-            output_layer.named_parameters(recurse=False))
+        has_bare_weight = output_layer is not None and 'weight' in dict(output_layer.named_parameters(recurse=False))
         if has_bare_weight:
             return super().sharded_state_dict(prefix, sharded_offsets, metadata)
 

@@ -1,17 +1,17 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
-from contextlib import contextmanager
-from functools import partial
-from typing import Optional
-
 import torch
 import transformer_engine.pytorch as te
+from contextlib import contextmanager
+from functools import partial
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
+
 from ..constant import ModelType
 from ..gpt_model import GPTModel
 from ..modules.compressor import Compressor, CSAIndexer
@@ -19,12 +19,10 @@ from ..register import ModelLoader, ModelMeta, register_model
 from ..rope import get_rope_inv_freq
 
 try:
-    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-        FineGrainedActivationOffloadingInterface as off_interface,
-    )
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridSelfAttention as McoreDSv4HybridSelfAttention,
-    )
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import \
+        FineGrainedActivationOffloadingInterface as off_interface
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import \
+        DSv4HybridSelfAttention as McoreDSv4HybridSelfAttention
     from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import _q_rms_norm
     from megatron.core.typed_torch import apply_module
 except ImportError:
@@ -34,9 +32,8 @@ except ImportError:
     off_interface = None
 
 try:
-    from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-        get_transformer_layer_with_experimental_attention_variant_spec as _build_all_layer_specs,
-    )
+    from megatron.core.models.gpt.experimental_attention_variant_module_specs import \
+        get_transformer_layer_with_experimental_attention_variant_spec as _build_all_layer_specs
 except ImportError:  # megatron-core 0.18: block-level entry point only
     _build_all_layer_specs = None
 
@@ -149,7 +146,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         """
         # s = sequence length, b = batch size, h = hidden size, n = num attention heads
         # Attention heads [s, b, n*h]
-        assert (hidden_states.ndim == 3), f"hidden_states should be 3D, [s, b, n*h], got {hidden_states.ndim}D"
+        assert (hidden_states.ndim == 3), f'hidden_states should be 3D, [s, b, n*h], got {hidden_states.ndim}D'
         if packed_seq_params is not None:
             assert (getattr(packed_seq_params, 'local_cp_size', None)
                     is None), 'dynamic_context_parallel is not supported with MLA yet and is planned for future. \

@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
-
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn

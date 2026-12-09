@@ -1,16 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
 import inspect
-from copy import deepcopy
-from typing import Optional
-
 import torch
 import torch.nn as nn
+from copy import deepcopy
 from transformers import PretrainedConfig
+from typing import Optional
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import get_logger
+
 from ..constant import ModelType
 from ..mm_gpt_model import MultimodalGPTModel
 from ..mtp import get_mtp_capabilities, get_physical_mtp_depth
@@ -22,9 +22,8 @@ try:
     from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern, select_pipeline_segment
     from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
     from megatron.core.transformer.module import mark_keep_in_fp32
-    from megatron.core.transformer.multi_token_prediction import (
-        MultiTokenPredictionLayer as McoreMultiTokenPredictionLayer,
-    )
+    from megatron.core.transformer.multi_token_prediction import \
+        MultiTokenPredictionLayer as McoreMultiTokenPredictionLayer
 
     from ..hybrid_model import HybridModel
 except ImportError:
@@ -389,10 +388,14 @@ class Glm5NextBridge(MultimodalGPTBridge):
         if to_mcore:
             # Probe fused-group members one by one: no member = non-target, a lone lora_A/lora_B
             # is corrupt, a legal subset fuses with zero rows for the members it does not carry.
-            present = [name for name in names if f'{name}.lora_A.weight' in hf_state_dict
-                       or f'{name}.lora_B.weight' in hf_state_dict]
-            unpaired = [name for name in present
-                        if (f'{name}.lora_A.weight' in hf_state_dict) != (f'{name}.lora_B.weight' in hf_state_dict)]
+            present = [
+                name for name in names
+                if f'{name}.lora_A.weight' in hf_state_dict or f'{name}.lora_B.weight' in hf_state_dict
+            ]
+            unpaired = [
+                name for name in present
+                if (f'{name}.lora_A.weight' in hf_state_dict) != (f'{name}.lora_B.weight' in hf_state_dict)
+            ]
             if unpaired:
                 raise ValueError(f'LoRA adapter members carry only one of lora_A/lora_B: {unpaired}')
             if not present:
@@ -404,10 +407,12 @@ class Glm5NextBridge(MultimodalGPTBridge):
             split_parts = {
                 name: (self._split_tp(hf_state_dict[f'{name}.lora_B.weight'].load(), 0, False, is_embedding=False)
                        if name in present else None)
-                for name in names}
+                for name in names
+            }
             reference = next(part for part in split_parts.values() if part is not None)
-            parts = [split_parts[name] if split_parts[name] is not None else torch.zeros_like(reference)
-                     for name in names]
+            parts = [
+                split_parts[name] if split_parts[name] is not None else torch.zeros_like(reference) for name in names
+            ]
             self._set_weight(proj.lora_A[self._adapter_name].weight, lora_a[0], a_key)
             self._set_weight(proj.lora_B[self._adapter_name].weight, torch.cat(parts, dim=0), None)
         else:

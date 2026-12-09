@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """With CP, a dense 4-D mask is already CP-local; only a whole 2-D [B, S] mask still needs the cut."""
-from types import SimpleNamespace
-
 import pytest
 import torch
+from types import SimpleNamespace
 
 pytest.importorskip('megatron.core')
 
@@ -63,6 +62,7 @@ def test_2d_mask_is_cut_to_the_cp_shard(cuts):
 def test_mask_forms_without_a_cut(cuts):
     """The unwrapping and the empty cases are unchanged: a dict mask folds to its dense entry, ``None`` stays."""
     assert HybridModel._get_padding_mask(_model(2), None) is None
-    assert torch.equal(HybridModel._get_padding_mask(_model(2), {'full_attention': _dense_mask()}),
-                       HybridModel._get_padding_mask(_model(2), _dense_mask()))
+    assert torch.equal(
+        HybridModel._get_padding_mask(_model(2), {'full_attention': _dense_mask()}),
+        HybridModel._get_padding_mask(_model(2), _dense_mask()))
     assert cuts == []
