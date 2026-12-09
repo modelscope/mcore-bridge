@@ -29,9 +29,12 @@ except ImportError:
     pytest = _PytestStub()
 import torch
 
-from mcore_bridge.model.modules.kernels import qsa_block_sparse_attn as qbs
-from mcore_bridge.model.modules.kernels import qsa_kernels as qk
-from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
+if hasattr(pytest, 'importorskip'):
+    pytest.importorskip('triton')
+
+from mcore_bridge.model.modules.kernels import qsa_block_sparse_attn as qbs  # noqa: E402
+from mcore_bridge.model.modules.kernels import qsa_kernels as qk  # noqa: E402
+from mcore_bridge.model.modules.qsa_indexer import QSAIndexer  # noqa: E402
 
 
 def _make_dummy_cfg(hidden_size=64, compress_ratio=4, budget=32):

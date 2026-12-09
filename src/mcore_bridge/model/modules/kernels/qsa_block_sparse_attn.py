@@ -9,10 +9,13 @@ is exact: block-granular membership is a superset of the row, and ``lo``/``hi`` 
 inclusive key range, sequence start .. query position) removes the extra tokens.
 """
 
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from typing import Optional
 
 
 @triton.jit
@@ -308,7 +311,7 @@ def _qsa_bs_dkdv_kernel(
                 mask=q_mask[:, None],
                 other=0.0,
             )
-            qh64 = tl.cast(qh, tl.int64)
+            qh64 = qh.to(tl.int64)
             lse = tl.load(LSE + qh64 * TQ + offs_q, mask=q_mask, other=0.0)
             delta = tl.load(DELTA + qh64 * TQ + offs_q, mask=q_mask, other=0.0)
             okh = ok & (lse[:, None] != float('-inf'))
@@ -374,7 +377,7 @@ def _tile_mask(
     block_last: Tensor,
     bq: int,
     bk: int,
-    num_k_tokens: int | None = None,
+    num_k_tokens: Optional[int] = None,
 ) -> Tensor:
     """``[NQT, NKT]`` bool: some query in query tile ``i`` selected a block with a token in key tile ``j``.
 
@@ -428,7 +431,7 @@ def build_tile_index(
     block_last: Tensor,
     bq: int,
     bk: int,
-    num_k_tokens: int | None = None,
+    num_k_tokens: Optional[int] = None,
 ) -> tuple[Tensor, Tensor]:
     """``[TQ, NB]`` block flags -> (``klist`` [NQT, maxc] int32, ``kcnt`` [NQT] int32).
 
@@ -445,7 +448,7 @@ def build_tile_index_pair(
     block_last: Tensor,
     bq: int,
     bk: int,
-    num_k_tokens: int | None = None,
+    num_k_tokens: Optional[int] = None,
 ):
     """Both directions of the tile map: (klist, kcnt) per query tile, (qlist, qcnt) per key tile.
 
