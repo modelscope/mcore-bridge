@@ -892,12 +892,18 @@ def process_mtp_loss(
         from .gpt_model import GPTModel
         has_custom_transform = type(output_layer._model)._forward_output_layer is not GPTModel._forward_output_layer
     check_labels = labels if labels is not None else extra.get('input_ids')
-    if (not getattr(config, 'fp16_lm_cross_entropy', False) and can_use_chunked_lm_head_ce(
-            output_layer,
-            check_labels,
-            runtime_gather_output=runtime_gather_output,
-            has_custom_output_transform=has_custom_transform,
-    )):
+    fp8_or_fp4_on_lm_head = (
+        bool(getattr(config, 'fp8', None) or getattr(config, 'fp4', None))
+        and not getattr(config, 'first_last_layers_bf16', False))
+    use_chunked = (not getattr(config, 'fp16_lm_cross_entropy', False) and not fp8_or_fp4_on_lm_head
+                   and can_use_chunked_lm_head_ce(
+                       output_layer,
+                       check_labels,
+                       output_weight=output_weight,
+                       runtime_gather_output=runtime_gather_output,
+                       has_custom_output_transform=has_custom_transform,
+                   ))
+    if use_chunked:
         return _process_mtp_loss_chunked(
             hidden_states=hidden_states,
             labels=labels,
