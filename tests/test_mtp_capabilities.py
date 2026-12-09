@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Contract tests for the upstream-MTP adaptation layer.
-
-Only the properties that would regress silently are locked here: the upstream
-block must stay unpatched, model-specific layer specs must survive adaptation,
-the construction-time class patch must be restored, and the loss/extras hooks
-must keep their documented behaviour.
-"""
 import torch
 from types import SimpleNamespace
 
@@ -16,7 +9,7 @@ from mcore_bridge.model.mtp import (MultiTokenPredictionBlock, MultiTokenPredict
 
 
 def test_import_does_not_globally_patch_upstream_block():
-    """The refactor must NOT monkey-patch the upstream block forward."""
+    """Importing must NOT monkey-patch the upstream block forward."""
     from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock as McoreBlock
     assert McoreBlock.forward.__module__ == 'megatron.core.transformer.multi_token_prediction', McoreBlock.forward
 
@@ -120,9 +113,8 @@ def test_get_inner_layer_kwargs_routes_into_extras(monkeypatch):
         def _get_inner_layer_kwargs(self, input_ids, position_ids):
             return {'per_depth_ids': input_ids}
 
-    # Warm the capability cache BEFORE replacing the upstream forward: the probe
-    # reads its signature, and caching a fake `(*args, **kwargs)` signature would
-    # poison every later model build in the same process.
+    # Warm the capability cache BEFORE replacing the upstream forward: caching a fake
+    # `(*args, **kwargs)` signature would poison every later model build in this process.
     get_mtp_capabilities()
     monkeypatch.setattr(mtp_mod.McoreMultiTokenPredictionLayer, 'forward', fake_upstream_forward)
 

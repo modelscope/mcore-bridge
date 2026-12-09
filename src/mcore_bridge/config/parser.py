@@ -200,7 +200,7 @@ def _convert_config(config, _internal_call=False) -> Dict[str, Any]:
     # compat llama3
     if getattr(config, 'rope_scaling', None) is not None:
         if isinstance(config.rope_scaling, int):
-            megatron_config['rope_scaling'] = {'factor': config.rope_scaling, 'type': 'linear'},
+            megatron_config['rope_scaling'] = {'factor': config.rope_scaling, 'type': 'linear'}
         elif isinstance(config.rope_scaling, dict):
             megatron_config['rope_scaling'] = config.rope_scaling
     return megatron_config
@@ -325,9 +325,8 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         num_layers = res['num_layers']
         layer_types = text_config.layer_types
         mlp_layer_types = text_config.mlp_layer_types
-        # `hc_mult` reaches `num_residual_streams` through config_mapping (deepseek_v4's mHC
-        # field); Megatron dev's hybrid transformer block, which expands the residual into mHC
-        # streams, reads `hc_count` for the same thing.
+        # `hc_mult` maps to `num_residual_streams` via config_mapping; Megatron dev's hybrid
+        # transformer block reads `hc_count` for the same thing.
         res['hc_count'] = res['num_residual_streams']
         # dev splits mHC into two interfaces; the hybrid stack reads the new one.
         from megatron.core.transformer.transformer_config import TransformerConfig
@@ -451,9 +450,8 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         eos_token_id = getattr(text_config, 'eos_token_id', None)
         if eos_token_id is not None:
             res['eos_token_id'] = eos_token_id
-        # These fields must come from the model config: ModelConfig carries no
-        # defaults for them, and a silently substituted value would corrupt the
-        # n-gram hash-table sharding/math at checkpoint conversion.
+        # These fields must come from the model config: a silently substituted value would
+        # corrupt the n-gram hash-table sharding/math at checkpoint conversion.
         _required = [
             'hc_count', 'hc_lowrank', 'ple_layer_ids', 'ple_embed_dim', 'ple_conv_kernel_size', 'ngram_size',
             'heads_per_ngram', 'ngram_vocab_size_base', 'make_ngram_vocab_size_divisible_by', 'split_ngram_parts',

@@ -759,7 +759,7 @@ def _check_online_matches_offline(remote_dir, tmp_path, tp=1, mtp=1, quant_confi
     for key in exported_online:
         assert exported_online[key].dtype == exported_offline[key].dtype, f'{key}: dtype'
         torch.testing.assert_close(
-            exported_online[key], exported_offline[key], atol=0, rtol=0, msg=lambda m: f'{key}: {m}')
+            exported_online[key], exported_offline[key], atol=0, rtol=0, msg=lambda m, key=key: f'{key}: {m}')
     input_ids, position_ids, attention_mask = _model_inputs()
     actual = _mcore_logits(online, configs[0], input_ids, position_ids, attention_mask)
     expected = _mcore_logits(offline, configs[1], input_ids, position_ids, attention_mask)
@@ -1181,7 +1181,7 @@ def test_gradient_parity_fp32(remote_dir):
         for name, expected, actual in pairs:
             assert actual is not None, f'{name}: mcore grad missing'
             torch.testing.assert_close(
-                actual.float(), expected.float(), atol=3e-4, rtol=3e-4, msg=lambda m: f'{name}: {m}')
+                actual.float(), expected.float(), atol=3e-4, rtol=3e-4, msg=lambda m, name=name: f'{name}: {m}')
         # Sinks are frozen on both sides (HF requires_grad=False; mcore frozen at build).
         for i in (1, 2, 4, 5):
             assert hf_model.model.layers[i].self_attn.attention_sink_bias.grad is None
@@ -1205,10 +1205,11 @@ def test_roundtrip_bit_exact_and_reimport(remote_dir, dtype):
             if key.endswith('e_score_correction_bias'):
                 assert exported[key].dtype == torch.float32, f'{key}: expert_bias must stay F32'
                 torch.testing.assert_close(
-                    exported[key], checkpoint[key].float(), atol=0, rtol=0, msg=lambda m: f'{key}: {m}')
+                    exported[key], checkpoint[key].float(), atol=0, rtol=0, msg=lambda m, key=key: f'{key}: {m}')
                 continue
             assert exported[key].dtype == checkpoint[key].dtype, f'{key}: dtype {exported[key].dtype}'
-            torch.testing.assert_close(exported[key], checkpoint[key], atol=0, rtol=0, msg=lambda m: f'{key}: {m}')
+            torch.testing.assert_close(
+                exported[key], checkpoint[key], atol=0, rtol=0, msg=lambda m, key=key: f'{key}: {m}')
         # SWA-only sinks: full layers must not carry the key.
         for i in (0, 3):
             assert f'model.layers.{i}.self_attn.attention_sink_bias' not in exported
@@ -1737,7 +1738,8 @@ def test_parallel_tp2_roundtrip_bit_exact(remote_dir):
         exported = _export(config, model)
         assert set(exported) == set(checkpoint)
         for key in checkpoint:
-            torch.testing.assert_close(exported[key], checkpoint[key], atol=0, rtol=0, msg=lambda m: f'{key}: {m}')
+            torch.testing.assert_close(
+                exported[key], checkpoint[key], atol=0, rtol=0, msg=lambda m, key=key: f'{key}: {m}')
         reloaded = get_mcore_model(config)[0].cuda().eval()
         lazy = {key: LazyTensor(tensor=value) for key, value in exported.items()}
         list(config.bridge._convert([reloaded], lazy, '', True, 'Reloading tp2: '))
@@ -1787,7 +1789,7 @@ def test_parallel_tp2_sp_gradient_parity(remote_dir):
         for name, expected, actual in pairs:
             assert actual is not None, f'{name}: grad missing'
             torch.testing.assert_close(
-                actual.float(), expected.float(), atol=3e-4, rtol=3e-4, msg=lambda m: f'{name}: {m}')
+                actual.float(), expected.float(), atol=3e-4, rtol=3e-4, msg=lambda m, name=name: f'{name}: {m}')
 
 
 # Real-weight regression: TE fused LN+GEMM fp32 kernels carry ~2e-3 rel error on SM100, so
@@ -1916,7 +1918,7 @@ def _patch_unfused(model, eps):
             mod.forward = make(mod)
         n_fused += 1
     n_plain = 0
-    for name, mod in model.named_modules():
+    for _name, mod in model.named_modules():
         if type(mod).__name__.startswith('TE') and hasattr(mod, 'weight') and 'Linear' in type(mod).__name__ \
                 and not hasattr(mod, 'layer_norm_weight') and 'Grouped' not in type(mod).__name__:
 
@@ -1940,7 +1942,7 @@ def _patch_eager_attn(model):
     """Replace MiMoV2 TEDotProductAttention with a pure torch eager attention (fp32 softmax,
     sink column, v_scale), mirroring the HF eager reference. Returns the patch count."""
     n = 0
-    for name, mod in model.named_modules():
+    for _name, mod in model.named_modules():
         if isinstance(mod, mimo_v2.MiMoV2TEDotProductAttention):
 
             def make(m):
@@ -2026,7 +2028,11 @@ def test_real_weight_loading_bit_exact(real_weights_dir):
                     pairs.append((f'l{idx}.fc2', ml.mlp.linear_fc2.weight, hl.mlp.down_proj.weight))
             for name, actual, expected in pairs:
                 torch.testing.assert_close(
-                    actual.detach().float(), expected.detach().float(), atol=0, rtol=0, msg=lambda m: f'{name}: {m}')
+                    actual.detach().float(),
+                    expected.detach().float(),
+                    atol=0,
+                    rtol=0,
+                    msg=lambda m, name=name: f'{name}: {m}')
         finally:
             del hf, model
             torch.cuda.empty_cache()
@@ -2064,7 +2070,7 @@ def test_real_weight_forward_parity_fp32_unfused(real_weights_dir):
                 model(input_ids, position_ids, mask4d, runtime_gather_output=True)
             for i in range(n_layers - 1):
                 torch.testing.assert_close(
-                    mg_outs[i].transpose(0, 1), hf_outs[i], atol=5e-5, rtol=5e-5, msg=lambda m: f'layer{i}: {m}')
+                    mg_outs[i].transpose(0, 1), hf_outs[i], atol=5e-5, rtol=5e-5, msg=lambda m, i=i: f'layer{i}: {m}')
             hf_last, mg_last = hf_outs[n_layers - 1], mg_outs[n_layers - 1].transpose(0, 1)
             d = (hf_last - mg_last).abs()
             big = hf_last.abs() > 5.0

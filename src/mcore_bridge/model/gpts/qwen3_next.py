@@ -66,12 +66,8 @@ def resolve_gdn_attention_mask(kwargs) -> Optional[torch.Tensor]:
 
 
 class Qwen3NextRMSNorm(torch.nn.Module):
-    """
-    Zero-Centered RMSNorm for Qwen3-Next.
-    Uses (1 + weight) scaling to match HuggingFace implementation exactly.
-    This eliminates the need for +1/-1 offset during weight conversion.
-
-    Interface matches TENorm for compatibility with Megatron-Core build_module.
+    """Zero-Centered RMSNorm for Qwen3-Next: (1 + weight) scaling matches HuggingFace exactly
+    (no +1/-1 offset in conversion). Interface matches TENorm for Megatron-Core build_module.
     """
 
     def __init__(self, config: ModelConfig, hidden_size: int, eps: float = 1e-5):
@@ -80,7 +76,7 @@ class Qwen3NextRMSNorm(torch.nn.Module):
         self.eps = eps
         self.weight = torch.nn.Parameter(torch.zeros(hidden_size, dtype=config.params_dtype))
         # Mark weight for SP gradient AllReduce across TP domain (consistent with TENorm/MCoreRMSNorm)
-        setattr(self.weight, 'sequence_parallel', config.sequence_parallel)
+        self.weight.sequence_parallel = config.sequence_parallel
 
     def _norm(self, x):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -195,18 +191,12 @@ class Qwen3NextSelfAttention(SelfAttention):
         if rotary_pos_emb is not None and not isinstance(rotary_pos_emb, tuple):
             rotary_pos_emb = (rotary_pos_emb, ) * 2
 
-        # =====================
         # Query, Key, and Value
-        # =====================
-        # Get the query, key and value tensors based on the type of attention -
-        # self or cross attn.
         nvtx_range_push(suffix='qkv')
         query, key, value, gate = self.get_query_key_value_tensors(hidden_states, key_value_states)
         nvtx_range_pop(suffix='qkv')
 
-        # ===================================================
         # Adjust key, value, and rotary_pos_emb for inference
-        # ===================================================
 
         in_decode_mode = (inference_context is not None and inference_context.is_decode_only() and not self.training)
 
@@ -253,9 +243,7 @@ class Qwen3NextSelfAttention(SelfAttention):
             value = value.squeeze(1)
         nvtx_range_pop(suffix='adjust_key_value')
 
-        # ================================================
         # relative positional embedding (rotary embedding)
-        # ================================================
         nvtx_range_push(suffix='rotary_pos_emb')
         if rotary_pos_emb is not None and not self.config.flash_decode:
             q_pos_emb, k_pos_emb = rotary_pos_emb
@@ -300,9 +288,7 @@ class Qwen3NextSelfAttention(SelfAttention):
             # value_layer = apply_rotary_pos_emb(value_layer, k_pos_emb)
         nvtx_range_pop(suffix='rotary_pos_emb')
 
-        # ==================================
         # core attention computation
-        # ==================================
 
         nvtx_range_push(suffix='core_attention')
         if self.checkpoint_core_attention and self.training:
@@ -349,16 +335,12 @@ class Qwen3NextSelfAttention(SelfAttention):
                 core_attn_out = rearrange(core_attn_out, 's b h d -> s b (h d)')
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
+            # reshape to unpacked output shape: (t, np, hn) -> (t, b=1, h=np*hn);
+            # t = sum(sq_i), batch is a dummy dimension in the packed case
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
         nvtx_range_pop(suffix='core_attention')
 
-        # =================
         # Output. [sq, b, h]
-        # =================
 
         core_attn_out = core_attn_out * torch.sigmoid(gate.reshape_as(core_attn_out))
         nvtx_range_push(suffix='linear_proj')
@@ -376,18 +358,8 @@ class Qwen3NextSelfAttention(SelfAttention):
 
         assert self.config.num_query_groups is not None
         if getattr(self, 'world_size', None) is not None and self.config.num_query_groups < self.world_size:
-            # Note that weights are interleaved in the following manner:
-            # q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ...
-            # When tp_size > num_kv_heads, we split "q1 q2 k1 v1" over multiple
-            # ranks, so a rank does not have a clean partitioning of just the q_heads
-            # it needs. Instead, we perform the following steps:
-            # 1. Assemble the full "q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ..."
-            #    through an AG.
-            # 2. Pull out the right slice (e.g., "q1 q2 k1 v1" or "q3 q4 k2 v2").
-            # 3. Split q_heads (e.g., q1, q2), k_heads (e.g., k1), v_heads (e.g., v1).
-            # 4. Further index into query to get only the q_heads that this rank is
-            #    responsible for (e.g., q1).
-            # The block of code below performs steps 1 and 2.
+            # Weights are interleaved (q1 q2 k1 v1 | q3 q4 k2 v2 | ...); when tp_size > num_kv_heads
+            # a rank lacks a clean q-head partition, so all-gather the full group and slice (steps 1-2).
             mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(mixed_qkv)
             idx = get_tensor_model_parallel_rank() // (self.world_size // self.config.num_query_groups)
             size = mixed_qkv.size()[-1] // self.config.num_query_groups
@@ -420,9 +392,7 @@ class Qwen3NextSelfAttention(SelfAttention):
         # [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
         query = query.reshape(query.size(0), query.size(1), -1, self.hidden_size_per_attention_head)
         if getattr(self, 'world_size', None) is not None and self.config.num_query_groups < self.world_size:
-            # query above corresponds to (num_q_heads / num_kv_heads) q_heads.
-            # Index appropriately into query to get (num_q_heads / tp_size) q_heads.
-            # This is step 4 in the list of steps above.
+            # Index into query to keep only this rank's (num_q_heads / tp_size) q_heads (step 4).
             idx = get_tensor_model_parallel_rank() % (self.world_size // self.config.num_query_groups)
             size = query.shape[2] // (self.world_size // self.config.num_query_groups)
             query = query[:, :, idx * size:(idx + 1) * size, :]

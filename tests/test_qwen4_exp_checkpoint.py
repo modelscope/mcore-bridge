@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
 import hashlib
 import importlib.util
@@ -16,7 +16,7 @@ from mcore_bridge.utils.qwen4_exp_checkpoint import (qwen4_exp_export_config, re
                                                      validate_ple_checkpoint)
 
 LAYERS_PREFIX = 'model.language_model.layers'
-PLE_PREFIX = f"{LAYERS_PREFIX}.1.ple.ple_embedding."
+PLE_PREFIX = f'{LAYERS_PREFIX}.1.ple.ple_embedding.'
 
 
 def _write_weights(directory: Path, tensors: dict, *, indexed: bool = False) -> None:
@@ -343,8 +343,8 @@ def test_restore_index_publish_failure_rolls_back_new_shards(checkpoints, monkey
 def test_restore_fp8_ple_conversion_requires_complete_float_export(checkpoints, invalid, dtype):
     source, output, source_tensors, exported_tensors = checkpoints
     prefix = 'model.language_model.layers.0.ple.ple_embedding.ngram_embedding'
-    shards = [f"{prefix}.shard_{index}.weight" for index in range(2)]
-    scale = f"{prefix}.weight_scale"
+    shards = [f'{prefix}.shard_{index}.weight' for index in range(2)]
+    scale = f'{prefix}.weight_scale'
     for key in shards:
         source_tensors[key] = torch.ones(2, 2).to(torch.float8_e4m3fn)
         exported_tensors[key] = torch.full((2, 2), 7.0, dtype=dtype)
@@ -399,7 +399,7 @@ def ple_checkpoint():
         PLE_PREFIX + 'ngram_embedding.weight_scale': torch.tensor(0.25),
     }
     for part in range(config.split_ngram_parts):
-        tensors[f"{PLE_PREFIX}ngram_embedding.shard_{part}.weight"] = (
+        tensors[f'{PLE_PREFIX}ngram_embedding.shard_{part}.weight'] = (
             torch.arange(8, dtype=torch.float32).reshape(4, 2).to(torch.float8_e4m3fn))
     return config, tensors
 

@@ -131,6 +131,14 @@ def resolve_mtp_num_layers(model_meta: 'ModelMeta',
     prefix = model_meta.mtp_prefix
     if not prefix:
         return None
+    # DSpark checkpoints share the mtp.* namespace but dspark_block_size marks them; the
+    # standard-MTP converter cannot consume that layout, so leave them to the DSpark path.
+    for config in (hf_config, _cfg_get(hf_config, 'text_config')):
+        if _cfg_get(config, 'dspark_block_size'):
+            if warn:
+                logger.info('DSpark checkpoint detected (dspark_block_size); standard MTP auto-detection '
+                            'is disabled -- the mtp.* draft stack is not standard MTP.')
+            return None
     declared = _get_declared_depth(hf_config, model_meta.mtp_depth_field)
     keys = _read_weight_keys(model_dir)
     if keys is None:

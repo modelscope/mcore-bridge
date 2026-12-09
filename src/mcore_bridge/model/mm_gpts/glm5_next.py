@@ -27,21 +27,15 @@ try:
 
     from ..hybrid_model import HybridModel
 except ImportError:
-    # Released Megatron has no hybrid stack for this model (0.18 has no mark_keep_in_fp32). The package
-    # must still import for every other model, so fall back to a base that lets the class definitions
-    # below succeed; a GLM config is rejected before any of this is used, by require_glm5_hybrid(),
-    # which names the missing dev patch.
+    # Released Megatron lacks the hybrid stack; fall back so the package still imports, and
+    # require_glm5_hybrid() rejects a GLM config before any of this is used.
     HybridModel = HybridStack = McoreMultiTokenPredictionLayer = object
     parse_hybrid_pattern = select_pipeline_segment = mark_keep_in_fp32 = None
 
 logger = get_logger()
 
-# Megatron 0.20 added a required `config` argument to select_pipeline_segment (the hybrid stack now
-# returns per-layer TransformerConfig objects instead of layer symbols); 0.18/0.19 take
-# `(main_pattern, pp_group, vp_stage, ...)`. GLM-5.3 itself is a dev-only feature -- a release without
-# the packaged patch is rejected earlier by require_glm5_hybrid() -- so only the 0.20 signature runs
-# today. Probe it anyway so a backport (or a release that grows the hybrid stack) cannot silently
-# turn this call site into a TypeError.
+# select_pipeline_segment gained a required `config` argument in 0.20; probe the signature so
+# an older release cannot silently turn this call site into a TypeError.
 _SELECT_PIPELINE_SEGMENT_TAKES_CONFIG = (
     select_pipeline_segment is not None and 'config' in inspect.signature(select_pipeline_segment).parameters)
 
@@ -124,15 +118,10 @@ class Glm5NextHybridRMSNorm(Glm5NextRMSNorm):
 
 
 class Glm5NextHybridStack(HybridStack):
-    """Outer decoder stack that never hands the pre-contraction multi-stream tensor to MTP.
+    """Outer decoder stack that drops the pre-contraction multi-stream so MTP stays single-stream.
 
-    GLM-5.3's backbone runs mHC (4 residual streams) but its MTP head is non-mHC: it consumes the
-    mean-contracted single stream through a fused ``eh_proj`` (2H -> H), exactly like the HF/vLLM
-    draft model. Upstream ``HybridStack.forward`` returns ``(hidden_states, mhc_multistream)`` when
-    mHC + MTP are both active, and ``MultiTokenPredictionBlock.forward`` then feeds the multi-stream
-    to the MTP layer and re-applies ``_postprocess`` to its output -- which double-norms a non-mHC
-    MTP layer whose output is already single-stream and post-final-norm. Dropping the second element
-    keeps the block on its single-stream path, where the MTP layer output is used as-is.
+    GLM's MTP head is non-mHC (fused ``eh_proj``, 2H -> H); feeding it the multi-stream would
+    double-norm its already single-stream, post-final-norm output.
     """
 
     def forward(self, *args, **kwargs):
@@ -143,14 +132,9 @@ class Glm5NextHybridStack(HybridStack):
 class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     """GLM-5.3 MTP layer: a non-mHC ``eh_proj`` head over a plain DSA + MoE inner block.
 
-    The backbone sets ``enable_hyper_connections=True``, which would make Megatron build the mHC MTP
-    head (per-stream ``e_proj``/``h_proj`` plus an ``hc_head_*`` learned contraction) and wrap the
-    inner block's sublayers in hyper-connections. GLM's MTP checkpoint has none of those: it carries
-    a fused ``eh_proj``, plain ``enorm``/``hnorm``, a ``shared_head.norm`` final norm, and an inner
-    block with standard residuals. So the MTP subtree is built with hyper-connections disabled via a
-    shallow config copy that flips only that flag; the backbone keeps the real config. ``mhc_enabled``
-    (read once in ``__init__``) then follows the copy, selecting the ``eh_proj`` branch, and the
-    nested ``HybridStack`` skips hyper-connection wrapping for its DSA/MoE sublayers.
+    The MTP subtree is built with hyper-connections disabled via a shallow config copy (the
+    backbone keeps the real config): the checkpoint carries a fused ``eh_proj``, plain
+    ``enorm``/``hnorm`` and ``shared_head.norm``, with standard residuals in the inner block.
     """
 
     def __init__(self, config, *args, **kwargs):
@@ -171,9 +155,8 @@ class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                         sequence_roll_context=None,
                         roll_depth=0,
                         mtp_input_mask=None):
-        # Decoder/MoE routing consumes the sequence-parallel shard, but MTP must roll the mask
-        # beside the unsharded input_ids. Reconstruct it only around the roll, then restore the
-        # shard expected by the nested HybridStack.
+        # MTP must roll the mask beside unsharded input_ids: reconstruct the full mask only
+        # around the roll, then restore the SP shard the nested HybridStack expects.
         sequence_parallel_mask = (
             padding_mask is not None and self.config.sequence_parallel and self.tp_group.size() > 1)
         full_padding_len = None
@@ -233,9 +216,8 @@ class Glm5NextHybridModel(HybridModel):
                 segments.append(pattern[offset:offset + count])
                 offset += count
             main = '|'.join(segments)
-        # Append the MTP segment (`<main>/<mtp>/<mtp>/...`, one per prediction depth). Megatron's
-        # parse_hybrid_pattern splits on '/' and keeps '|' inside the main pattern for PP boundaries;
-        # the MTP inner block (DSA + MoE, no hyper-connections) is described by mtp_hybrid_override_pattern.
+        # Append one MTP segment per prediction depth (`<main>/<mtp>/...`); '|' stays inside
+        # the main pattern for PP boundaries. The inner block follows mtp_hybrid_override_pattern.
         mtp_pattern = getattr(config, 'mtp_hybrid_override_pattern', None)
         mtp_num_layers = get_physical_mtp_depth(config)
         if mtp_pattern and mtp_num_layers and '/' not in main:
@@ -292,10 +274,8 @@ class Glm5NextHybridModel(HybridModel):
             # grad-ready accounting.
             sublayer.self_attention.core_attention.indexer.requires_grad_(False)
         elif symbol == 'E':
-            # Experts reduce over expert-DP, and ETP can differ from attention TP even at EP=1.
-            # dev's TEGroupedLinear derives `allreduce` from EP alone and does not mark the ETP
-            # shard, which would miss expert grad reduction and norm sharding. Corrected here at
-            # the GLM boundary so other models keep their defaults.
+            # ETP can differ from attention TP even at EP=1; dev's TEGroupedLinear derives
+            # allreduce from EP alone, so correct expert grad reduction/norm sharding here.
             for param in sublayer.mlp.experts.parameters():
                 param.allreduce = False
                 param.tensor_model_parallel = config.expert_tensor_parallel_size > 1
@@ -316,10 +296,8 @@ class Glm5NextHybridModel(HybridModel):
         lengths = lengths.to(device=cu.device, dtype=cu.dtype)
         assert 0 < lengths.numel() <= cu.numel() - 1
         cp_size = self.pg_collection.cp.size()
-        # Under CP the data pipeline shards position_ids/labels (zigzag) but passes cu_seqlens and
-        # seq_lens FULL, so build the mask over the full physical sequence and then shard it with the
-        # same zigzag, keeping it token-aligned with the local position_ids. At cp==1 the physical
-        # length is just the (unsharded) position count.
+        # Under CP, cu_seqlens/seq_lens arrive FULL: build the mask over the full sequence,
+        # then zigzag-shard it to stay token-aligned with the local position_ids.
         total = int(cu[-1])
         if cp_size == 1:
             assert total == position_ids.shape[-1]
@@ -387,15 +365,11 @@ class Glm5NextVit(HuggingFaceVit):
 
 
 class Glm5NextBridge(MultimodalGPTBridge):
-    """HF <-> MCore weight mapping for GLM-5.3-Flash, the family's only registered type.
+    """HF <-> MCore weight mapping for GLM-5.3-Flash.
 
-    `MultimodalGPTBridge` supplies the composite checkpoint's `model.language_model.*` prefixes and
-    keeps `visual.*`; training without the vision tower is `language_model_only`, not a second bridge.
-
-    `_set_layer_attn` is overridden wholesale rather than reusing `_set_mla_attn_state`,
-    because the two attention flavours need different mappings (KDA vs NoPE MLA) and the DSA
-    indexer is NoPE: routing it through the generic path would apply the DeepSeek-V3
-    rope-interleave half-swap that `dsa_indexer_rotary_interleaved` turns on.
+    `_set_layer_attn` is overridden wholesale: KDA and NoPE MLA need different mappings, and
+    routing the NoPE DSA indexer through the generic path would apply the DeepSeek-V3
+    rope-interleave half-swap.
     """
 
     additional_dim0_keys = {
@@ -412,13 +386,32 @@ class Glm5NextBridge(MultimodalGPTBridge):
         names = ('q_proj', 'k_proj', 'v_proj')
         a_key = f'in_proj.lora_A.{self._adapter_name}.weight'
         if to_mcore:
-            lora_a = [hf_state_dict[f'{name}.lora_A.weight'].load() for name in names]
+            # Probe fused-group members one by one: no member = non-target, a lone lora_A/lora_B
+            # is corrupt, a legal subset fuses with zero rows for the members it does not carry.
+            present = [
+                name for name in names
+                if f'{name}.lora_A.weight' in hf_state_dict or f'{name}.lora_B.weight' in hf_state_dict
+            ]
+            unpaired = [
+                name for name in present
+                if (f'{name}.lora_A.weight' in hf_state_dict) != (f'{name}.lora_B.weight' in hf_state_dict)
+            ]
+            if unpaired:
+                raise ValueError(f'LoRA adapter members carry only one of lora_A/lora_B: {unpaired}')
+            if not present:
+                return
+            lora_a = [hf_state_dict[f'{name}.lora_A.weight'].load() for name in present]
             if not all(torch.equal(lora_a[0], part) for part in lora_a[1:]):
                 raise ValueError('Fused KDA QKV requires identical q_proj/k_proj/v_proj LoRA A weights')
             # Each TP shard stores local Q, then local K, then local V.
-            parts = [
-                self._split_tp(hf_state_dict[f'{name}.lora_B.weight'].load(), 0, False, is_embedding=False)
+            split_parts = {
+                name: (self._split_tp(hf_state_dict[f'{name}.lora_B.weight'].load(), 0, False, is_embedding=False)
+                       if name in present else None)
                 for name in names
+            }
+            reference = next(part for part in split_parts.values() if part is not None)
+            parts = [
+                split_parts[name] if split_parts[name] is not None else torch.zeros_like(reference) for name in names
             ]
             self._set_weight(proj.lora_A[self._adapter_name].weight, lora_a[0], a_key)
             self._set_weight(proj.lora_B[self._adapter_name].weight, torch.cat(parts, dim=0), None)
@@ -560,13 +553,10 @@ class Glm5NextBridge(MultimodalGPTBridge):
     def _convert_mtp_layer(self, lm_model, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         """Map GLM's MTP head, which lives at decoder-layer index ``num_hidden_layers``.
 
-        ``num_layers`` counts hybrid *sublayers* (two per HF block), so the MTP head's HF index is
-        ``num_layers // 2 + layer_idx`` and it shares the backbone's ``model.language_model.layers``
-        prefix -- neither the separate-prefix nor the ``+num_layers`` assumptions of the base
-        ``_convert_mtp_layer`` hold. The head is non-mHC: ``enorm``/``hnorm``/fused ``eh_proj`` plus a
-        ``shared_head.norm`` final norm, over a nested HybridStack whose raw sublayers are a DSA
-        attention block (``input_layernorm`` + ``self_attn``) and a MoE FFN block
-        (``pre_mlp_layernorm`` + ``mlp``), with no hyper-connection weights.
+        ``num_layers`` counts hybrid sublayers (two per HF block), so the HF index is
+        ``num_layers // 2 + layer_idx`` under the backbone's ``model.language_model.layers``
+        prefix. The head is non-mHC: enorm/hnorm/fused eh_proj + shared_head.norm over a nested
+        HybridStack (DSA attention + MoE FFN), with no hyper-connection weights.
         """
         mtp_layer = lm_model.mtp.layers[layer_idx] if hasattr(lm_model, 'mtp') else None
         hf_layer_idx = self.config.num_layers // 2 + layer_idx
@@ -576,8 +566,7 @@ class Glm5NextBridge(MultimodalGPTBridge):
             hf_state_dict = self._remove_prefix(hf_state_dict, layer_prefix)
             if len(hf_state_dict) == 0:
                 if self._peft_format:
-                    # A PEFT/adapter checkpoint carries no base MTP weights -- those came from the
-                    # base checkpoint the adapter sits on top of. Re-initializing here would wipe
+                    # PEFT checkpoints carry no base MTP weights; re-initializing here would wipe
                     # the (frozen) base MTP head + inner HybridStack.
                     return {}
                 logger.info(f'MTP layer {hf_layer_idx} safetensors weights not found, '
@@ -633,11 +622,8 @@ class Glm5NextLoader(ModelLoader):
                                       'use dsa_indexer_loss_coeff=0')
         if config.mtp_num_layers and ((config.mtp_unroll_steps or 1) > 1
                                       or getattr(config, 'mtp_use_repeated_layer', False)):
-            # Only single-step MTP is wired for GLM's hybrid path. The hybrid pattern is built from
-            # mtp_num_layers, and the upstream execution/loss loop iterates mtp_num_layers and reads
-            # neither mtp_unroll_steps (World-1 shared-weights depth) nor mtp_use_repeated_layer, so a
-            # multi-step request would silently run one step; the weight converter would also index
-            # physical mtp.layers[depth] that a repeated build never creates.
+            # Only single-step MTP is supported on the hybrid path: the upstream loop ignores
+            # mtp_unroll_steps/mtp_use_repeated_layer and the converter indexes physical layers.
             raise NotImplementedError(
                 'GLM-5.3-Flash MTP is validated only for single-step (mtp_num_layers=1). Multi-step '
                 'MTP via mtp_shared_weights / mtp_use_repeated_layer / mtp_num_layers>1 is not yet '
@@ -653,13 +639,8 @@ class Glm5NextLoader(ModelLoader):
         config.mscale_all_dim = MLATransformerConfig.mscale_all_dim
         config.cache_mla_latents = MLATransformerConfig.cache_mla_latents
         config.enable_hyper_connections = True
-        # GLM-5.3-Flash's MTP head (decoder layer index num_hidden_layers) is a single DSA-attention +
-        # MoE-FFN block with plain residuals -- it carries no hyper-connection weights, unlike every
-        # backbone block. This describes that inner block for Megatron's hybrid MTP path and is only
-        # consumed when mtp_num_layers > 0. Set here rather than in the parser: it is a Megatron
-        # TransformerConfig field (not a ModelConfig one), so emitting it from the parser would make
-        # ModelConfig(**values) raise a bare TypeError on a Megatron that lacks it -- before
-        # __post_init__ could run require_glm5_hybrid() and name the actual fix.
+        # Set mtp_hybrid_override_pattern here, not in the parser: it is a Megatron TransformerConfig
+        # field, so ModelConfig(**values) would TypeError before require_glm5_hybrid() could name the fix.
         config.mtp_hybrid_override_pattern = 'DE'
         config.mhc_norm_eps_inside_sqrt = config.mhc_keep_mappings_in_fp32 = True
         config.mhc_learned_output_contract = False
@@ -694,10 +675,8 @@ class Glm5NextLoader(ModelLoader):
         moe.mlp.keywords['submodules'].router = TopKRouter
         # Outer decoder stack drops the multi-stream tensor so MTP stays on its non-mHC path.
         spec.module = Glm5NextHybridStack
-        # MTP head (built only when mtp_num_layers > 0): non-mHC eh_proj over a plain DSA + MoE inner
-        # block. Glm5NextMultiTokenPredictionLayer disables hyper-connections for the MTP subtree, so
-        # only eh_proj/enorm/hnorm/layer_norm are used; the GLM RMSNorm matches the checkpoint's plain
-        # (non zero-centered) enorm/hnorm/shared_head.norm.
+        # MTP head: non-mHC eh_proj over a plain DSA + MoE inner block; the GLM RMSNorm matches
+        # the checkpoint's plain (non zero-centered) enorm/hnorm/shared_head.norm.
         mtp_block_spec = getattr(spec.submodules, 'mtp_block_spec', None)
         if mtp_block_spec is not None:
             mtp_layer_spec = mtp_block_spec.submodules.layer_specs[0]

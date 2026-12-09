@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GPU regression tests for DeepSeek-V4.1 packed and context-parallel backward.
-
-The fixture is deliberately checkpoint-free: it drives the real V4.1 Engram hashing,
-packed-boundary, contiguous-CP gather/slice and differentiable lookup/projection path with a
-tiny parameter set.  The CP case launches two local NCCL workers from pytest, so ordinary
-CPU or single-GPU jobs collect it safely and report a skip.
-"""
 import itertools
 import pytest
 import torch

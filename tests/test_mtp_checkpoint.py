@@ -1,17 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Config and persistence contracts for the upstream-MTP adaptation layer.
-
-Locks the two properties that changed around persistence:
-
-* ``mtp_num_layers`` is the *logical* prediction depth and is never rewritten
-  to 1 for shared weights; ``mtp_shared_weights`` aliases
-  ``mtp_use_repeated_layer``.
-* Repeated (shared-weight) mode persists exactly ONE physical MTP weight set,
-  matching the HF checkpoint layout the bridge must keep reading.
-
-Building a ``ModelConfig`` instantiates its bridge, which requires a
-model-parallel group, so every case runs inside a single-GPU parallel context.
-"""
+"""``mtp_num_layers`` is the logical depth (never collapsed to 1 for shared weights); repeated
+mode persists exactly one physical MTP weight set. Building a ``ModelConfig`` instantiates its
+bridge, so every case runs inside a single-GPU parallel context."""
 import json
 import os
 import pytest
@@ -27,9 +17,8 @@ from mcore_bridge.model.mtp import get_physical_mtp_count
 from mcore_bridge.model.mtp_detect import resolve_mtp_config
 from mcore_bridge.model.register import get_mcore_model, get_model_meta
 
-# A model build/forward makes Megatron's attention-backend selection export
-# these globally; snapshot/restore them so this file does not leak backend
-# state into other test files run in the same process.
+# Snapshot/restore the NVTE backend env vars a model build exports globally, so this file
+# does not leak backend state into other test files in the same process.
 _NVTE_ENV = ('NVTE_FLASH_ATTN', 'NVTE_FUSED_ATTN', 'NVTE_UNFUSED_ATTN')
 
 

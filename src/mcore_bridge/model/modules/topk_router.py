@@ -1,9 +1,14 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import copy
 import torch
 from megatron.core import tensor_parallel
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
+from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from typing import Optional
+
+from .router_replay import MaskedRouterReplay
 
 
 class TopKRouter(McoreTopKRouter):
@@ -27,6 +32,12 @@ class TopKRouter(McoreTopKRouter):
                 self.register_buffer('expert_bias_vl', torch.zeros_like(self.expert_bias, dtype=torch.float32))
             else:
                 self.expert_bias_vl = None
+
+        # Swap mcore's mask-unaware RouterReplay for the mask-aware subclass; drop the orphaned
+        # instance from the global registry first so it stays 1:1 per layer.
+        if getattr(self, 'router_replay', None) is not None and not isinstance(self.router_replay, MaskedRouterReplay):
+            RouterReplay.global_router_replay_instances.remove(self.router_replay)
+            self.router_replay = MaskedRouterReplay()
 
     def routing(self, logits, *args, **kwargs):
         # The base ``routing`` signature differs across Megatron releases (older versions take
@@ -61,17 +72,45 @@ class TopKRouter(McoreTopKRouter):
         finally:
             self.expert_bias = original_expert_bias
 
+    def _hash_routing(self, logits: torch.Tensor, input_ids: torch.Tensor):
+        # Hash layers bypass router_replay in mcore's routing(); record the hash decision here
+        # (or the effective top-k under force-load-balancing/biased) so R2 routing stays complete.
+        probs, routing_map = super()._hash_routing(logits, input_ids)
+        router_replay = getattr(self, 'router_replay', None)
+        if router_replay is not None and router_replay.router_replay_action == RouterReplayAction.RECORD:
+            if getattr(self.config, 'moe_router_force_load_balancing', False) \
+                    or getattr(self.config, 'moe_router_force_biased', None) is not None:
+                _, indices = torch.topk(logits, k=self.topk, dim=1)
+            else:
+                indices = self.tid2eid[input_ids.T.reshape(-1)].long()
+            router_replay.record_indices(indices)
+        return probs, routing_map
+
     @jit_fuser
     def _apply_expert_bias(self, routing_map: torch.Tensor, padding_mask: Optional[torch.Tensor] = None):
         """
         Update expert bias and tokens_per_expert
         Prevent extra local tokens accumulation on evaluation or activation recomputation
         """
-        # Older Megatron versions update bias from these counts without checking frozen_expert_bias.
+        # The counting body mirrors upstream including the dense-indices form a flex token
+        # dispatcher produces; a bool-only form would sum expert IDs and corrupt bias updates.
         if self.enable_expert_bias and not getattr(self, 'frozen_expert_bias', False) and torch.is_grad_enabled():
             with torch.no_grad():
+                use_dense_indices = routing_map.dtype != torch.bool
                 if padding_mask is not None:
-                    if padding_mask.ndim == 1:
-                        padding_mask = padding_mask.unsqueeze(-1)
-                    routing_map = routing_map & (~padding_mask)
-                self.local_tokens_per_expert += routing_map.sum(dim=0)
+                    flat_mask = padding_mask.reshape(-1)
+                    assert (flat_mask.shape[0] == routing_map.shape[0]
+                            ), f'padding_mask flat {flat_mask.shape} vs routing_map {routing_map.shape}'
+                    if use_dense_indices:
+                        routing_map = routing_map[~flat_mask]
+                    else:
+                        routing_map = routing_map & (~flat_mask).unsqueeze(-1)
+                if use_dense_indices:
+                    expert_indices = routing_map.reshape(-1).to(torch.long)
+                    token_counts = torch.ones_like(expert_indices, dtype=self.local_tokens_per_expert.dtype)
+                    if torch.are_deterministic_algorithms_enabled():
+                        self.local_tokens_per_expert.index_add_(0, expert_indices, token_counts)
+                    else:
+                        self.local_tokens_per_expert.scatter_add_(0, expert_indices, token_counts)
+                else:
+                    self.local_tokens_per_expert += routing_map.sum(dim=0)

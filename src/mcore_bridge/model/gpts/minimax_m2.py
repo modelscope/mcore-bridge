@@ -5,6 +5,7 @@ from megatron.core.tensor_parallel.mappings import (gather_from_tensor_model_par
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import build_module
+from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.config import ModelConfig
@@ -43,9 +44,8 @@ class MinimaxM2SelfAttention(SelfAttention):
             config=self.config,
             eps=self.config.layernorm_epsilon,
         )
-        # These norms operate on the gathered (TP-replicated) tensor, so they must
-        # NOT participate in the cross-TP SP/QK-layernorm grad AllReduce,
-        # otherwise the gradients will be amplified by tp_size.
+        # These norms run on the gathered (TP-replicated) tensor: exclude them from the cross-TP
+        # SP/QK-layernorm grad AllReduce or gradients are amplified by tp_size.
         for norm in (self.q_norm, self.k_norm):
             for p in norm.parameters():
                 p.sequence_parallel = False

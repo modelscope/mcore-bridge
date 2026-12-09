@@ -20,11 +20,8 @@ from mcore_bridge.utils import get_logger
 
 logger = get_logger()
 
-# MCore divergence markers:
-#   COMPAT(dev)  only needed for the unreleased Megatron-LM dev branch; the release
-#                path is unconditional.
-#   SEMANTICS    deliberate bridge behavior kept for legacy parity; not a bug.
-#   UPSTREAM     workaround for an upstream defect; drop once upstream fixes it.
+# Divergence markers: COMPAT(dev) = dev-only need; SEMANTICS = deliberate legacy-parity behavior;
+# UPSTREAM = upstream-defect workaround, drop once fixed.
 
 # `process_mtp_loss` gained `tp_group`/`input_ids` in 0.19 and more on dev. The bridge's
 # single call site passes them unconditionally, so the accepted set is probed once here.
@@ -236,9 +233,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     _bridge_block: Optional['MultiTokenPredictionBlock'] = None
 
     def __init__(self, config, submodules, *args, **kwargs):
-        # SEMANTICS: keep eh_proj out of both fp8 parameter init and fp8 autocast,
-        # matching the legacy engine. The module is rebuilt outside fp8_model_init
-        # so its weights stay BF16; FP8 numeric validation is still pending.
+        # SEMANTICS: keep eh_proj out of fp8 init and autocast (legacy parity); rebuilt outside
+        # fp8_model_init so its weights stay BF16.
         need_eh_fix = (getattr(submodules, 'eh_proj', None) is not None and getattr(config, 'fp8_param', False))
         if need_eh_fix:
             saved_eh = submodules.eh_proj
@@ -268,9 +264,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                     is_expert=False,
                     tp_comm_buffer_name='mtp_eh_proj',
                     **extra)
-            # SEMANTICS: operation-precision half of the exception. Wrapping the
-            # forward (not just init) also covers the recompute replay; quantizing
-            # here would contradict the BF16 parameter copy built above.
+            # SEMANTICS: wrap the forward (not just init) so the recompute replay also stays
+            # BF16, matching the parameter copy built above.
             eh_orig_forward = self.eh_proj.forward
 
             def _eh_forward_no_fp8(*a, **kw):
@@ -279,21 +274,16 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
 
             self.eh_proj.forward = _eh_forward_no_fp8
 
-        # Upstream does not shift RoPE per logical depth, so the bridge replaces
-        # the rotary table (_shift_rope). Fused paths derive cos/sin themselves
-        # from the sequence length (e.g. MLA get_cached_cos_sin) and would ignore
-        # the shifted table; disabling fusion forces the table-consuming path.
-        # Copy the config so the backbone keeps fusion enabled.
+        # Disable rope fusion on a config copy: fused paths derive cos/sin from the sequence
+        # length and would ignore the depth-shifted table (_shift_rope).
         inner = self.mtp_model_layer
         attn = getattr(inner, 'self_attention', None) if inner else None
         if attn is not None and hasattr(attn, 'config'):
             attn.config = copy.copy(attn.config)
             attn.config.apply_rope_fusion = False
 
-        # Bridge extras (gemma4 shared_kv_states / per_layer_inputs, ...) are
-        # injected here instead of being dropped at the upstream signature
-        # boundary; _pending_extras is read at call time so the checkpoint
-        # closure restores the per-microbatch value under recompute.
+        # Inject bridge extras here (the upstream signature would drop them); _pending_extras is
+        # read at call time so recompute restores the per-microbatch value.
         if inner is not None:
             inner_orig_forward = inner.forward
             layer_ref = self
@@ -315,11 +305,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     def forward(self, *args, **kwargs):
         caps = get_mtp_capabilities()
 
-        # Two producers, one 1-based convention:
-        #   _bridge_depth -- bridge-owned loop (_forward_tracked), already 1-based;
-        #   roll_depth    -- upstream's native loop (dev), 0-based look-ahead.
-        # Both mean "how many tokens this depth looks ahead", i.e. exactly the
-        # number of single-step rolls _shift_rope/_get_embeddings must apply.
+        # _bridge_depth (1-based) and roll_depth (0-based look-ahead) both mean how many tokens
+        # this depth looks ahead = the number of single-step rolls to apply.
         depth = kwargs.pop('_bridge_depth', None)
         if depth is None:
             roll_depth = kwargs.get('roll_depth')
@@ -330,9 +317,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         self._pending_extras = getattr(block, '_bridge_extras', None)
         self._pending_depth = depth
 
-        # Depth-shifted RoPE, computed from the ORIGINAL (block-entry)
-        # position_ids: composing `depth` single-step rolls is correct whether or
-        # not the installed upstream pre-rolls position_ids per layer.
+        # Depth-shifted RoPE from the ORIGINAL block-entry position_ids: composing depth
+        # single-step rolls is correct regardless of upstream pre-rolling.
         rope = kwargs.get('rotary_pos_emb')
         if rope is not None and depth > 0:
             orig_pos = getattr(block, '_bridge_position_ids', None)
@@ -443,10 +429,8 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         caps = get_mtp_capabilities()
         has_containers = any(isinstance(v, (dict, list, tuple)) for v in kwargs.values())
         if self._pending_extras or caps.needs_padding_recompute_fix or has_containers:
-            # Bridge-owned when (a) extras must keep their graph boundary instead of
-            # being closure-captured through recompute, (b) 0.18.x lacks the
-            # padding_mask parameter, or (c) a container (dict RoPE) would otherwise
-            # be passed positionally into save_for_backward, which takes Tensor/None.
+            # Bridge-owned when extras need a graph boundary, 0.18.x lacks padding_mask, or a
+            # container (dict RoPE) cannot go positionally into save_for_backward.
             return self._bridge_checkpoint(self._proj_and_transformer_layer, kwargs, self._pending_extras)
         return McoreMultiTokenPredictionLayer._checkpointed_forward(self, *args, **kwargs)
 
@@ -513,7 +497,7 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                 return checkpoint_handler()
         elif self.config.recompute_method == 'block':
             # TODO: implement block-based recompute for MTP
-            warnings.warn("recompute_method == 'block' is not supported for MTP yet. Skipping recompute.")
+            warnings.warn("recompute_method == 'block' is not supported for MTP yet. Skipping recompute.", stacklevel=2)
             return custom_forward(*flat_tensors)
         raise ValueError('Invalid activation recompute method.')
 
@@ -610,8 +594,11 @@ class MultiTokenPredictionBlock(McoreMultiTokenPredictionBlock):
         if caps.has_detach_heads and getattr(self.config, 'mtp_detach_heads', False):
             depth_in = depth_in.detach()
 
-        n = self.config.mtp_num_layers or 0
-        repeated = getattr(self.config, 'mtp_use_repeated_layer', False)
+        # Unroll count = logical depth (mtp_unroll_steps mirrors mtp_num_layers); accept the
+        # v5 mtp_shared_weights spelling of the repeated flag too.
+        n = self.config.mtp_unroll_steps or self.config.mtp_num_layers or 0
+        repeated = (
+            getattr(self.config, 'mtp_use_repeated_layer', False) or getattr(self.config, 'mtp_shared_weights', False))
 
         # Keys the upstream layer forward declares go through verbatim;
         # everything else is a bridge extra for the inner TransformerLayer.

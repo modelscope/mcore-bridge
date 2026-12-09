@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""MTP (multi-token prediction) tests for Qwen3.8-Flash-Next (mcore type `qwen4_exp`).
-
-The MTP head is the `residual_linear_shared` fusion: separate fc_embedding/fc_hidden (e_proj/h_proj),
-a joint multi-stream pre_fc_norm_hidden, and a hyper_connection_mixer contraction -- built on the
-gated-HC backbone but NOT Megatron's enable_hyper_connections mHC. Fixtures are tiny synthetic
-configs (last backbone layer is full-attention so the MTP inner block, which is always
-full-attention, matches). The QSA indexer's hard top-k selection is non-differentiable in the
-sbhd/bool-mask path, so its params legitimately carry no gradient there -- exactly as the backbone's
-full-attention indexer does -- and are excluded from the grad-flow assertion.
-"""
+"""The QSA indexer's hard top-k is non-differentiable in the sbhd/bool-mask path, so its params
+legitimately carry no gradient and are excluded from grad-flow assertions."""
 import os
 import pytest
 import torch

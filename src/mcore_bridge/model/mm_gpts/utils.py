@@ -28,6 +28,15 @@ class HuggingFaceVit(_HuggingFaceModule, ABC):
     module_mapping = {}  # hf -> mcore
     test_mm_type = 'image'
 
+    #: kwargs keys whose non-None value means real media reached the tower; all-None batches would
+    #: run the tower on fabricated zeros. Families with other media keys declare their own tuple.
+    media_input_keys = ('pixel_values', 'pixel_values_videos')
+
+    #: False when ``get_inputs_embeds`` changes the embeddings even with no media (a scale or norm on
+    #: the word embeddings, indicator embeddings); such families must not skip the tower. A visual that
+    #: does not inherit this class (DeepseekV41Vision) has no such attribute and is never skipped.
+    text_only_embedding_is_identity = True
+
     @contextmanager
     def patch_hf_config(self):
         config = self.config

@@ -1,11 +1,26 @@
-import os
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-os.environ['CUDA_VISIBLE_DEVICES'] = '0,1,2,3'
-os.environ['SWIFT_TEST_CONVERT_PRECISION'] = '1'
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _convert_precision_env(monkeypatch):
+    # Per-test, not module import: a leaked SWIFT_TEST_CONVERT_PRECISION=1 makes later
+    # export suites skip the mcore disk save entirely (silent missing checkpoint).
+    monkeypatch.setenv('SWIFT_TEST_CONVERT_PRECISION', '1')
 
 
 def _test_model(model_id, **kwargs):
+    import pytest
+    from modelscope import snapshot_download
     from swift import ExportArguments, export_main
+
+    # These conversion-precision e2e ride whatever the warm cache holds; a cold miss skips
+    # rather than pulling a 100B+ snapshot into a test run (daily tier, manual warm-up).
+    try:
+        snapshot_download(model_id, local_files_only=True)
+    except Exception as e:
+        pytest.skip(f'model not cached locally: {model_id} ({type(e).__name__})')
     if model_id.endswith('mcore') or 'megatron_output' in model_id and 'hf' not in model_id:
         export_main(
             ExportArguments(
@@ -167,37 +182,4 @@ def test_nemotron_h():
 
 
 if __name__ == '__main__':
-    # test_qwen2()
-    # test_llama2()
-    # test_llama3()
-    # test_marco_o1()
-    # test_deepseek_r1_llama()
-    # test_deepseek_r1_qwen()
-    # test_deepseek_r1_qwen_0528()
-    # test_yi()
-    # test_megrez()
-    # test_llama3_1()
-    # test_llama3_2()
-    # test_qwen3()
-    # test_qwen2_moe()
-    # test_qwen3_moe()
-    # test_internlm3()
-    # test_mimo()
-    # test_moonlight()
-    # test_gpt_oss()
-    # test_deepseek_v2()
-    # test_deepseek_moe()
-    # test_dots()
-    # test_kimi_dev()
-    # test_hunyuan()
-    # test_ernie()
-    # test_glm4_5()
-    # test_qwen3_next()
-    # test_ernie_thinking()
-    # test_tongyi_deepresearch()
-    # test_glm4()
-    # test_minimax_m2()
-    # test_glm4_moe_lite()
-    # test_olmoe()
-    # test_bailing()
     test_nemotron_h()

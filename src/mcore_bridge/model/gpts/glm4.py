@@ -66,8 +66,12 @@ class Glm4MLP(MLP):
         """Return the sharded state dictionary of the module."""
         sharded_state_dict = {}
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
+        # post_mlp_layernorm is a TENorm; pass the module's TP group explicitly, or an omitted
+        # tp_group yields identical replica_id on every TP rank (duplicate sharding at TP>1).
+        tp_group = self.tp_group
         for name, module in self._modules.items():
-            sub_sd = sharded_state_dict_default(module, f'{prefix}{name}.', sharded_offsets, metadata)
+            sub_sd = sharded_state_dict_default(
+                module, f'{prefix}{name}.', sharded_offsets, metadata, tp_group=tp_group)
             if self.config.gated_linear_unit and name == 'linear_fc1':
                 for k, v in sub_sd.items():
                     if k in (f'{prefix}{name}.weight', f'{prefix}{name}.bias'):

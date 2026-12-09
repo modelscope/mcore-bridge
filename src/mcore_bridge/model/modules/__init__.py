@@ -12,6 +12,7 @@ from .kernels import QSA_SPARSE_KERNEL_ENV, QSASparseCoreAttention, qsa_sparse_s
 from .multi_latent_attention import MLASelfAttention
 from .ple import Qwen4ExpTextNGramEmbedding, Qwen4ExpTextPLELayer
 from .qsa_indexer import QSAIndexer
+from .router_replay import MaskedRouterReplay
 from .topk_router import TopKRouter
 from .transformer_block import TransformerBlock
 from .transformer_layer import TransformerLayer

@@ -85,7 +85,7 @@ def _layer(config, tp_rank, device):
         table = 0.5 * torch.randn(total, emb.weight.shape[-1], generator=torch.Generator(device='cpu').manual_seed(99))
         per = emb.num_embeddings_per_partition
         emb.weight.copy_(table[tp_rank * per:(tp_rank + 1) * per].to(emb.weight.dtype))
-        emb.weight.requires_grad_(False)  # the n-gram table is frozen (issue #233 setup)
+        emb.weight.requires_grad_(False)  # the n-gram table is frozen
     return layer
 
 
@@ -242,13 +242,13 @@ def _run_case(rank, tp_size, device, layout, fused, lora=False):
         summed = pre[name].clone()
         dist.all_reduce(summed, group=parallel_state.get_tensor_model_parallel_group())
         torch.testing.assert_close(
-            summed, ref[name], rtol=1e-4, atol=1e-5, msg=lambda m: f'{case} pre-finalize {name}: {m}')
+            summed, ref[name], rtol=1e-4, atol=1e-5, msg=lambda m, name=name: f'{case} pre-finalize {name}: {m}')
 
     # --- the regression assertion: the real finalizer keeps the grads at 1x ---
     _, _, post = backward_then_finalize()
     for name in checked:
         torch.testing.assert_close(
-            post[name], ref[name], rtol=1e-4, atol=1e-5, msg=lambda m: f'{case} post-finalize {name}: {m}')
+            post[name], ref[name], rtol=1e-4, atol=1e-5, msg=lambda m, name=name: f'{case} post-finalize {name}: {m}')
 
     # --- negative control: AVG over partial gradients under-counts by tp_size ---
     for name, param in layer.named_parameters():
@@ -262,7 +262,7 @@ def _run_case(rank, tp_size, device, layout, fused, lora=False):
             ref[name] / tp_size,
             rtol=2e-3,
             atol=1e-4,
-            msg=lambda m: f'{case} negative control {name}: {m}')
+            msg=lambda m, name=name: f'{case} negative control {name}: {m}')
     if rank == 0:
         print(f'{case}: ok', flush=True)
 

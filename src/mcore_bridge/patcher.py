@@ -1,7 +1,10 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import inspect
 import peft
 import sys
 import torch
+from dataclasses import replace
 from megatron.core import mpu
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEGroupedLinear, TELinear
@@ -104,9 +107,12 @@ def _patch_peft_ModulesToSaveWrapper():
                         assert not (output_extra_state and output_extra_state.data
                                     ), f'Expected output layer extra state to be empty, got: {output_extra_state}'
                 # fix error
-                if f'{prefix}modules_to_save.default.weight' in sharded_state_dict:
-                    sharded_state_dict[f'{prefix}weight'] = sharded_state_dict[
-                        f'{prefix}modules_to_save.default.weight']
+                peft_weight_key = f'{prefix}modules_to_save.default.weight'
+                if peft_weight_key in sharded_state_dict:
+                    # The trained copy needs its own key: the same ShardedTensor under two dict
+                    # keys is counted twice by validate_sharding_integrity and fails the save.
+                    sharded_state_dict[f'{prefix}weight'] = replace(
+                        sharded_state_dict[peft_weight_key], key=f'{prefix}weight')
             return sharded_state_dict
 
     peft_module.ModulesToSaveWrapper = ModulesToSaveWrapper
@@ -117,10 +123,8 @@ def _patch_TELinear():
 
     def __repr__(self):
         if is_torch_npu_available():
-            # MindSpeed 0.15.x changes some TE debug fields to
-            # input_size/output_size. Keep this compatibility on the NPU path
-            # only so GPU and older versions retain their original field
-            # semantics.
+            # MindSpeed 0.15.x renames some TE debug fields to input_size/output_size;
+            # keep this compat on the NPU path only.
             in_features = getattr(self, 'in_features', getattr(self, 'input_size', None))
             out_features = getattr(self, 'out_features', getattr(self, 'output_size', None))
             use_bias = getattr(self, 'use_bias', getattr(self, 'bias', None) is not None)
@@ -199,13 +203,8 @@ def _patch_mrope():
         cp_group = kwargs.pop('cp_group', None)
         if cp_group is None:
             cp_group = mpu.get_context_parallel_group()
-        # The fast path below reinterprets the thd tensor as bshd and multiplies it by `freqs`
-        # directly, which is only valid when `freqs` is already expanded per token. Compare against
-        # the token count of `t` itself rather than deriving one from `cu_seqlens`: callers that
-        # change the sequence length -- e.g. deepseek_v4's CSA compressor, which shortens kv and
-        # passes the compressed cu_seqlens -- must fall back to the upstream thd kernel, which
-        # aligns freqs per segment. For an ordinary packed batch both are equal, so the fast path
-        # is preserved.
+        # The fast path requires freqs already expanded per token: compare against t's token
+        # count so callers that shorten the sequence (CSA compressor) fall back to the thd kernel.
         use_batched_rope = freqs.dim() >= 1 and freqs.shape[0] == t.shape[0]
         if not use_batched_rope:
             logger.warning_once('Using non-batched RoPE, which may affect performance.')
@@ -238,15 +237,11 @@ def _patch_mrope():
 
 
 def _patch_moe_expert_bias_padding_mask():
-    """Align the padding mask with `routing_map` in `TopKRouter._apply_expert_bias`.
+    """Align the padding mask with `routing_map` in `TopKRouter._apply_expert_bias`: restore the
+    trailing dim so the 1-D mask broadcasts over experts instead of raising a size mismatch.
 
-    `TopKRouter.routing` flattens `padding_mask` to `[num_tokens]`, but
-    `_apply_expert_bias` then computes `routing_map & (~padding_mask)` against a
-    `[num_tokens, num_experts]` map, so the 1-D mask broadcasts over the expert dim and
-    raises a size mismatch. Restore the trailing dim so it broadcasts over experts instead.
-
-    Only reachable with `moe_router_enable_expert_bias` and a non-None `padding_mask`,
-    i.e. non-packed batches -- packed runs pass `padding_mask=None` and never hit it.
+    Only reachable with `moe_router_enable_expert_bias` and a non-None `padding_mask`
+    (non-packed batches).
     """
     origin_apply_expert_bias = TopKRouter._apply_expert_bias
 

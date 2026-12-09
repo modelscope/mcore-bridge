@@ -1,4 +1,5 @@
-"""QSA sparse attention numerical and long-context address regressions."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import os
 import pytest
 import torch

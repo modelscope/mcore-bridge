@@ -1,11 +1,27 @@
-import os
+# Copyright (c) ModelScope Contributors. All rights reserved.
 
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0,1,2,3')
-os.environ['SWIFT_TEST_CONVERT_PRECISION'] = '1'
+import os
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _convert_precision_env(monkeypatch):
+    # Per-test, not module import: a leaked SWIFT_TEST_CONVERT_PRECISION=1 makes later
+    # export suites skip the mcore disk save entirely (silent missing checkpoint).
+    monkeypatch.setenv('SWIFT_TEST_CONVERT_PRECISION', '1')
 
 
 def _test_model(model_id, **kwargs):
+    import pytest
+    from modelscope import snapshot_download
     from swift import ExportArguments, export_main
+
+    # These conversion-precision e2e ride whatever the warm cache holds; a cold miss skips
+    # rather than pulling a 100B+ snapshot into a test run (daily tier, manual warm-up).
+    try:
+        snapshot_download(model_id, local_files_only=True)
+    except Exception as e:
+        pytest.skip(f'model not cached locally: {model_id} ({type(e).__name__})')
     if model_id.endswith('mcore') or 'megatron_output' in model_id and 'hf' not in model_id:
         export_main(
             ExportArguments(
@@ -133,26 +149,4 @@ def test_nemotron_h_omni():
 
 
 if __name__ == '__main__':
-    # test_qwen2_5_vl()
-    # test_qwen2_vl()
-    # test_qwen2_5_omni()
-    # test_internvl3()
-    # test_internvl3_5()
-    # test_internvl3_5_moe()
-    # test_internvl3_hf()
-    # test_internvl3_5_hf()
-    # test_internvl3_5_moe_hf()
-    # test_glm4_5v()
-    # test_glm4_6v_flash()
-    # test_ovis2_5()
-    # test_kimi_vl()
-    # test_qwen3_vl()
-    # test_qwen3_vl_moe()
-    # test_qwen3_omni()
-    # test_llama4()
-    # test_qwen3_5()
-    # test_llava_onevision1_5()
-    # test_qwen3_asr()
-    # test_gemma4()
-    # test_minicpmv4_6()
     test_muse_glimmer()

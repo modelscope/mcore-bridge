@@ -14,8 +14,28 @@ from mcore_bridge.utils import reconstruct_tensor_cp, split_cp_inputs
 from .gpt_model import GPTModel
 
 
+def _pure_text_batch(kwargs: dict, media_input_keys) -> bool:
+    """True when every declared media key is None -- the tower would run on fabricated zeros."""
+    return all(kwargs.get(key) is None for key in media_input_keys)
+
+
+def _check_no_media_placeholders(kwargs: dict) -> None:
+    """A present, non-zero media-position marker with no media at all is broken input.
+
+    Checked only when the family emits ``mm_token_type_ids``; families without it are unaffected.
+    """
+    token_types = kwargs.get('mm_token_type_ids')
+    if token_types is not None and bool((token_types != 0).any()):
+        raise ValueError('mm_token_type_ids carries media placeholders but no pixel_values / '
+                         'pixel_values_videos; the batch would train on placeholder embeddings.')
+
+
 class MultimodalGPTModel(MegatronModule):
     language_model_cls = GPTModel
+
+    #: Set by the training strategy when skipping the tower on all-text micro-batches is safe
+    #: (synchronous DDP only); off by default.
+    enable_text_vision_skip = False
 
     def __init__(self,
                  config: ModelConfig,
@@ -31,14 +51,8 @@ class MultimodalGPTModel(MegatronModule):
                                                       **kwargs)
         self.vp_stage = self.language_model.vp_stage
         self.share_embeddings_and_output_weights = self.language_model.share_embeddings_and_output_weights
-        # Surface the language model's typed-pipeline payload interface on the wrapper. The PP
-        # schedulers locate it with ``get_attr_wrapped_model(chunk, 'pipeline_payload_factory')``,
-        # which only descends through ``.module`` wrappers and never reaches ``self.language_model``.
-        # Without this a HybridModel backbone that configures a custom cross-stage payload (e.g.
-        # DeepSeek-V4.1 CSA2 / single-pass mHC) is not recognised as typed, so both the 1F1B and the
-        # interleaved (VPP) schedules fall back to the shape-based ``P2PCommunicator`` -- which calls
-        # ``.size()`` on the payload object and crashes. Backbones without a payload (plain
-        # ``GPTModel``, GLM's HybridModel adapter) expose ``None`` here and keep the legacy path.
+        # Expose pipeline_payload_factory on the wrapper: PP schedulers only descend `.module`
+        # wrappers, and without it typed-pipeline backbones fall back to the shape-based P2P path and crash.
         self.pipeline_payload_factory = getattr(self.language_model, 'pipeline_payload_factory', None)
         self.pipeline_payload_spec = getattr(self.language_model, 'pipeline_payload_spec', None)
         self.model_meta = config.model_meta
@@ -60,6 +74,11 @@ class MultimodalGPTModel(MegatronModule):
             if self.visual is not None:
                 if self.config.language_model_only:
                     res = self.visual.get_inputs_embeds_language_model(res, **kwargs)
+                elif (self.enable_text_vision_skip and getattr(self.visual, 'text_only_embedding_is_identity', False)
+                      and _pure_text_batch(kwargs, self.visual.media_input_keys)):
+                    _check_no_media_placeholders(kwargs)
+                    # Keep res: with no media the tower's write-back is the identity, so the
+                    # word embeddings are already the final inputs_embeds.
                 else:
                     res = self.visual.get_inputs_embeds(res, **kwargs)
                 kwargs.clear()
@@ -95,13 +114,15 @@ class MultimodalGPTModel(MegatronModule):
         labels: torch.Tensor = None,
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
+        mtp_labels: torch.Tensor = None,
         loss_mask: torch.Tensor = None,
-        # Same knob as GPTModel.forward. Left to **kwargs it would be routed into
-        # extra_block_kwargs and silently dropped, so a TP caller asking for gathered logits would
-        # get the local vocab shard back.
+        # Name runtime_gather_output explicitly: left to **kwargs it would be dropped into
+        # extra_block_kwargs and a TP caller would get the local vocab shard back.
         runtime_gather_output: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
+        # Name mtp_labels explicitly: unnamed kwargs go to extra_block_kwargs (decoder blocks),
+        # so the MTP target would reach attention instead of the MTP heads.
         inference_context = kwargs.pop('inference_context', None)
         extra_kwargs = {k: kwargs[k] for k in self.language_model.extra_forward_keys if k in kwargs}
         # Compatible with legacy mcore-bridge behavior.
@@ -114,6 +135,12 @@ class MultimodalGPTModel(MegatronModule):
             input_ids_ = input_ids if needs_split else reconstruct_tensor_cp(
                 input_ids, packed_seq_params, dim=1, cp_partition_mode=cp_partition_mode)
             kwargs.update({'input_ids': input_ids_, 'packed_seq_params': packed_seq_params})
+            # mm_token_type_ids must track input_ids' CP transform so get_inputs_embeds
+            # sees matching shapes (it validates token_types.shape == input_ids.shape under CP>1).
+            _tt = kwargs.get('mm_token_type_ids')
+            if _tt is not None and cp_size > 1:
+                kwargs['mm_token_type_ids'] = _tt if needs_split else reconstruct_tensor_cp(
+                    _tt, packed_seq_params, dim=1, cp_partition_mode=cp_partition_mode)
             with self._patch_word_embeddings(kwargs):
                 decoder_input = self.language_model.embedding(input_ids=input_ids_, position_ids=position_ids)
         else:
@@ -131,6 +158,7 @@ class MultimodalGPTModel(MegatronModule):
             attention_mask=attention_mask,
             decoder_input=decoder_input,
             labels=labels,
+            mtp_labels=mtp_labels,
             inference_context=inference_context,
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,

@@ -1,11 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Nemotron-3.5 (hybrid Mamba2 + Attention + MoE) on megatron-core's HybridModel.
-
-Upstream deprecated `GPTModel` in favour of `HybridModel` (Megatron-LM #5911). On
-`HybridModel` one pattern symbol *is* one layer, so the `IdentityOp` stripping and the
-`MambaLayer` compat shim that a `GPTModel` build would need are both unnecessary here,
-and MTP can span several heterogeneous inner layers.
-"""
 import torch
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -114,15 +107,9 @@ class NemotronHBridge(GPTBridge):
     def _set_mamba_state(self, mg_layer, hf_state_dict, layer_idx: int, to_mcore: bool):
         """Convert Mamba2 SSM weights under the `mixer.` prefix.
 
-        MambaMixer keeps `conv1d_weight` / `conv1d_bias` as flat nn.Parameters (not a
-        `conv1d` submodule), and `in_proj` is a single packed [z, x, B, C, dt] projection.
-        The HF checkpoint uses the same packed layout, so at TP=1 every tensor maps 1:1.
-
-        Under TP the packed tensors need per-block slicing rather than one contiguous cut:
-        upstream sizes each block by its own local width (`d_inner_local_tp`,
-        `ngroups_local_tp * d_state`, `nheads_local_tp`), so a rank owns a slice of *every*
-        block. A naive split of the concatenation would land inside one block and silently
-        hand a rank the wrong projections -- see `_split_packed_dim0`.
+        `in_proj` packs [z, x, B, C, dt]; conv1d weights are flat parameters. Under TP each block
+        is sized by its own local width, so slice per block (`_split_packed_dim0`) rather than
+        one contiguous cut of the concatenation.
         """
         hf_prefix = f'{self.hf_attn_prefix}.'
         if to_mcore:
@@ -185,10 +172,8 @@ class NemotronHBridge(GPTBridge):
     def _set_mamba_packed(self, mg_param, hf_state_dict, hf_key, block_sizes, to_mcore: bool):
         """Load/export a packed Mamba tensor whose dim-0 blocks are each TP-sharded.
 
-        `mg_param` is None on a PP rank that does not own this layer. Both collectives still
-        have to run on every rank: the TP all-gather tolerates None, and the PP broadcast is
-        what actually hands the merged tensor to the non-owning ranks -- returning early
-        instead would drop this layer from the export entirely.
+        `mg_param` is None on non-owning PP ranks, but both collectives must still run on every
+        rank: returning early would drop this layer from the export.
         """
         if to_mcore:
             if mg_param is None:
@@ -262,10 +247,8 @@ class NemotronHBridge(GPTBridge):
     ):
         """Map linear_fc1 <-> up_proj 1:1.
 
-        Nemotron uses relu^2, which is non-gated: there is no gate_proj, so linear_fc1 is a
-        plain [ffn, hidden] tensor rather than the merged [gate_proj; up_proj] layout the
-        base class assumes. That single assumption is why the base implementation cannot be
-        reused here; everything else still goes through `_set_state_dict` / `_set_weight`.
+        relu^2 is non-gated: linear_fc1 is a plain [ffn, hidden] tensor, not the merged
+        [gate_proj; up_proj] layout the base class assumes.
         """
         if to_mcore:
             hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)
@@ -278,9 +261,8 @@ class NemotronHBridge(GPTBridge):
                 start_idx = ep_rank * num_local_experts
                 for mg_name, hf_name in [('linear_fc1', 'up_proj'), ('linear_fc2', 'down_proj')]:
                     mg_linear = None if mg_mlp is None else getattr(mg_mlp, mg_name)
-                    # Under LoRA the expert linear is wrapped, and the per-expert `weight{i}`
-                    # live on the wrapped module. This branch exports merged base weights
-                    # (`_peft_format` is False), so unwrap before indexing.
+                    # Under LoRA the per-expert `weight{i}` live on the wrapped module; this branch
+                    # exports merged base weights, so unwrap before indexing.
                     if isinstance(mg_linear, LoraParallelLinear):
                         mg_linear = mg_linear.base_layer
                     # `linear_fc1_up` aliases linear_fc1 to bypass the base gated-fc1
@@ -328,11 +310,9 @@ class NemotronHBridge(GPTBridge):
     def _convert_mtp_layer(self, lm_model, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         """Map one MTP depth, whose inner layers span several HF indices.
 
-        With `mtp_hybrid_override_pattern='*E'` a depth holds two inner layers, and HF stores
-        them as two `mtp.layers.{0,1}` entries: index 0 carries `enorm`/`hnorm`/`eh_proj`
-        plus the attention mixer, index 1 the MoE mixer plus `final_layernorm`. mcore keeps
-        both under `mtp.layers[depth].mtp_model_layer.layers[i]`, so the base class
-        assumption of a single `mtp_layer.mtp_model_layer` does not hold.
+        With pattern '*E' HF stores two mtp.layers.{0,1} entries (0: enorm/hnorm/eh_proj +
+        attention, 1: MoE + final_layernorm); mcore keeps both under
+        mtp.layers[depth].mtp_model_layer.layers[i].
         """
         pattern = self.config.mtp_hybrid_override_pattern
         mtp_layer = lm_model.mtp.layers[layer_idx] if hasattr(lm_model, 'mtp') else None
@@ -370,21 +350,16 @@ class NemotronHLoader(ModelLoader):
     model_cls = HybridModel
 
     def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
-        """Return a `HybridStack` spec with a standalone pre-norm on Mamba layers.
-
-        Upstream's default mamba spec fuses the pre-norm into `in_proj`
-        (`TELayerNormColumnParallelLinear`), which renames the weight to
-        `mixer.in_proj.layer_norm_weight`. This checkpoint stores it as a separate
-        `norm.weight`, so `TENorm` keeps the Bridge mapping one-to-one.
+        """Return a `HybridStack` spec with a standalone pre-norm on Mamba layers: the checkpoint
+        stores `norm.weight` separately, not fused into `in_proj`.
         """
         submodules = HybridStackSubmodules(
             **{
                 field: getattr(hybrid_stack_spec.submodules, field)
                 for field in hybrid_stack_spec.submodules.__dataclass_fields__
             })
-        # Separate norm from in_proj: the fused TELayerNormColumnParallelLinear would rename the
-        # weight to `mixer.in_proj.layer_norm_weight`, while this checkpoint stores a standalone
-        # `norm.weight`. Keeping them separate makes the Bridge mapping one-to-one.
+        # Keep norm separate from in_proj: the fused TELayerNormColumnParallelLinear would rename
+        # the weight, but this checkpoint stores a standalone `norm.weight`.
         submodules.mamba_layer = ModuleSpec(
             module=MambaLayer,
             submodules=MambaLayerSubmodules(
@@ -402,11 +377,8 @@ class NemotronHLoader(ModelLoader):
         return ModuleSpec(module=HybridStack, submodules=submodules)
 
     def build_model(self, pre_process=True, post_process=True, vp_stage: Optional[int] = None):
-        """Build via `HybridModel`, skipping the base class's layer_specs post-processing.
-
-        `ModelLoader.build_model` rewrites `spec.layer_specs` (MLA / router / TransformerLayer
-        substitution); a `HybridStack` spec exposes per-layer-family submodules instead, and
-        this model needs none of those substitutions.
+        """Build via `HybridModel`, skipping the base class's layer_specs post-processing:
+        a `HybridStack` spec exposes per-layer-family submodules and needs none of those substitutions.
         """
         model = self.model_cls(
             config=self.config,

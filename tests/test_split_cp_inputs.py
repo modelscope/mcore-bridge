@@ -1,9 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Zigzag CP slicing must keep its index on the activation device.
-
-Loads megatron_utils without importing the package (that pulls peft and a
-real Megatron install). The parallel-state calls are stubbed.
-"""
+"""Zigzag CP slicing must keep its index on the activation device."""
 import importlib.util
 import sys
 import torch

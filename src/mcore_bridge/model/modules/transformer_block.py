@@ -193,9 +193,8 @@ class TransformerBlock(McoreTransformerBlock):
                 )
 
         if self.config.recompute_method == 'uniform':
-            # Uniformly divide the total number of Transformer layers and checkpoint
-            # the input activation of each divided chunk.
-            # A method to further reduce memory usage reducing checkpoints.
+            # Uniform recompute: divide layers into chunks and checkpoint each chunk's
+            # input activation.
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
                 chunk_end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
@@ -213,14 +212,11 @@ class TransformerBlock(McoreTransformerBlock):
                 layer_idx += self.config.recompute_num_layers
 
         elif self.config.recompute_method == 'block':
-            # Checkpoint the input activation of only a set number of individual
-            # Transformer layers and skip the rest.
-            # A method fully use the device memory removing redundant re-computation.
+            # Selective recompute: checkpoint only a set number of individual layers'
+            # input activations and skip the rest.
             recompute_skip_num_layers = 0
             for layer_idx in range(self.num_layers_per_pipeline_rank):
-                # Skip recomputation when input grad computation is not needed.
-                # Need to have at least one input tensor with gradient computation
-                # for re-enterant autograd engine.
+                # Skip recompute when no input needs grad (re-entrant autograd needs at least one).
                 # TODO: check if fp4 is supported in this case
                 if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
                     recompute_skip_num_layers += 1
@@ -315,9 +311,8 @@ class TransformerBlock(McoreTransformerBlock):
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
-        # Remove 'dynamic_inference_decode_only' from kwargs if present
-        # this is only used to uniquely identify decode and non-decode cuda graph
-        # runners in the cuda graph manager
+        # Remove 'dynamic_inference_decode_only' from kwargs: it only identifies decode vs
+        # non-decode cuda graph runners.
 
         # Initialize feature collection (consistent with FastGen's Wan implementation)
         if extract_layer_indices is None:
@@ -337,21 +332,8 @@ class TransformerBlock(McoreTransformerBlock):
             # See set_input_tensor()
             hidden_states = self.input_tensor
 
-        # Viewless tensor.
-        # - We only need to create a viewless tensor in the case of micro batch
-        #   size (mbs) == 1, since in this case, 'hidden_states.transpose()'
-        #   above creates a view tensor, and '.contiguous()' is a pass-through.
-        #   For mbs >= 2, '.contiguous()' creates a new tensor, eliminating
-        #   the need to make it viewless.
-        #
-        #   However, we don't explicitly check mbs == 1 here because
-        #   make_viewless_tensor() has negligible overhead when its input
-        #   is already viewless.
-        #
-        # - For the 'else' case above, calling make_viewless_tensor() here is
-        #   likely redundant, since p2p_communication.py (likely originator)
-        #   already creates viewless tensors. That said, make_viewless_tensor()
-        #   is called here to be future-proof and corner-case-proof.
+        # Make the tensor viewless: with mbs==1 transpose+contiguous yields a view, and pipeline
+        # schedules require non-view outputs; the call is cheap when already viewless.
         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
         enable_hyper_connections = getattr(self.config, 'enable_hyper_connections', False)
         hc_count = getattr(self.config, 'hc_count', 0) or 0
@@ -369,12 +351,8 @@ class TransformerBlock(McoreTransformerBlock):
         else:
             rng_context = nullcontext()
 
-        # If fp8_recipe is delayed, wrap the entire pass with get_fp8_context(),
-        # otherwise do nothing extra at the outer level
-        # if we are using other fp8 recipes, then the context manager enter&exit are free
-        # we can wrap fp8_context within the for loop over layers, so that we can fine-grained
-        # control which layer will be fp8 or bf16
-        # For FP4: NVFP4BlockScaling doesn't have delayed scaling, always uses inner context
+        # Delayed-scaling fp8 wraps the whole pass in get_fp8_context(); other fp8 recipes
+        # (and NVFP4, which has no delayed scaling) use the per-layer inner context.
         if self.config.fp8:
             use_outer_quantization_context = self.config.fp8_recipe == Fp8Recipe.delayed
             use_inner_quantization_context = self.config.fp8_recipe != Fp8Recipe.delayed
@@ -491,12 +469,8 @@ class TransformerBlock(McoreTransformerBlock):
                 self.config.layernorm_epsilon,
             )
         elif enable_gated_hc and self.has_final_layernorm_in_this_stage():
-            # Gated low-rank contraction (hyper_connection_mixer, use_combine=False
-            # so forward returns only the mixed stream).
-            # When MTP is enabled, save the pre-contraction multi-stream [s, b, n*C] for the MTP
-            # head: Qwen4Exp's MTP fuses it with the rolled-token embedding (residual_linear_shared)
-            # and runs its own hyper_connection_mixer, so it needs the multi-stream, not the
-            # contracted [s, b, C] that the lm_head consumes.
+            # Gated low-rank contraction (use_combine=False); with MTP, save the pre-contraction
+            # multi-stream for the MTP head, which runs its own hyper_connection_mixer.
             if self.config.mtp_num_layers:
                 mhc_multistream = hidden_states
             # [s, b, n*C] -> [s, b, C]
@@ -505,9 +479,8 @@ class TransformerBlock(McoreTransformerBlock):
         # Final layer norm.
         if self.final_layernorm is not None:
             hidden_states = apply_module(self.final_layernorm)(cast(torch.Tensor, hidden_states))
-            # TENorm produces a "viewed" tensor. This will result in schedule.py's
-            # deallocate_output_tensor() throwing an error, so a viewless tensor is
-            # created to prevent this.
+            # TENorm produces a viewed tensor; make it viewless so schedule.py's
+            # deallocate_output_tensor() does not error.
             hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
         # If this TransformerBlock is empty, input and output hidden states will be the same node
@@ -523,13 +496,8 @@ class TransformerBlock(McoreTransformerBlock):
         if mhc_multistream is not None:
             return hidden_states, mhc_multistream
 
-        # A non-last PP stage hands its hidden_states (still multi-stream under
-        # mHC/gated-HC, since contraction happens on the last stage) straight to
-        # the next stage, and pipeline schedules' deallocate_output_tensor()
-        # asserts the tensor is not a view. The last-stage path guards this
-        # after the final layernorm (make_viewless_tensor above); the same
-        # guard is needed here because the last layer's output can itself be a
-        # view (e.g. TENorm).
+        # Non-last PP stages hand hidden_states to the next stage; deallocate_output_tensor()
+        # asserts non-view, so guard here too (the last layer's output can be a view).
         if (enable_hyper_connections or enable_gated_hc) and not self.has_final_layernorm_in_this_stage():
             hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 

@@ -1,33 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DeepSeek-V4.1-Flash bridge for megatron-core.
-
-Wires the V4.1 model (composite HF ``model_type='deepseek_v41'`` with text sub-config
-``deepseek_v41_text``) into mcore-bridge. V4.1 reuses DeepSeek-V4's DSv4 hybrid MLA +
-hyper-connection stack but swaps the sparse-attention core to CSA2 (selected by
-``config.dsv4_version == 'v4.1'``). Differences vs V4/CSA:
-
-  * Compressor (``CSA2Compressor``): no absolute-position embedding (``ape``); the
-    gate projection (``linear_wgate``) exists only on ratio-2 layers.
-  * Indexer (``CSA2Indexer``): flattened -- kv-source (``owns_k``) layers own
-    ``linear_wk`` + ``k_norm`` instead of a nested compressor.
-  * mHC is single-pass (``mhc_single_pass=True``): there are no learned final
-    ``hc_head_*`` params; per-layer ``hc_attn_*``/``hc_ffn_*`` are mapped by the
-    base ``GPTBridge``.
-
-The backbone is megatron-core's native ``HybridModel``, which splits every HF layer into an
-attention-only and an MLP-only hybrid layer. That split is what makes pipeline parallelism
-work: a plain ``TransformerBlock`` cannot carry the hyper-connection payload across PP
-stages. :func:`derive_hybrid_layer_config` re-expands the HF-space layer config into the
-doubled hybrid space, and :class:`DeepseekV41Bridge` fans each HF layer out onto its two
-hybrid layers.
-
-The text integration also attaches the native trainable Engram modules -- loading their
-EP-local table rows directly from the official flat FP8 tensors -- and the DSpark (``mtp.*``)
-draft stack. Vision is wired in :class:`DeepseekV41MultimodalModel`.
-
-Requires a megatron-core that ships ``megatron.core.models.hybrid``; without it V4.1 is not
-registered at all (see ``_HYBRID_MODEL_AVAILABLE``).
-"""
+"""DeepSeek-V4.1 bridge on megatron-core's native HybridModel; requires a megatron-core that
+ships ``megatron.core.models.hybrid`` (without it V4.1 is not registered at all)."""
 import copy
 import os
 import torch
@@ -641,17 +614,10 @@ def derive_hybrid_layer_config(
 ) -> HybridLayerConfig:
     """Translate an HF-space V4.1 config into the doubled hybrid layer space.
 
-    Each HF transformer layer ``i`` (0-based) becomes two hybrid layers:
-
-    * hybrid index ``2*i`` -- attention-only, always the array-driven ``D`` symbol so it
-      reads its ratio from ``csa_compress_ratios[2*i]`` and stays numerically identical to
-      the GPT ``dsv4_hybrid`` attention layer (baking a fixed ratio via ``C``/``H``/``W``
-      would instead trip the ``compress_ratio != ratio`` guard in csa2.py:1280).
-    * hybrid index ``2*i + 1`` -- MLP-only, ``E`` if the layer is MoE else ``-``.
-
-    Because CSA2 indexes every per-layer array by ``layer_number - 1``, the compress ratios
-    and the kv/index/candidate source layers are re-expanded so a GPT source layer ``j``
-    lands on hybrid attention index ``2*j`` (MLP slots get ratio 0 and are never read).
+    HF layer ``i`` becomes attention-only hybrid layer ``2*i`` (always the array-driven ``D``
+    symbol, reading ``csa_compress_ratios[2*i]``) and MLP-only ``2*i+1`` (``E`` or ``-``).
+    Per-layer arrays are re-expanded so a GPT source layer ``j`` lands on hybrid index ``2*j``;
+    MLP slots get ratio 0 and are never read.
     """
     if len(csa_compress_ratios) != num_layers:
         raise ValueError(
@@ -685,35 +651,12 @@ def derive_hybrid_layer_config(
 if _HYBRID_MODEL_AVAILABLE:
 
     class DeepseekV41HyperConnectionHybridLayer(HyperConnectionHybridLayer):
-        """Hyper-connection wrapper that applies Engram on the n-stream residual, matching GPT.
+        """Hyper-connection wrapper applying Engram on the n-stream residual before aggregation.
 
-        The GPT single-pass path (``HyperConnectionTransformerLayer._forward_attention``, upstream
-        transformer_layer.py) applies Engram to the *n-stream* residual (width
-        ``num_residual_streams * hidden_size``) **before** the self-attention hyper-connection
-        aggregates it to a single stream::
-
-            hidden_states = self._maybe_apply_engram(hidden_states, input_ids)   # n-stream, 20480
-            hidden_states, ... = self.self_attention_hyper_connection(hidden_states, ...)  # -> 1 stream
-
-        HybridStack inverts that order: :meth:`HyperConnectionHybridLayer.forward` aggregates first
-        (``self.hyper_connection(hidden_states)``) and runs the inner layer on the single aggregated
-        stream, and its eager fast path (``_call_inner_transformer_layer_without_local_bda``, taken
-        for the attention-only 'D' layer) calls ``_forward_self_attention_output_with_bias``
-        directly, which skips ``_maybe_apply_engram`` entirely. So the base wrapper either drops
-        Engram (fast path) or -- if the fast path is declined -- applies it on the aggregated
-        *single*-stream tensor, which is both the wrong width (``hidden_size`` vs.
-        ``num_streams * hidden_size``) and the wrong point in the residual.
-
-        We therefore apply Engram here, on the incoming n-stream ``hidden_states``, before
-        delegating to the base wrapper forward (aggregation + fast-path attention), so the Engram
-        contribution lands on the pre-aggregation streams. The inner ``DeepseekV41TransformerLayer`` keeps its
-        ``engram`` module only so the bridge can load/export its weights; the base fast path never
-        calls it, so there is no double add. Non-Engram layers keep the base wrapper untouched (this
-        subclass is only swapped onto Engram-carrying wrappers, see
-        :meth:`DeepseekV41Loader._rewrap_engram_hyper_connection_layers`).
-
-        The fast path is also invoked by the CUDA-graph capture body, which is out of scope for this
-        change (plan: no CUDA Graph).
+        The base HybridStack wrapper aggregates first and its fast path skips
+        ``_maybe_apply_engram`` entirely, so Engram must be applied here on the incoming
+        n-stream ``hidden_states``. The inner layer keeps its ``engram`` module only for weight
+        load/export (no double add); only Engram-carrying wrappers are swapped to this subclass.
         """
 
         def forward(self,
@@ -732,10 +675,8 @@ if _HYBRID_MODEL_AVAILABLE:
             if engram is not None:
                 if input_ids is None:
                     raise ValueError('DeepSeek-V4.1 hybrid Engram requires input token IDs on the layer forward.')
-                # ``Engram.forward`` reads the THD / inference context off the module itself
-                # (mirrors ``_DeepseekV41EngramLayerMixin._forward_attention``), so stash it for
-                # the duration of this call and add the n-stream Engram delta like
-                # ``TransformerLayer._maybe_apply_engram``.
+                # Engram.forward reads the THD / inference context off the module itself; stash it
+                # for this call and add the n-stream Engram delta.
                 previous_ctx = getattr(engram, '_bridge_inference_context', None)
                 previous_pack = getattr(engram, '_bridge_packed_seq_params', None)
                 engram._bridge_inference_context = inference_context
@@ -764,30 +705,17 @@ if _HYBRID_MODEL_AVAILABLE:
     class DeepseekV41HybridStackModel(HybridModel):
         """``HybridModel`` that splits PP / VPP stages on complete attention+FFN blocks.
 
-        Upstream ``select_pipeline_segment`` (called inside ``HybridModel.__init__``,
-        hybrid_model.py:265) handles the split, but for a pattern *without* ``|`` separators it
-        (a) refuses VPP outright and (b) slices the ``2 * num_layers`` sublayers evenly, which
-        cuts a ``D``/``E`` block across a stage boundary whenever ``2N // stages`` is odd. Either
-        breaks :class:`DeepseekV41Bridge`, whose 1-HF-layer -> 2-hybrid-layer fan-out
-        assumes the attention half (``2 * i``) and its MLP half (``2 * i + 1``) are co-resident.
-
-        Mirroring GLM-5.3 (``Glm5NextHybridModel``), we pre-segment the *main* pattern on block
-        boundaries into ``|``-delimited, PP*VPP-ordered stages before it reaches upstream, and
-        assert after build that this rank holds whole blocks -- failing loudly instead of
-        mis-mapping weights. The MTP suffix is still appended by the base resolver, so a
-        segmented main becomes ``seg0|seg1|.../mtp``.
+        Upstream ``select_pipeline_segment`` refuses VPP without ``|`` separators and can cut a
+        D/E block across stages, breaking the bridge's 1-HF-layer -> 2-hybrid-layer fan-out.
+        Pre-segment the main pattern on block boundaries and assert whole blocks after build.
         """
 
-        # This backbone is text-only, but ``deepseek_v41`` is a multimodal model_type, so the
-        # trainer's ``is_multimodal`` path reads ``model.visual`` (expecting ``None`` for text).
-        # Expose it so that guard short-circuits; the real vision tower arrives with
-        # :class:`DeepseekV41MultimodalModel`.
+        # Text-only backbone, but deepseek_v41 is a multimodal model_type: expose visual=None
+        # so the trainer's is_multimodal guard short-circuits.
         visual = None
 
-        # ``MultimodalGPTModel.forward`` (the multimodal wrapper) reads ``language_model.extra_forward_keys``
-        # to forward a whitelist of extra kwargs into the decoder. ``McoreHybridModel`` has no such
-        # attribute (it lives on the mcore-bridge ``GPTModel``, default ``[]``); expose the same
-        # empty default so the wrapper can treat this backbone like any mcore-bridge ``GPTModel``.
+        # Expose extra_forward_keys=[] so MultimodalGPTModel.forward can treat this backbone
+        # like any mcore-bridge GPTModel.
         extra_forward_keys: List[str] = []
 
         @staticmethod
@@ -843,14 +771,9 @@ if _HYBRID_MODEL_AVAILABLE:
                                      f'{count} sublayers (both must be even, since one block is two sublayers). '
                                      'Leave num_layers_in_first_pipeline_stage / num_layers_in_last_pipeline_stage '
                                      'unset for an even block-aligned split, or pass even values.')
-            # ``HybridModel.forward`` builds no model-level RoPE for ``multi_latent_attention`` and
-            # hard-sets ``rotary_pos_emb=None`` when calling the decoder. The reused DSv4 attention
-            # (shared with V4) instead expects the decoupled ``{'main', 'compress'}`` dict
-            # that ``DeepseekV4GPTModel`` builds. Build the same two RoPE tables here and inject the
-            # dict into the decoder via a forward pre-hook, keeping the attention numerically
-            # identical to the GPTModel baseline. ``get_rotary_seq_len`` reads ``decoder.input_tensor``
-            # when the local ``hidden_states`` is ``None``, so this also covers PP intermediate/last
-            # stages.
+
+        # HybridModel.forward passes rotary_pos_emb=None for MLA; inject the DSv4 {'main','compress'}
+        # RoPE dict via a forward pre-hook (also covers PP stages where hidden_states is None).
             self._dsv4_position_ids = None
             self._build_dsv4_rotary_tables()
             self.decoder.register_forward_pre_hook(self._inject_dsv4_rotary_pos_emb, with_kwargs=True)
@@ -880,16 +803,10 @@ if _HYBRID_MODEL_AVAILABLE:
 
         def _dsv4_rotary_pos_emb(self, transformer_input, packed_seq_params, inference_context=None):
             """Return the ``{'main', 'compress'}`` RoPE dict the DSv4 attention indexes by
-            ``rope_layer_type`` (mirrors ``DeepseekV4GPTModel._get_rotary_pos_emb`` plus the
-            packed pre-indexing ``GPTModel.forward`` does).
-
-            The DSv4 attention consumes *per-token* frequencies row-aligned with the hidden states
-            (see ``_apply_mla_rope``), not a position->frequency table. For one sequence per row the
-            table is already row-aligned, but under ``thd`` packing a row holds several sequences
-            whose positions restart, so the table (sized by the longest sequence) must be indexed by
-            ``position_ids`` here -- exactly what the GPT path does in ``GPTModel.forward``. Under CP
-            ``position_ids`` arrives already split with the hidden states' partition mode, so the
-            indexed frequencies come out rank-local while keeping absolute positions.
+            ``rope_layer_type``, with per-token frequencies row-aligned with the hidden states.
+            Under thd packing the table must be indexed by ``position_ids`` (positions restart
+            per document); under CP ``position_ids`` arrives already split, so the indexed
+            frequencies are rank-local while keeping absolute positions.
             """
             from megatron.core.pipeline_parallel.pipeline_payload import PipelinePayload
             incoming = getattr(self.decoder, 'input_tensor', None)
@@ -928,19 +845,13 @@ if _HYBRID_MODEL_AVAILABLE:
                                                                  kwargs.get('inference_context'))
             return args, kwargs
 
-        # Visual kwargs are injected into the embeddings by the multimodal wrapper and then
-        # cleared before the language model runs; the base HybridModel.forward never accepts them.
-        # This backbone is text-only, so strip them here. For a text batch
-        # ``DeepseekV41Vision.get_inputs_embeds`` is a numeric no-op (``_zero_parameter_dependency``
-        # adds ``0 * vision_params``), so dropping them changes nothing numerically.
+        # Strip visual kwargs here: the base HybridModel.forward never accepts them, and for a
+        # text batch the vision path is a numeric no-op.
         _visual_forward_keys = ('pixel_values', 'image_grid_thw', 'image_token_types', 'token_types')
 
         def forward(self, *args, **kwargs):
-            # The multimodal wrapper (``MultimodalGPTModel.forward``) always funnels the
-            # decoder's extra kwargs through ``extra_block_kwargs`` -- the mcore-bridge ``GPTModel``
-            # calling convention. Upstream ``HybridModel.forward`` has no such parameter (it threads
-            # ``input_ids`` into the decoder itself, hybrid_model.py), so unpack the container here
-            # and let the visual-key strip below drop anything the text backbone does not consume.
+            # Unpack extra_block_kwargs (the mcore-bridge GPTModel convention): upstream
+            # HybridModel.forward has no such parameter.
             extra_block_kwargs = kwargs.pop('extra_block_kwargs', None)
             if extra_block_kwargs:
                 kwargs.update(extra_block_kwargs)
@@ -963,18 +874,9 @@ if _HYBRID_MODEL_AVAILABLE:
     class DeepseekV41MultimodalModel(MultimodalGPTModel):
         """Multimodal wrapper hosting the ``HybridModel`` backbone.
 
-        ``MultimodalGPTModel`` consumes its ``language_model`` through a backbone-agnostic
-        interface -- ``embedding(input_ids, position_ids)`` / ``vp_stage`` /
-        ``share_embeddings_and_output_weights`` / ``extra_forward_keys`` / ``set_input_tensor`` /
-        ``get_input_tensor`` / ``shared_embedding_or_output_weight`` plus the standard forward
-        signature -- all of which :class:`DeepseekV41HybridStackModel` provides
-        (``extra_forward_keys`` is added on it for exactly this). The vision tower, image-embed
-        injection (``_patch_word_embeddings``) and the vision/aligner weight bridging
-        (``MultimodalGPTBridge._convert_pre_process``) are inherited unchanged.
-
-        The wrapper injects image embeddings into the embedding output and clears the visual
-        kwargs before the language model runs, so the hybrid backbone only ever sees a text batch
-        (its ``forward`` strips ``_visual_forward_keys`` as a defensive backstop).
+        The backbone provides the backbone-agnostic interface ``MultimodalGPTModel`` consumes;
+        vision tower, image-embed injection and vision weight bridging are inherited unchanged.
+        The wrapper clears visual kwargs before the language model runs (text-only batches).
         """
 
         language_model_cls = DeepseekV41HybridStackModel
@@ -991,17 +893,9 @@ else:
 class DeepseekV41Loader(DeepseekV4Loader):
     """Build DeepSeek-V4.1 on megatron-core's native ``HybridModel``.
 
-    Extends the V4 loader's MLA/CSA2 knowledge with the V4.1 Engram config resolution and
-    rewrites the layer config into the doubled hybrid layer space (see
-    :func:`derive_hybrid_layer_config`); the derivation works on a config copy so the caller's
-    config is never mutated.
-
-    On top of the text backbone it attaches the DSpark (``mtp.*``) draft stack (in
-    :meth:`build_model`, mapped in :meth:`DeepseekV41Bridge._convert_additional_layers`).
-    Autoregressive MTP (``mtp_num_layers`` / ``MultiTokenPredictionBlock``) does not apply to
-    V4.1 -- its ``mtp.*`` checkpoint keys *are* DSpark -- so it stays disabled here. The backbone
-    is wrapped in :class:`DeepseekV41MultimodalModel` for the vision tower + image-embed
-    injection.
+    Rewrites the layer config into the doubled hybrid space on a config copy (the caller's
+    config is never mutated) and attaches the DSpark (``mtp.*``) draft stack. Autoregressive
+    MTP does not apply to V4.1. Wrapped in :class:`DeepseekV41MultimodalModel` for vision.
     """
 
     # ``HybridModel`` builds its own stack, so leave megatron-core's TransformerBlock
@@ -1041,10 +935,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
         # HybridStack picks E/- from the pattern; keep moe_layer_freq consistent with the doubled
         # space so any layer-count validation that reads it still agrees with num_layers.
         cfg.moe_layer_freq = [1 if symbol == 'E' else 0 for symbol in derived.hybrid_layer_pattern]
-        # Autoregressive MTP does not apply to V4.1: the parser never sets ``mtp_num_layers``
-        # (it maps ``num_nextn_predict_layers`` to ``dspark_num_layers`` instead), and the
-        # ``mtp.*`` checkpoint keys are the DSpark draft stack (attached in ``build_model``).
-        # Keep it disabled so no ``MultiTokenPredictionBlock`` is built.
+        # V4.1's mtp.* keys are the DSpark draft stack, not autoregressive MTP; keep
+        # mtp_num_layers disabled so no MultiTokenPredictionBlock is built.
         cfg.mtp_num_layers = None
         return cfg
 
@@ -1062,10 +954,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
         if getattr(core, 'indexer', None) is not None:
             # CSA2 indexer is flat (no nested compressor).
             core.indexer.module = CSA2Indexer
-        # Attach Engram to the 'D' (attention-only) layer spec. Because HybridStack shares one
-        # ``dsa_layer`` spec across every 'D' layer, per-layer placement is handled by
-        # ``TransformerLayer.__init__`` (only ``layer_number in engram_config.layer_ids`` builds
-        # it) rather than by editing per-layer specs.
+        # Attach Engram to the shared 'D' layer spec; per-layer placement is gated by
+        # TransformerLayer.__init__ on layer_number in engram_config.layer_ids.
         engram_config = self._get_engram_config()
         if engram_config is not None:
             from megatron.core.transformer.spec_utils import ModuleSpec
@@ -1073,10 +963,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
             # The inference-aware subclass adds the ``_forward_attention`` Engram hook.
             dsa.module = DeepseekV41TransformerLayer
             dsa.submodules.engram = ModuleSpec(module=DeepseekV41Engram, params={'engram_config': engram_config})
-        # HybridStack exposes MoE via ``moe_layer`` (symbol 'E') instead of GPT's ``layer_specs``,
-        # so ``ModelLoader._replace_router`` never sees it. Swap the stock ``McoreTopKRouter`` for
-        # the project ``TopKRouter`` here too, otherwise the MoE ``router`` has no ``expert_bias_vl``
-        # buffer and the V4.1 bridge fails to load ``gate.bias_vl`` (mirrors ``_replace_router``).
+        # HybridStack exposes MoE via moe_layer, bypassing ModelLoader._replace_router; swap in
+        # the project TopKRouter here too or gate.bias_vl fails to load.
         self._replace_hybrid_router(spec)
         return spec
 
@@ -1088,9 +976,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
         from ..modules import TopKRouter
         moe_layer = getattr(spec.submodules, 'moe_layer', None)
         mlp_spec = getattr(getattr(moe_layer, 'submodules', None), 'mlp', None)
-        # ``get_moe_module_spec_for_backend`` hands back a ``functools.partial(MoELayer, ...)``
-        # here (not a plain ``ModuleSpec``), so read its ``submodules`` from ``keywords`` -- same
-        # dual handling as ``ModelLoader._replace_router``.
+        # get_moe_module_spec_for_backend returns a functools.partial(MoELayer, ...) here;
+        # read its submodules from keywords.
         if isinstance(mlp_spec, partial):
             mlp_submodules = mlp_spec.keywords.get('submodules')
         else:
@@ -1099,16 +986,9 @@ class DeepseekV41Loader(DeepseekV4Loader):
             mlp_submodules.router = TopKRouter
 
     def _rewrap_engram_hyper_connection_layers(self, model):
-        """Retrofit Engram-carrying ``HyperConnectionHybridLayer`` wrappers with the V4.1
-        subclass that declines the fast path (see
-        :class:`DeepseekV41HyperConnectionHybridLayer`).
-
-        HybridStack hard-codes ``HyperConnectionHybridLayer`` (hybrid_block.py:1120-1121) with no
-        spec hook, so the swap is done in place after build. ``DeepseekV41HyperConnectionHybridLayer``
-        only overrides one method and adds no state, making the ``__class__`` reassignment safe.
-        Only wrappers whose inner layer actually built an Engram module (``layer_number in
-        engram_config.layer_ids``) are touched; every other layer keeps the base fast path and
-        stays numerically identical to a plain hybrid stack.
+        """Swap Engram-carrying ``HyperConnectionHybridLayer`` wrappers to the V4.1 subclass in
+        place after build (HybridStack hard-codes the class with no spec hook). The subclass adds
+        no state, so ``__class__`` reassignment is safe; other layers keep the base fast path.
         """
         if not self.config.enable_hyper_connections or DeepseekV41HyperConnectionHybridLayer is None:
             return
@@ -1121,13 +1001,9 @@ class DeepseekV41Loader(DeepseekV4Loader):
 
     def build_model(self, pre_process=True, post_process=True, vp_stage: Optional[int] = None):
         """Build the multimodal wrapper around ``HybridModel``, skipping ``ModelLoader.build_model``'s
-        GPT layer-spec post-processing (MLA / router / TransformerLayer substitution): a
-        ``HybridStack`` spec exposes per-symbol submodules instead, and the DSv4 attention swap is
-        done in ``get_transformer_layer_spec`` above.
-
-        ``model`` is :class:`DeepseekV41MultimodalModel` (vision tower + wrapper); the hybrid
-        text backbone -- which owns the decoder / MoE / Engram layers the fix-ups below touch --
-        is nested under ``model.language_model``, so they target that."""
+        GPT layer-spec post-processing (a ``HybridStack`` spec exposes per-symbol submodules).
+        The fix-ups below target the text backbone nested under ``model.language_model``.
+        """
         self._hybrid_config = self._build_hybrid_config()
         model = self.model_cls(
             config=self._hybrid_config,
@@ -1139,11 +1015,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
         language_model = getattr(model, 'language_model', model)
         self._rewrap_engram_hyper_connection_layers(language_model)
         self._set_linear_is_expert(language_model)
-        # DSpark: the ``mtp.*`` draft stack is backbone-agnostic (plain experimental-attention
-        # layers), so :meth:`_attach_dspark` builds it unchanged and attaches it to the hybrid text
-        # backbone (``language_model.dspark``). Inference-time target-layer capture on HybridStack is
-        # not implemented (it is not exercised by training / weight round-trip); the stack only needs
-        # to exist so its parameters are loaded / saved via ``mtp.*``.
+        # The mtp.* draft stack is backbone-agnostic; attach it to language_model.dspark. It only
+        # needs to exist for weight load/save (inference capture on HybridStack is not implemented).
         self._attach_dspark(language_model, post_process, vp_stage=vp_stage)
         return model
 
@@ -1238,32 +1111,19 @@ class DeepseekV41Loader(DeepseekV4Loader):
             attention_spec = layer_spec.submodules.self_attention
             attention_spec.module = DeepseekV41DSparkAttention
             attention_spec.submodules.core_attention.module = DeepseekV41DSparkCoreAttention
-        # DSpark specs bypass ModelLoader.build_model, so apply the same router
-        # override the main layers get: swap the vendored McoreTopKRouter for the
-        # custom TopKRouter, otherwise the draft MoE has no ``expert_bias_vl`` and
-        # loading the checkpoint's ``mtp.*.ffn.gate.bias_vl`` asserts.
+        # DSpark specs bypass ModelLoader.build_model; apply the same TopKRouter swap or
+        # loading the checkpoint's mtp.*.ffn.gate.bias_vl asserts.
         self._replace_router(SimpleNamespace(layer_specs=layer_specs))
         return dspark_config, layer_specs
 
     def _attach_dspark(self, language_model, post_process, vp_stage: Optional[int] = None):
         """Build the DSpark (``mtp.*``) draft stack and attach it to ``language_model`` on the
-        final pipeline stage.
+        final pipeline stage; frozen because it never runs in the training forward (weights only
+        load/save through the ``mtp.*`` bridge).
 
-        Backbone-agnostic: the draft layers are plain experimental-attention-variant
-        ``TransformerLayer`` instances (see :meth:`get_dspark_layer_spec`), independent of whether
-        the main model is a ``GPTModel`` or ``HybridModel``; the caller passes whichever object
-        owns the stack -- here the ``HybridModel`` backbone, which exposes ``pg_collection`` /
-        ``vocab_size`` / ``config`` all the same.
-        The stack is never part of the training forward (capture is inference-only), so it only
-        needs to exist here so its parameters are loaded / saved through the ``mtp.*`` bridge -- which
-        is also why it is frozen at the end of this method.
-
-        ``vp_stage`` must be threaded into ``build_module`` because the draft layers reuse the
-        experimental-attention ``TransformerLayer``, whose ``__init__`` calls
-        ``get_transformer_layer_offset`` -- and that helper asserts ``vp_stage is not None`` under
-        VPP. The draft stack keeps its own local 1-based numbering; the pipeline offset the helper
-        adds is the same value the last stage already applied under plain PP (0 for the tiny draft
-        stack), so this only satisfies the VPP assertion without changing placement.
+        ``vp_stage`` must be threaded into ``build_module``: the draft layers'
+        ``get_transformer_layer_offset`` asserts ``vp_stage is not None`` under VPP; the added
+        offset does not change placement.
         """
         if not self.config.dspark_num_layers or not post_process:
             return
@@ -1279,20 +1139,14 @@ class DeepseekV41Loader(DeepseekV4Loader):
         ]
         language_model.dspark = DeepseekV41DSparkStack(dspark_config, layers)
         self._set_linear_is_expert(language_model.dspark)
-        # ``Float16Module`` casts every unmarked float buffer, and mcore's ``TopKRouter`` only
-        # restores the aux-loss-free bias to fp32 lazily -- from ``forward`` and from
-        # ``_save_to_state_dict``. The draft stack never runs in the training forward, and the
-        # bridge copies ``param.data`` directly instead of going through the state-dict hooks, so
-        # without this marker the checkpoint's fp32 ``mtp.*.ffn.gate.bias`` would round-trip
-        # through bf16. The main layers escape it only because their routers do run.
+        # Mark the draft router bias to stay fp32: Float16Module would cast it, and the draft
+        # stack never runs the forward/state-dict hooks that lazily restore fp32.
         for layer in layers:
             expert_bias = getattr(getattr(layer.mlp, 'router', None), 'expert_bias', None)
             if expert_bias is not None:
                 mark_keep_in_fp32(expert_bias)
-        # DSpark embeds its draft seed with the base input embedding. On a PP>1 last
-        # stage with untied embeddings the base model has no ``embedding`` here, so
-        # build a dedicated replicated DSpark embedding; the bridge loads it from
-        # ``model.embed_tokens.weight`` (same source as the first-stage embedding).
+        # On a PP>1 last stage with untied embeddings, build a dedicated replicated DSpark
+        # embedding; the bridge loads it from model.embed_tokens.weight.
         if not hasattr(language_model, 'embedding'):
             language_model.dspark_word_embeddings = VocabParallelEmbedding(
                 language_model.vocab_size,
@@ -1301,15 +1155,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
                 config=language_model.config,
                 tp_group=language_model.pg_collection.tp,
             )
-        # Nothing here runs in the training forward, so none of these parameters can ever receive a
-        # gradient -- and leaving them trainable does more than waste the optimizer state and the
-        # gradient buffers. Adam's weight decay is decoupled from the gradient, so a parameter whose
-        # gradient stays zero is still multiplied by ``1 - lr * wd`` on every step with nothing to
-        # balance it, and the ``mtp.*`` weights loaded from the checkpoint would decay away over a
-        # long run (bf16 rounding only hides this until the drift crosses one ulp of the parameter;
-        # the fp32 main weights shrink from the first step). Freezing keeps them out of the optimizer
-        # altogether. The bridge reads and writes ``param.data`` directly, so the checkpoint still
-        # round-trips the draft stack unchanged -- which is the whole reason it is built here.
+        # Freeze the draft stack: it never receives gradients, and decoupled weight decay would
+        # otherwise shrink the loaded mtp.* weights every step. The bridge reads/writes param.data directly.
         for module in (language_model.dspark, getattr(language_model, 'dspark_word_embeddings', None)):
             if module is not None:
                 for param in module.parameters():
@@ -1317,27 +1164,14 @@ class DeepseekV41Loader(DeepseekV4Loader):
 
 
 class DeepseekV41Bridge(DeepseekV4Bridge):
-    """Weight bridge for the ``HybridModel`` backbone.
+    """Weight bridge for the ``HybridModel`` backbone: HF layer ``i`` fans out onto hybrid
+    layers ``2*i`` (attention half + ``hc_attn_*``) and ``2*i+1`` (MLP half + ``hc_ffn_*``).
 
-    An HF layer owns both attention and MLP; on ``HybridModel`` it is split in two (see
-    :func:`derive_hybrid_layer_config`), so this bridge fans a single HF layer ``i`` out onto
-    two hybrid layers:
+    With hyper-connections each hybrid layer is a wrapper whose payload lives under
+    ``inner_layer`` and which owns a single ``hyper_connection`` module.
 
-    * hybrid layer ``2*i`` -- attention half: MLA / CSA2 state + ``attn_norm`` (+ Engram when
-      ``i in engram_layer_ids``) + the ``hc_attn_*`` hyper-connection channel.
-    * hybrid layer ``2*i + 1`` -- MLP half: MoE / dense state + ``ffn_norm`` + the ``hc_ffn_*``
-      hyper-connection channel.
-
-    When ``enable_hyper_connections`` is set each hybrid layer is wrapped in a
-    ``HyperConnectionHybridLayer`` whose real payload lives under ``inner_layer`` and which owns
-    a *single* ``hyper_connection`` module, so the HF ``hc_{attn,ffn}_*`` keys split across the
-    two wrappers.
-
-    ``self.config`` is seen in two layer spaces depending on direction: on load it is the
-    original HF-space config (``num_layers == N``, no ``hybrid_layer_pattern``); on export it is
-    the doubled hybrid megatron config used to build the model (``num_layers == 2 * N``,
-    ``hybrid_layer_pattern`` populated). :meth:`_convert` normalizes this so it always iterates
-    the decoder's ``2 * N`` hybrid layers.
+    ``self.config`` is HF-space on load (``num_layers == N``) and doubled hybrid space on
+    export (``num_layers == 2*N``); :meth:`_convert` normalizes to the decoder's ``2*N`` layers.
     """
 
     _ENGRAM_LOAD_CHUNK_ROWS = 65536
@@ -1390,17 +1224,10 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
 
     @staticmethod
     def _num_hybrid_layers(config) -> int:
-        """Decoder layer count in the doubled hybrid space, regardless of which layer space
-        ``config`` is currently in.
-
-        The two conversion entrypoints hand :meth:`_convert` a config in *different* spaces:
-        load (``to_mcore=True``) passes the original HF-space config (``num_layers == N``, no
-        ``hybrid_layer_pattern``) whose built decoder holds ``2 * N`` layers; export
-        (``to_mcore=False``) passes the doubled hybrid megatron config used to build the model
-        (``num_layers == 2 * N`` with ``hybrid_layer_pattern`` populated). Discriminating by the
-        pattern makes both directions iterate exactly the decoder's layer count -- using the raw
-        ``2 * num_layers`` on export would over-count and dereference ``None`` layers past the
-        decoder end (see PP-availability window in :meth:`_convert`)."""
+        """Decoder layer count in the doubled hybrid space, regardless of the config's space:
+        load passes the HF-space config (``num_layers == N``), export the doubled hybrid config
+        (``num_layers == 2*N``). Discriminating by the pattern makes both directions iterate
+        exactly the decoder's layer count."""
         if getattr(config, 'hybrid_layer_pattern', None):
             return config.num_layers
         return 2 * config.num_layers
@@ -1411,9 +1238,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return (engram.layer_number - 1) // 2
 
     def _set_word_embeddings(self, mg_model, hf_state_dict, to_mcore):
-        # The base ``MultimodalGPTBridge`` resolves the language model with a raw
-        # ``getattr(mg_model, 'language_model')``; route it through :meth:`_lm` so both the
-        # multimodal wrapper and a bare backbone resolve correctly.
+        # Route language-model resolution through _lm so both the multimodal wrapper and a bare
+        # backbone resolve correctly.
         self._set_state_dict(
             self._lm(mg_model), 'embedding.word_embeddings.weight', hf_state_dict, self.hf_embed_key, to_mcore)
 
@@ -1421,18 +1247,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         result = super()._convert_pre_process(mg_model, hf_state_dict, hf_prefix, to_mcore)
         if self.config.language_model_only:
             return result
-        # Runs the vision/aligner + image_* block unconditionally instead of branching on *this*
-        # rank's ``mg_model.visual``. On export every pipeline stage runs ``_convert`` ->
-        # ``_convert_pre_process``, and this path issues the *same* pp-group collective sequence on
-        # all ranks: word-embeddings (routed through ``_lm`` by :meth:`_set_word_embeddings`), then
-        # the config-guarded vision/aligner block and the image_* markers, all driven via
-        # ``_set_module``/``_set_state_dict`` which stay in lockstep even where the submodule is
-        # ``None`` (see ``_set_module``'s ``src_rank`` all-reduce / ``_set_state_dict``'s ``state``
-        # all-reduce). A per-rank ``visual is not None`` guard would skip that whole block on
-        # non-first stages (where the wrapper built ``visual=None``), desynchronizing the
-        # collectives so the last stage's later per-layer ``has_model`` all-reduce reads a stale
-        # value -> ``next(mg_models)`` -> ``StopIteration``. On load only the first stage reaches
-        # this method (see ``_convert``'s ``is_pp_first_stage`` guard).
+        # Runs the vision/aligner and image_* block unconditionally instead of branching on this
+        # rank's ``mg_model.visual``: every PP stage must issue the same pp-group collective sequence.
         target = hf_state_dict if to_mcore else result
         for name in ('image_start', 'image_end', 'image_newline'):
             self._set_state_dict(mg_model, f'visual.{name}', target, f'model.{name}', to_mcore)
@@ -1459,10 +1275,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return self._add_prefix(hf_state_dict, hf_prefix)
 
     def _set_final_layernorm(self, lm_model, hf_state_dict, to_mcore):
-        # HybridStack names its trailing norm ``final_norm`` (vs the GPT block's
-        # ``final_layernorm``). Like the GPT V4.1 bridge, single-pass mHC has no learned
-        # ``hc_head_*`` output head (only built when ``not mhc_single_pass``), so nothing else
-        # is mapped here.
+        # HybridStack names the trailing norm final_norm; single-pass mHC has no learned
+        # hc_head_* output head, so nothing else is mapped here.
         self._set_state_dict(lm_model, 'decoder.final_norm.weight', hf_state_dict, self.hf_final_layernorm_key,
                              to_mcore)
 
@@ -1477,9 +1291,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         self._set_state_dict(hyper_connection, 'bias', hf_state_dict, f'hc_{hf_key}_base', to_mcore)
         has_hyper_connection = hyper_connection is not None
         has_hyper_connection = self._reduce_tensor_pp_group(has_hyper_connection, to_mcore)
-        # ``alpha_*`` bypass ``_set_state_dict``, so mirror the peft guard the GPT
-        # ``_set_hyper_connection`` applies -- these are frozen base weights and must stay out of
-        # ``adapter_model.safetensors``.
+        # alpha_* bypass _set_state_dict: mirror the GPT peft guard so these frozen base
+        # weights stay out of adapter_model.safetensors.
         if has_hyper_connection and not self._peft_format:
             if to_mcore:
                 alpha = hf_state_dict[f'hc_{hf_key}_scale'].load()
@@ -1522,15 +1335,10 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return self._add_prefix(local_state, layer_prefix)
 
     def _convert_additional_layers(self, mg_model, hf_state_dict, hf_prefix, to_mcore, is_pp_last_stage):
-        """Map the DSpark (``mtp.*``) draft stack.
-
-        The draft layers are plain experimental-attention ``TransformerLayer`` instances --
-        backbone-agnostic -- so :meth:`_convert_dspark_stack` owns the mapping and this method
-        only locates the stack. It is attached to the text backbone (no ``language_model`` wrapper on
-        a bare model, so use :meth:`_lm`) and only
-        on the final pipeline stage. During export non-last stages use an empty structural proxy so
-        every PP rank executes the same collective sequence. MTP (``mtp_num_layers``) is skipped in
-        :meth:`_convert` and does not apply to V4.1."""
+        """Map the DSpark (``mtp.*``) draft stack: :meth:`_convert_dspark_stack` owns the mapping;
+        this method only locates the stack (via :meth:`_lm`, final pipeline stage only). During
+        export non-last stages use an empty structural proxy so every PP rank runs the same
+        collective sequence."""
         if not self.config.dspark_num_layers or (to_mcore and not is_pp_last_stage):
             return
         language_model = self._lm(mg_model)
@@ -1566,11 +1374,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
             hf_state_dict = self._convert_hf_state_dict(hf_state_dict, to_mcore)
             yield from list(self._add_prefix(hf_state_dict, hf_prefix).items())
             hf_state_dict = {}
-        # Total hybrid (attention + MLP) layer count in the doubled space; ``_num_hybrid_layers``
-        # normalizes the two layer spaces ``self.config`` may be in (see its docstring) so both
-        # load and export iterate exactly the decoder's layer count. HybridStack layer_number
-        # spans this same space (i + 1 + pp_offset), matching this loop's hybrid index so the
-        # PP-availability window below stays correct.
+        # Iterate the doubled hybrid layer count via _num_hybrid_layers (normalizes both config
+        # spaces); HybridStack layer_number spans the same space, keeping the PP window correct.
         num_hybrid_layers = self._num_hybrid_layers(self.config)
         layer_idx = 0
         disable_tqdm = self._disable_tqdm or not is_master()
@@ -1707,9 +1512,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
                 engram.key_norm.weight))
         elif not self._peft_format:
             if getattr(self, '_skip_unsupported_export', False):
-                # On-policy RL weight sync: Engram tables are frozen and already resident in the
-                # rollout engine from the base checkpoint, so skip re-exporting them (a full 183 GiB
-                # resync per step is infeasible) instead of raising.
+                # RL weight sync: Engram tables are frozen and already resident in the rollout
+                # engine; skip re-exporting them instead of raising.
                 return
             if engram is None:
                 return
@@ -1780,10 +1584,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         """Map the DSpark draft layers + endpoints between HF ``mtp.*`` keys and the megatron
         stack. Backbone-agnostic (the draft layers are plain ``TransformerLayer`` instances); the
         caller locates ``dspark`` and guards the pipeline stage."""
-        # On a PP>1 last stage with untied embeddings, DSpark owns a dedicated input
-        # embedding (see build_model). Load it from the same HF source as the base
-        # first-stage embedding. On export the first stage already emits this tensor,
-        # so the redundant DSpark copy is not written back.
+        # Load the dedicated DSpark embedding from the same HF source as the base embedding;
+        # on export the first stage already emits it, so skip the redundant copy.
         if to_mcore and getattr(language_model, 'dspark_word_embeddings', None) is not None:
             self._load_dspark_word_embeddings(language_model.dspark_word_embeddings, hf_state_dict)
             yield

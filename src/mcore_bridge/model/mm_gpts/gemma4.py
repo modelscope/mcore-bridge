@@ -65,6 +65,9 @@ class Gemma4Vit(HuggingFaceVit):
     }
     _vision_tower = ['vision_tower', 'audio_tower']
     _aligner = ['embed_vision', 'embed_audio']
+    media_input_keys = ('pixel_values', 'pixel_values_videos', 'input_features', 'input_features_mask')
+    # get_inputs_embeds scales the word embeddings by embed_scale and returns llm_input_ids.
+    text_only_embedding_is_identity = False
 
     def prepare_model(self, hf_config: PretrainedConfig):
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model, Gemma4MultimodalEmbedder
@@ -306,10 +309,8 @@ class Gemma4SelfAttention(SelfAttention):
                 packed_seq_params=packed_seq_params,
             )
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
+            # reshape to unpacked output shape: (t, np, hn) -> (t, b=1, h=np*hn);
+            # t = sum(sq_i), batch is a dummy dimension in the packed case
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
         nvtx_range_pop(suffix='core_attention')
         return core_attn_out
@@ -563,7 +564,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
         return hf_state_dict
 
     def _set_word_embeddings(self, mg_model, hf_state_dict, to_mcore):
-        lm_model = getattr(mg_model, 'language_model') if self.is_multimodal else mg_model
+        lm_model = mg_model.language_model if self.is_multimodal else mg_model
         self._set_state_dict(lm_model, 'embedding.word_embeddings.weight', hf_state_dict, self.hf_embed_key, to_mcore)
         if self.hidden_size_per_layer_input:
             for key in ['embed_tokens_per_layer', 'per_layer_model_projection', 'per_layer_projection_norm']:

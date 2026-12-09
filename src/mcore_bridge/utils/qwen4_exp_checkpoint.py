@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Validate Qwen4-Exp PLE assets and complete HF text-training checkpoints."""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 from __future__ import annotations
 
 import hashlib
@@ -29,8 +29,7 @@ def validate_ple_checkpoint(
 ) -> dict[str, dict[str, Any]]:
     """Check PLE assets without materializing the large embedding tables.
 
-    Hashes cover the small lookup buffers, not the table contents. Full checkpoint
-    file hashes belong to the experiment's source manifest.
+    Hashes cover only the small lookup buffers, not the table contents.
     """
     model_dir = Path(path)
     index_path = model_dir / 'model.safetensors.index.json'
@@ -53,17 +52,17 @@ def validate_ple_checkpoint(
 
         def tensor_handle(key: str):
             if key not in weight_map:
-                raise ValueError(f"Missing required PLE checkpoint tensor: {key}")
+                raise ValueError(f'Missing required PLE checkpoint tensor: {key}')
             filename = weight_map[key]
             if filename not in files:
                 files[filename] = stack.enter_context(safe_open(model_dir / filename, framework='pt', device='cpu'))
             handle = files[filename]
             if key not in handle.keys():
-                raise ValueError(f"PLE checkpoint index points to an absent tensor: {key}")
+                raise ValueError(f'PLE checkpoint index points to an absent tensor: {key}')
             return handle
 
         for layer_id in config.ple_layer_ids:
-            prefix = f"{layers_prefix}.{layer_id - 1}.ple.ple_embedding."
+            prefix = f'{layers_prefix}.{layer_id - 1}.ple.ple_embedding.'
             buffers = {}
             for name, length in (
                 ('layer_multipliers', config.ngram_size),
@@ -74,7 +73,7 @@ def validate_ple_checkpoint(
                 handle = tensor_handle(key)
                 metadata = handle.get_slice(key)
                 if metadata.get_shape() != [length] or metadata.get_dtype() != 'I64':
-                    raise ValueError(f"Invalid PLE hash-buffer shape or dtype: {key}")
+                    raise ValueError(f'Invalid PLE hash-buffer shape or dtype: {key}')
                 buffer = handle.get_tensor(key)
                 buffers[name] = buffer
                 manifest[key] = {
@@ -86,12 +85,12 @@ def validate_ple_checkpoint(
             offsets = buffers['ngram_heads_offsets']
             expected_offsets = torch.cat((sizes.new_zeros(1), sizes.cumsum(0)[:-1]))
             if not bool(torch.all(sizes > 0)) or not torch.equal(offsets, expected_offsets):
-                raise ValueError(f"Invalid PLE hash-table sizes or offsets: {prefix}")
+                raise ValueError(f'Invalid PLE hash-table sizes or offsets: {prefix}')
             total = ((int(sizes.sum()) + divisor - 1) // divisor) * divisor
             shard_size = (total + parts - 1) // parts
             shard_dtypes = set()
             for part in range(parts):
-                key = f"{prefix}ngram_embedding.shard_{part}.weight"
+                key = f'{prefix}ngram_embedding.shard_{part}.weight'
                 metadata = tensor_handle(key).get_slice(key)
                 expected_shape = [
                     max(0, min(shard_size, total - part * shard_size)),
@@ -100,22 +99,22 @@ def validate_ple_checkpoint(
                 shape = metadata.get_shape()
                 dtype = metadata.get_dtype()
                 if shape != expected_shape:
-                    raise ValueError(f"Invalid PLE shard shape for {key}: expected {expected_shape}, got {shape}")
+                    raise ValueError(f'Invalid PLE shard shape for {key}: expected {expected_shape}, got {shape}')
                 if dtype not in ('BF16', 'F16', 'F32', 'F8_E4M3'):
-                    raise ValueError(f"Unsupported PLE shard dtype for {key}: {dtype}")
+                    raise ValueError(f'Unsupported PLE shard dtype for {key}: {dtype}')
                 shard_dtypes.add(dtype)
                 manifest[key] = {'shape': shape, 'dtype': dtype}
             if len(shard_dtypes) != 1:
-                raise ValueError(f"Mixed PLE shard dtypes: {prefix}")
-            scale_key = f"{prefix}ngram_embedding.weight_scale"
+                raise ValueError(f'Mixed PLE shard dtypes: {prefix}')
+            scale_key = f'{prefix}ngram_embedding.weight_scale'
             if 'F8_E4M3' in shard_dtypes or scale_key in weight_map:
                 handle = tensor_handle(scale_key)
                 metadata = handle.get_slice(scale_key)
                 if metadata.get_shape() not in ([], [1]):
-                    raise ValueError(f"PLE weight scale must be scalar: {scale_key}")
+                    raise ValueError(f'PLE weight scale must be scalar: {scale_key}')
                 scale = handle.get_tensor(scale_key).float()
                 if not bool(torch.all(torch.isfinite(scale) & (scale > 0))):
-                    raise ValueError(f"PLE weight scale must be finite and positive: {scale_key}")
+                    raise ValueError(f'PLE weight scale must be finite and positive: {scale_key}')
                 manifest[scale_key] = {
                     'shape': metadata.get_shape(),
                     'dtype': metadata.get_dtype(),
@@ -127,7 +126,7 @@ def validate_ple_checkpoint(
             ple = getattr(layer, 'ple', None)
             if ple is None or not hasattr(layer, 'layer_number'):
                 continue
-            prefix = f"{layers_prefix}.{layer.layer_number - 1}.ple.ple_embedding."
+            prefix = f'{layers_prefix}.{layer.layer_number - 1}.ple.ple_embedding.'
             for name in (
                     'layer_multipliers',
                     'ngram_heads_offsets',
@@ -136,7 +135,7 @@ def validate_ple_checkpoint(
                 buffer = getattr(ple.ple_embedding, name).detach().cpu().contiguous()
                 fingerprint = hashlib.sha256(buffer.numpy().tobytes()).hexdigest()
                 if fingerprint != manifest[prefix + name]['sha256']:
-                    raise ValueError(f"PLE hash buffer disagrees with the model configuration: {prefix}{name}")
+                    raise ValueError(f'PLE hash buffer disagrees with the model configuration: {prefix}{name}')
     return manifest
 
 
@@ -146,10 +145,8 @@ def qwen4_exp_export_config(hf_config: Any, *, mtp_enabled: bool) -> Any:
     text_config = getattr(exported, 'text_config', exported)
     layer_types = getattr(text_config, 'layer_types', None)
     if layer_types is not None:
-        # Newer Transformers normalizes this checkpoint spelling to QSA at
-        # load time. Preserve the original portable spelling when exporting:
-        # the pinned SGLang Qwen4-Exp loader selects its QSA implementation
-        # through "full_attention", not "qwen_sparse_attention".
+        # Keep the portable spelling: the pinned SGLang loader selects QSA via
+        # "full_attention", not the normalized "qwen_sparse_attention".
         text_config.layer_types = [
             'full_attention' if kind == 'qwen_sparse_attention' else kind for kind in layer_types
         ]
@@ -175,35 +172,34 @@ def _checkpoint_inventory(directory: Path, ) -> tuple[dict[str, str], dict[str, 
     index = None
     if index_path.is_file():
         if not index_path.resolve().is_relative_to(directory.resolve()):
-            raise ValueError(f"Checkpoint index escapes its directory: {index_path}")
+            raise ValueError(f'Checkpoint index escapes its directory: {index_path}')
         with index_path.open() as stream:
             index = json.load(stream)
         if not isinstance(index.get('weight_map'), dict):
-            raise ValueError(f"Invalid safetensors weight_map: {index_path}")
+            raise ValueError(f'Invalid safetensors weight_map: {index_path}')
         for filename in index['weight_map'].values():
             if (not isinstance(filename, str) or Path(filename).is_absolute() or '..' in Path(filename).parts
                     or Path(filename).suffix != '.safetensors'):
-                raise ValueError(f"Invalid checkpoint shard path: {filename!r}")
+                raise ValueError(f'Invalid checkpoint shard path: {filename!r}')
     filenames = {path.name for path in directory.glob('*.safetensors')}
     if index is not None:
         filenames.update(index['weight_map'].values())
     if not filenames:
-        raise ValueError(f"No safetensors weight files in {directory}")
+        raise ValueError(f'No safetensors weight files in {directory}')
     weight_map = {}
     tensors = {}
     for filename in sorted(filenames):
         path = directory / filename
         if not path.resolve().is_relative_to(directory.resolve()):
-            raise ValueError(f"Checkpoint shard escapes its directory: {path}")
-        # safe_open validates the file format before offsets are used for the
-        # same byte-accounting convention as MegatronEngine's index rebuild.
+            raise ValueError(f'Checkpoint shard escapes its directory: {path}')
+        # safe_open validates the file format before offsets are read.
         with safe_open(path, framework='pt', device='cpu') as handle:
             with path.open('rb') as stream:
                 header_size = struct.unpack('<Q', stream.read(8))[0]
                 header = json.loads(stream.read(header_size))
             for key in handle.keys():
                 if key in weight_map:
-                    raise ValueError(f"Duplicate checkpoint tensor {key} in {directory}")
+                    raise ValueError(f'Duplicate checkpoint tensor {key} in {directory}')
                 begin, end = header[key]['data_offsets']
                 weight_map[key] = filename
                 tensors[key] = {
@@ -212,7 +208,7 @@ def _checkpoint_inventory(directory: Path, ) -> tuple[dict[str, str], dict[str, 
                     'nbytes': end - begin,
                 }
     if index is not None and index['weight_map'] != weight_map:
-        raise ValueError(f"Safetensors index disagrees with actual tensor files in {directory}")
+        raise ValueError(f'Safetensors index disagrees with actual tensor files in {directory}')
     return weight_map, tensors, {} if index is None else index.get('metadata', {})
 
 
@@ -227,12 +223,11 @@ def restore_qwen4_exp_fixed_assets(
 ) -> dict[str, Any]:
     """Validate an HF export and restore only missing ``model.visual.*`` tensors.
 
-    Call on the saving rank after the bridge finished writing all tensor shards.
-    Callers own distributed error propagation and config/tokenizer preservation.
-    Each bucket is bounded by ``max_shard_size_bytes``; an indivisible larger
-    tensor gets its own shard. Existing tensors are never copied over. With MTP
-    disabled, only top-level ``mtp.*`` keys are allowed to be omitted; callers
-    may narrow that whitelist by providing exact ``omitted_mtp_keys``.
+    Call on the saving rank after all shards are written; callers own error
+    propagation and config/tokenizer preservation. Shards are bounded by
+    ``max_shard_size_bytes`` (a larger indivisible tensor gets its own shard);
+    existing tensors are never overwritten. With MTP disabled only top-level
+    ``mtp.*`` keys may be omitted, narrowable via exact ``omitted_mtp_keys``.
     """
     source = Path(source_path).resolve()
     output = Path(output_path).resolve()
@@ -257,15 +252,14 @@ def restore_qwen4_exp_fixed_assets(
     if any(not key.startswith(_MTP_PREFIXES) for key in omitted_mtp_keys):
         raise ValueError('The omission whitelist accepts exact MTP tensor keys only.')
     if omitted_mtp_keys - source_keys:
-        raise ValueError(f"Omitted MTP keys are absent from the source: {sorted(omitted_mtp_keys - source_keys)}")
+        raise ValueError(f'Omitted MTP keys are absent from the source: {sorted(omitted_mtp_keys - source_keys)}')
     if omitted_mtp_keys & output_keys:
         raise ValueError('The output contains MTP tensors explicitly declared omitted.')
     unknown = output_keys - source_keys
     if unknown:
-        raise ValueError(f"Export contains unknown checkpoint tensors: {sorted(unknown)}")
-    # The bridge exports dequantized PLE tables in the parameter dtype.
-    # Their original FP8 scale must disappear, but only after every source
-    # shard has been exported with the same shape in the new representation.
+        raise ValueError(f'Export contains unknown checkpoint tensors: {sorted(unknown)}')
+    # Dequantized PLE tables lose their FP8 scale, but only after every source
+    # shard is exported with the same shape in the new representation.
     ple_groups: dict[str, dict[int, str]] = {}
     for key in source_keys:
         match = re.fullmatch(
@@ -287,10 +281,10 @@ def restore_qwen4_exp_fixed_assets(
                 or set(shards) != set(range(len(shards)))
                 or any(source_tensors[key]['dtype'] != 'F8_E4M3'
                        or output_tensors[key]['shape'] != source_tensors[key]['shape'] for key in shards.values())):
-            raise ValueError(f"Incomplete or invalid floating-point PLE conversion: {prefix}")
-        scale_key = f"{prefix}.weight_scale"
+            raise ValueError(f'Incomplete or invalid floating-point PLE conversion: {prefix}')
+        scale_key = f'{prefix}.weight_scale'
         if scale_key not in source_keys or scale_key in output_keys:
-            raise ValueError(f"Floating-point PLE conversion requires removing the source scale: {scale_key}")
+            raise ValueError(f'Floating-point PLE conversion requires removing the source scale: {scale_key}')
         converted_ple_keys.update(shards.values())
         omitted_ple_scales.add(scale_key)
     vision_keys = {key for key in source_keys if key.startswith(_VISION_PREFIX)}
@@ -298,12 +292,12 @@ def restore_qwen4_exp_fixed_assets(
     copy_keys = missing & vision_keys if language_model_only else set()
     missing_required = missing - copy_keys
     if missing_required:
-        raise ValueError(f"Export is missing required non-restorable tensors: {sorted(missing_required)}")
+        raise ValueError(f'Export is missing required non-restorable tensors: {sorted(missing_required)}')
     for key in output_keys:
         if output_tensors[key]['shape'] != source_tensors[key]['shape']:
-            raise ValueError(f"Export tensor shape differs from source: {key}")
+            raise ValueError(f'Export tensor shape differs from source: {key}')
         if (output_tensors[key]['dtype'] != source_tensors[key]['dtype'] and key not in converted_ple_keys):
-            raise ValueError(f"Export tensor dtype differs from source: {key}: "
+            raise ValueError(f'Export tensor dtype differs from source: {key}: '
                              f"{source_tensors[key]['dtype']} -> {output_tensors[key]['dtype']}")
     if language_model_only and not vision_keys:
         raise ValueError('The source contains no recognized model.visual.* fixed assets.')
@@ -318,10 +312,10 @@ def restore_qwen4_exp_fixed_assets(
         nonlocal bucket_size, next_shard
         if not bucket:
             return
-        filename = f"model-fixed-visual-{next_shard:05d}.safetensors"
+        filename = f'model-fixed-visual-{next_shard:05d}.safetensors'
         while (output / filename).exists():
             next_shard += 1
-            filename = f"model-fixed-visual-{next_shard:05d}.safetensors"
+            filename = f'model-fixed-visual-{next_shard:05d}.safetensors'
         with tempfile.NamedTemporaryFile(
                 dir=output, prefix='.fixed-visual-', suffix='.pending', delete=False) as stream:
             temporary_path = Path(stream.name)
@@ -358,10 +352,10 @@ def restore_qwen4_exp_fixed_assets(
         # when extra files are added. The trained tensor bytes remain unchanged.
         if ('model.safetensors' in output_map.values() and len(set(output_map.values())) > 1):
             shard_number = 1
-            filename = f"model-exported-{shard_number:05d}.safetensors"
+            filename = f'model-exported-{shard_number:05d}.safetensors'
             while (output / filename).exists():
                 shard_number += 1
-                filename = f"model-exported-{shard_number:05d}.safetensors"
+                filename = f'model-exported-{shard_number:05d}.safetensors'
             os.replace(output / 'model.safetensors', output / filename)
             cleanup.callback(os.replace, output / filename, output / 'model.safetensors')
             output_map = {key: filename if value == 'model.safetensors' else value for key, value in output_map.items()}

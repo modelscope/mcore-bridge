@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-# code borrowed from modelscope/ms-swift
 import inspect
 import torch
 from megatron.core import mpu, tensor_parallel
@@ -12,9 +11,8 @@ from typing import Optional
 
 from .logger import get_logger
 
-# Megatron dev (0.20+) refactored `roll_tensor` to take a LIST of tensors and return a list of rolled
-# tensors; releases take a single tensor and return `(rolled, rolled.sum())`. mcore-bridge's callers
-# (gpt_model / mtp_layer) use the single-tensor form, so detect the installed signature once.
+# Megatron dev (0.20+) roll_tensor takes/returns lists; releases take one tensor and return
+# (rolled, rolled.sum()). Detect the installed signature once.
 _ROLL_TAKES_LIST = 'tensors' in inspect.signature(mcore_roll_tensor).parameters
 
 logger = get_logger()
@@ -29,9 +27,8 @@ def split_cp_inputs(inputs: torch.Tensor,
     cp_size = mpu.get_context_parallel_world_size()
     cp_rank = mpu.get_context_parallel_rank()
     if cp_partition_mode == 'contiguous':
-        # Rank r owns the contiguous block [r * local_rows, (r + 1) * local_rows) of the
-        # flattened packed sequence. This must match the DSv4 THD CP forward, which assumes
-        # each rank holds a single contiguous slice (global_start = cp_rank * local_rows).
+        # Rank r owns contiguous block [r*local_rows, (r+1)*local_rows); must match the
+        # DSv4 THD CP forward, which assumes a single contiguous slice per rank.
         total_rows = inputs.shape[dim]
         assert total_rows % cp_size == 0, (
             f'Contiguous CP slicing requires dim size={total_rows} to be divisible by cp_size={cp_size}.')
@@ -61,17 +58,10 @@ def split_cp_inputs(inputs: torch.Tensor,
 def get_num_samples(packed_seq_params) -> int:
     """Number of real (unpadded) samples packed into a THD micro-batch.
 
-    ``cu_seqlens_q.numel() - 1`` is *not* this number: the data pipeline pads the packed
-    sequence (see swift ``get_padding_to``) and the padding tokens carry ``position_ids == 0``,
-    so the padded tail opens extra segments (one per token when cp_size == 1, one per
-    ``2 * cp_size`` tokens otherwise). Using the segment count would inflate the
-    ``[num_samples, max_seqlen_q, h]`` buffers built by the GDN/PLE THD paths by up to
-    ``padding_to - 1`` extra rows.
-
-    ``num_samples``/``seq_lens`` are attached to ``PackedSeqParams`` by the data pipeline;
-    they are not mcore dataclass fields. Fall back to the segment count only when neither is
-    available, i.e. for callers that build ``PackedSeqParams`` directly (the convert-precision
-    check and the README example), which run tiny batches.
+    The segment count (``cu_seqlens_q.numel() - 1``) is NOT this number: padding tokens carry
+    ``position_ids == 0`` and open extra segments. ``num_samples``/``seq_lens`` are attached by
+    the data pipeline (not mcore fields); fall back to the segment count only when neither is
+    available (callers building ``PackedSeqParams`` directly, tiny batches).
     """
     num_samples = getattr(packed_seq_params, 'num_samples', None)
     if num_samples is not None:
@@ -99,14 +89,9 @@ def reconstruct_tensor_cp(tensor, packed_seq_params, dim: int, cp_partition_mode
         torch.Tensor: Full-sequence tensor with the same shape as ``tensor``
         except the size at ``dim`` is multiplied by ``cp_size``.
 
-    Gradient: only the local shard keeps its autograd graph; the slices gathered
-    from other ranks are constants. That is correct when the tensor needs no
-    grad, or when every rank computes the same full-sequence loss from the
-    result (each rank then owns the gradient of its own shard). It drops
-    gradient when the consumer mixes tokens across shards and splits its output
-    back to the local shard; use a differentiable gather there
-    (``gather_from_sequence_parallel_region(..., tensor_parallel_output_grad=True,
-    group=cp_group)``), as PLE does.
+    Gradient: only the local shard keeps its autograd graph. Correct for no-grad tensors or a
+    full-sequence loss computed identically on every rank; consumers that mix tokens across
+    shards and re-split must use a differentiable gather instead (as PLE does).
     """
 
     cp_size = mpu.get_context_parallel_world_size()
