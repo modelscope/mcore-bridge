@@ -124,7 +124,7 @@ def test_variable_packed_length_pool_bounded():
         torch.cuda.synchronize()
     assert len(rt._pool) == num_layers, f'Expected pool size {num_layers}, got {len(rt._pool)}'
     max_buf_bytes = max(b.numel() for _, b in rt._pool)
-    assert max_buf_bytes == 5120 * 1 * H * 2
+    assert max_buf_bytes == rt._quantize_capacity(5120 * 1 * H * 2)
     print(f'[Variable packed length pool] 10 distinct lengths -> pool_count={len(rt._pool)} '
           f'(exact), max_buf={max_buf_bytes / 1e6:.2f}MB')
 
