@@ -670,6 +670,32 @@ def prepare_mtp_loss_mask(labels: Optional[torch.Tensor], loss_mask: Optional[to
     return loss_mask & valid
 
 
+def _call_roll_tensor(
+    tensor: torch.Tensor,
+    *,
+    shifts: int = -1,
+    dims: int = -1,
+    cp_group=None,
+    packed_seq_params=None,
+    return_sum: Optional[bool] = None,
+    cp_layout: Optional[str] = None,
+):
+    """Call upstream ``roll_tensor`` forwarding 0.20+ kwargs only when supported.
+
+    Megatron 0.18/0.19 ``roll_tensor`` only accepts
+    ``(tensor, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None)``,
+    whereas 0.20+ added ``return_sum`` and ``cp_layout``.
+    """
+    roll_fn = _mtp_mod.roll_tensor
+    params = _params(roll_fn)
+    kwargs = {'shifts': shifts, 'dims': dims, 'cp_group': cp_group, 'packed_seq_params': packed_seq_params}
+    if return_sum is not None and 'return_sum' in params:
+        kwargs['return_sum'] = return_sum
+    if cp_layout is not None and 'cp_layout' in params:
+        kwargs['cp_layout'] = cp_layout
+    return roll_fn(tensor, **kwargs)
+
+
 def _process_mtp_loss_chunked(
     hidden_states: torch.Tensor,
     labels: Optional[torch.Tensor],
@@ -687,11 +713,14 @@ def _process_mtp_loss_chunked(
     mtp_input_mask=None,
     metric_avg_group=None,
     main_hidden_states=None,
+    runtime_gather_output: Optional[bool] = False,
 ) -> torch.Tensor:
     from megatron.core import parallel_state
-    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper, roll_tensor
 
     from .modules.chunked_lm_head_ce import chunked_lm_head_cross_entropy
+
+    MTPLossAutoScaler = _mtp_mod.MTPLossAutoScaler
+    MTPLossLoggingHelper = _mtp_mod.MTPLossLoggingHelper
 
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
@@ -700,7 +729,7 @@ def _process_mtp_loss_chunked(
     if labels is None:
         if input_ids is None:
             return hidden_states
-        labels, _ = roll_tensor(
+        labels, _ = _call_roll_tensor(
             input_ids,
             shifts=-1,
             dims=-1,
@@ -721,7 +750,7 @@ def _process_mtp_loss_chunked(
     if loss_mask is None:
         loss_mask = torch.ones_like(mtp_labels)
     if derived_labels_from_input_ids:
-        loss_mask, _ = roll_tensor(
+        loss_mask, _ = _call_roll_tensor(
             loss_mask,
             shifts=-1,
             dims=-1,
@@ -736,11 +765,11 @@ def _process_mtp_loss_chunked(
     if mtp_input_mask is not None:
         mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
 
+    roll_contiguous_fn = getattr(_mtp_mod, 'roll_contiguous_fields', None)
     for mtp_layer_number in range(config.mtp_num_layers):
-        if getattr(config, 'attention_cp_layout', 'zigzag') == 'contiguous':
-            from megatron.core.transformer.multi_token_prediction import roll_contiguous_fields
-            mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields((mtp_labels, loss_mask, mtp_input_mask),
-                                                                           cp_group, packed_seq_params)
+        if getattr(config, 'attention_cp_layout', 'zigzag') == 'contiguous' and roll_contiguous_fn is not None:
+            mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fn((mtp_labels, loss_mask, mtp_input_mask),
+                                                                       cp_group, packed_seq_params)
             layer_loss_mask = loss_mask
             if mtp_input_mask is not None:
                 cumulative_mtp_input_mask = (
@@ -749,7 +778,7 @@ def _process_mtp_loss_chunked(
                 layer_loss_mask = loss_mask * cumulative_mtp_input_mask
             num_tokens = layer_loss_mask.sum()
         else:
-            mtp_labels, _ = roll_tensor(
+            mtp_labels, _ = _call_roll_tensor(
                 mtp_labels,
                 shifts=-1,
                 dims=-1,
@@ -759,7 +788,7 @@ def _process_mtp_loss_chunked(
             )
             if mtp_input_mask is not None:
                 mask_metadata = torch.cat((loss_mask, mtp_input_mask.to(dtype=loss_mask.dtype)), dim=0)
-                mask_metadata, _ = roll_tensor(
+                mask_metadata, _ = _call_roll_tensor(
                     mask_metadata,
                     shifts=-1,
                     dims=-1,
@@ -775,7 +804,7 @@ def _process_mtp_loss_chunked(
                 layer_loss_mask = loss_mask * cumulative_mtp_input_mask
                 num_tokens = layer_loss_mask.sum()
             else:
-                loss_mask, rolled_num_tokens = roll_tensor(
+                loss_mask, rolled_num_tokens = _call_roll_tensor(
                     loss_mask,
                     shifts=-1,
                     dims=-1,
@@ -795,6 +824,7 @@ def _process_mtp_loss_chunked(
                 tp_group=tp_group,
                 scale_logits_fn=scale_logits_fn,
                 acc_mask=layer_loss_mask,
+                runtime_gather_output=runtime_gather_output,
             )
         else:
             mtp_loss = chunked_lm_head_cross_entropy(
@@ -805,6 +835,7 @@ def _process_mtp_loss_chunked(
                 output_weight=output_weight,
                 tp_group=tp_group,
                 scale_logits_fn=scale_logits_fn,
+                runtime_gather_output=runtime_gather_output,
             )
 
         mtp_loss = layer_loss_mask * mtp_loss
@@ -813,14 +844,22 @@ def _process_mtp_loss_chunked(
             avg_grp = metric_avg_group
             if avg_grp is None:
                 avg_grp = parallel_state.get_data_parallel_group(with_context_parallel=True)
-            MTPLossLoggingHelper.save_metrics_to_tracker(
-                mtp_loss_for_log,
-                correct,
-                total,
-                mtp_layer_number,
-                config.mtp_num_layers,
-                avg_group=avg_grp,
-            )
+            if (hasattr(MTPLossLoggingHelper, 'save_metrics_to_tracker') and correct is not None and total is not None):
+                MTPLossLoggingHelper.save_metrics_to_tracker(
+                    mtp_loss_for_log,
+                    correct,
+                    total,
+                    mtp_layer_number,
+                    config.mtp_num_layers,
+                    avg_group=avg_grp,
+                )
+            elif hasattr(MTPLossLoggingHelper, 'save_loss_to_tracker'):
+                MTPLossLoggingHelper.save_loss_to_tracker(
+                    mtp_loss_for_log,
+                    mtp_layer_number,
+                    config.mtp_num_layers,
+                    avg_group=avg_grp,
+                )
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         if config.calculate_per_token_loss:
             num_tokens_safe = torch.clamp(num_tokens, min=1)
@@ -856,7 +895,7 @@ def process_mtp_loss(
     if (not getattr(config, 'fp16_lm_cross_entropy', False) and can_use_chunked_lm_head_ce(
             output_layer,
             check_labels,
-            runtime_gather_output=False,
+            runtime_gather_output=runtime_gather_output,
             has_custom_output_transform=has_custom_transform,
     )):
         return _process_mtp_loss_chunked(
@@ -876,6 +915,7 @@ def process_mtp_loss(
             mtp_input_mask=extra.get('mtp_input_mask'),
             metric_avg_group=extra.get('metric_avg_group'),
             main_hidden_states=extra.get('main_hidden_states'),
+            runtime_gather_output=runtime_gather_output,
         )
     accepted_kwargs = set(_PROCESS_MTP_LOSS_PARAMS)
     optional_kwargs = {'runtime_gather_output': runtime_gather_output, **extra}

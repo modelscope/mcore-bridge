@@ -576,8 +576,9 @@ class GPTModel(McoreGPTModel):
                 self.output_layer,
                 self.compute_language_model_loss,
                 output_weight=output_weight,
-                tp_group=self.pg_collection.tp,
+                tp_group=getattr(getattr(self, 'pg_collection', None), 'tp', None),
                 scale_logits_fn=scale_fn,
+                runtime_gather_output=runtime_gather_output,
             )
 
         if self.config.task_type == 'embedding':
