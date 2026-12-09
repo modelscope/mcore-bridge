@@ -15,12 +15,11 @@ to pooled flat pinned CPU memory on a dedicated CUDA stream and prefetches layer
 while layer ``i`` is running backward recomputation. Numerical output is bit-for-bit identical.
 """
 
-from contextlib import contextmanager
 import math
 import os
-from typing import Dict, List, Optional, Tuple
-
 import torch
+from contextlib import contextmanager
+from typing import Dict, List, Optional, Tuple
 
 _DEFAULT_MIN_OFFLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB default threshold (overridable in tests)
 
@@ -210,8 +209,7 @@ class FullRecomputeCPUOffloadChain:
     @contextmanager
     def checkpoint_scope(self, hidden_states: torch.Tensor):
         """Saved-tensor hook context scoping offload strictly to ``hidden_states``."""
-        if (not self.should_offload_next() or not isinstance(hidden_states, torch.Tensor)
-                or not hidden_states.is_cuda
+        if (not self.should_offload_next() or not isinstance(hidden_states, torch.Tensor) or not hidden_states.is_cuda
                 or hidden_states.numel() * hidden_states.element_size() < self.min_bytes):
             yield
             return
@@ -223,8 +221,7 @@ class FullRecomputeCPUOffloadChain:
 
         def pack_hook(t: torch.Tensor):
             if (not offloaded_here[0] and t.is_cuda and not isinstance(t, torch.nn.Parameter)
-                    and t.data_ptr() == target_ptr and tuple(t.shape) == target_shape
-                    and t.dtype == target_dtype):
+                    and t.data_ptr() == target_ptr and tuple(t.shape) == target_shape and t.dtype == target_dtype):
                 rt = _get_runtime(t.device)
                 compute_stream = torch.cuda.current_stream(t.device)
                 t_contig = t.contiguous()
