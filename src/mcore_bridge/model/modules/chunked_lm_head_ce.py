@@ -5,8 +5,8 @@ materializing the full ``[S/CP, B, V/TP]`` logits tensor consumes ``242.5 / (TP*
 per head (30.3 GiB at ``TP*CP=8``, and up to ~55 GiB with backward / MTP).
 
 Chunking along the sequence dimension computes the linear projection and vocab-parallel
-cross-entropy in ``chunk_size`` slices (default 8192 tokens via ``MCORE_CHUNKED_CE_SIZE``,
-set ``0`` to disable), recomputing each chunk's logits during backward and accumulating
+cross-entropy in ``chunk_size`` slices (opt-in via ``MCORE_CHUNKED_CE_SIZE``, e.g. ``8192``;
+default ``0`` = disabled), recomputing each chunk's logits during backward and accumulating
 ``dW`` in float32. This cuts LM-head + MTP peak VRAM from 30-58 GiB to < 2 GiB while
 remaining mathematically equivalent to ``ColumnParallelLinear + vocab_parallel_cross_entropy``
 under TP, SP, CP, DistributedOptimizer, and MTP.
@@ -44,11 +44,11 @@ def _resolve_mtp_acceptance_fn() -> Tuple[Optional[Callable], bool]:
 
 
 def get_chunked_ce_size() -> int:
-    raw = os.environ.get('MCORE_CHUNKED_CE_SIZE', '8192').strip()
+    raw = os.environ.get('MCORE_CHUNKED_CE_SIZE', '0').strip()
     try:
         return max(0, int(raw))
     except ValueError:
-        return 8192
+        return 0
 
 
 def _tp_world_size(tp_group) -> int:
@@ -66,9 +66,12 @@ def can_use_chunked_lm_head_ce(
     output_weight: Optional[torch.Tensor] = None,
     runtime_gather_output: Optional[bool] = None,
     has_custom_output_transform: bool = False,
+    has_custom_loss: bool = False,
+    hidden_states_shape: Optional[Tuple[int, ...]] = None,
+    tp_group=None,
     chunk_size: Optional[int] = None,
 ) -> bool:
-    if labels is None or has_custom_output_transform:
+    if labels is None or has_custom_output_transform or has_custom_loss:
         return False
     cs = get_chunked_ce_size() if chunk_size is None else int(chunk_size)
     if cs <= 0:
@@ -85,6 +88,15 @@ def can_use_chunked_lm_head_ce(
         getattr(real_layer, 'gather_output', False) if runtime_gather_output is None else bool(runtime_gather_output))
     if gather_output:
         return False
+    if hidden_states_shape is not None:
+        if len(hidden_states_shape) != 3:
+            return False
+        s_local, b_h, _ = hidden_states_shape
+        tp_size = _tp_world_size(tp_group)
+        sp = bool(getattr(real_layer, 'sequence_parallel', False))
+        s_full = s_local * tp_size if (tp_size > 1 and sp) else s_local
+        if labels.shape[0] != b_h or labels.shape[1] != s_full:
+            return False
     weight = output_weight if output_weight is not None else getattr(real_layer, 'weight', None)
     if weight is None or type(weight) not in (torch.Tensor, torch.nn.Parameter):
         return False

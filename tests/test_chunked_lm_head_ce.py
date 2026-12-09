@@ -23,6 +23,14 @@ def test_chunked_ce_gating_and_env(monkeypatch):
     linear = nn.Linear(16, 32, bias=False)
     labels = torch.zeros(1, 64, dtype=torch.long)
 
+    # Disabled by default (opt-in) so short-context / small-vocab runs stay on native path.
+    monkeypatch.delenv('MCORE_CHUNKED_CE_SIZE', raising=False)
+    assert get_chunked_ce_size() == 0
+    assert not can_use_chunked_lm_head_ce(linear, labels)
+
+    monkeypatch.setenv('MCORE_CHUNKED_CE_SIZE', 'invalid')
+    assert get_chunked_ce_size() == 0
+
     monkeypatch.setenv('MCORE_CHUNKED_CE_SIZE', '0')
     assert get_chunked_ce_size() == 0
     assert not can_use_chunked_lm_head_ce(linear, labels)
@@ -30,9 +38,13 @@ def test_chunked_ce_gating_and_env(monkeypatch):
     monkeypatch.setenv('MCORE_CHUNKED_CE_SIZE', '32')
     assert get_chunked_ce_size() == 32
     assert can_use_chunked_lm_head_ce(linear, labels)
+    assert can_use_chunked_lm_head_ce(linear, labels, hidden_states_shape=(64, 1, 16))
+    assert not can_use_chunked_lm_head_ce(linear, labels, hidden_states_shape=(60, 1, 16))
+    assert not can_use_chunked_lm_head_ce(linear, labels, hidden_states_shape=(64, 2, 16))
     assert not can_use_chunked_lm_head_ce(linear, torch.zeros(1, 32, dtype=torch.long))
     assert not can_use_chunked_lm_head_ce(linear, None)
     assert not can_use_chunked_lm_head_ce(linear, labels, has_custom_output_transform=True)
+    assert not can_use_chunked_lm_head_ce(linear, labels, has_custom_loss=True)
     assert not can_use_chunked_lm_head_ce(linear, labels, runtime_gather_output=True)
 
     # PEFT / LoRA wrappers (direct or behind _MtpOutputLayerProxy) must fall back safely.
