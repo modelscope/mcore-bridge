@@ -63,6 +63,7 @@ def can_use_chunked_lm_head_ce(
     output_layer,
     labels: Optional[torch.Tensor],
     *,
+    output_weight: Optional[torch.Tensor] = None,
     runtime_gather_output: Optional[bool] = None,
     has_custom_output_transform: bool = False,
     chunk_size: Optional[int] = None,
@@ -74,11 +75,22 @@ def can_use_chunked_lm_head_ce(
         return False
     if labels.dim() != 2 or labels.shape[1] <= cs:
         return False
+    real_layer = getattr(getattr(output_layer, '_model', None), 'output_layer', output_layer)
+    # Never bypass PEFT / LoRA / modules_to_save wrappers on the LM head.
+    if any(
+            hasattr(real_layer, attr)
+            for attr in ('lora_A', 'lora_B', 'base_layer', 'active_adapters', 'modules_to_save')):
+        return False
     gather_output = (
-        getattr(output_layer, 'gather_output', False) if runtime_gather_output is None else bool(runtime_gather_output))
+        getattr(real_layer, 'gather_output', False) if runtime_gather_output is None else bool(runtime_gather_output))
     if gather_output:
         return False
-    if not hasattr(output_layer, 'weight'):
+    weight = output_weight if output_weight is not None else getattr(real_layer, 'weight', None)
+    if weight is None or type(weight) not in (torch.Tensor, torch.nn.Parameter):
+        return False
+    raw_bias = getattr(real_layer, 'bias', None)
+    if (raw_bias is not None and not getattr(real_layer, 'skip_bias_add', False)
+            and type(raw_bias) not in (torch.Tensor, torch.nn.Parameter)):
         return False
     return True
 

@@ -35,6 +35,33 @@ def test_chunked_ce_gating_and_env(monkeypatch):
     assert not can_use_chunked_lm_head_ce(linear, labels, has_custom_output_transform=True)
     assert not can_use_chunked_lm_head_ce(linear, labels, runtime_gather_output=True)
 
+    # PEFT / LoRA wrappers (direct or behind _MtpOutputLayerProxy) must fall back safely.
+    lora_layer = nn.Linear(16, 32, bias=False)
+    lora_layer.lora_A = nn.ModuleDict()
+    assert not can_use_chunked_lm_head_ce(lora_layer, labels)
+
+    class _Proxy:
+
+        def __init__(self, layer):
+            self._model = type('_M', (), {'output_layer': layer})()
+            self.weight = layer.weight
+
+    assert not can_use_chunked_lm_head_ce(_Proxy(lora_layer), labels)
+    assert can_use_chunked_lm_head_ce(_Proxy(linear), labels)
+
+    # Tied weight (output_layer.weight is None, weight passed via output_weight)
+    tied = nn.Module()
+    tied.weight = None
+    assert not can_use_chunked_lm_head_ce(tied, labels)
+    assert can_use_chunked_lm_head_ce(tied, labels, output_weight=linear.weight)
+
+    # Tensor subclasses (e.g. Float8Tensor / DTensor) must fall back safely.
+    class _SubTensor(torch.Tensor):
+        pass
+
+    sub_w = torch.Tensor._make_subclass(_SubTensor, torch.zeros(32, 16), require_grad=False)
+    assert not can_use_chunked_lm_head_ce(tied, labels, output_weight=sub_w)
+
 
 def test_chunked_ce_cpu_parity_with_and_without_bias():
     torch.manual_seed(42)
@@ -215,6 +242,27 @@ def test_megatron_018_019_020_mtp_compat(monkeypatch):
     assert len(acc_calls_020) == 3
 
 
+def _resolve_te_cross_entropy():
+    """Resolve TE parallel cross-entropy across Megatron 0.18 / 0.19 / 0.20 / dev."""
+    for mod_path in (
+            'megatron.core.ops.loss.backends',
+            'megatron.core.models.common.language_module.language_module',
+    ):
+        try:
+            mod = __import__(mod_path, fromlist=['select_cross_entropy'])
+            fn = getattr(mod, 'select_cross_entropy', None)
+            if fn is not None:
+                return fn(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te')
+        except ImportError:
+            continue
+    from megatron.core.extensions.transformer_engine import te_parallel_cross_entropy
+
+    def _te_ce(logits, tgt, grp):
+        return te_parallel_cross_entropy(logits, tgt, grp)
+
+    return _te_ce
+
+
 def _run_tp_chunked_ce_test(tp_size: int, tp_group, sp: bool, ce_impl: str):
     from megatron.core.tensor_parallel.cross_entropy import vocab_parallel_cross_entropy
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
@@ -261,8 +309,7 @@ def _run_tp_chunked_ce_test(tp_size: int, tp_group, sp: bool, ce_impl: str):
         h_in0 = h_global.contiguous()
 
     if ce_impl == 'te':
-        from megatron.core.models.common.language_module.language_module import select_cross_entropy
-        ce_fn = select_cross_entropy(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te')
+        ce_fn = _resolve_te_cross_entropy()
     else:
 
         def ce_fn(logits, tgt, grp):
@@ -323,7 +370,6 @@ def test_512k_tp2_cp4_lm_head_vram():
     if not dist.is_initialized():
         pytest.skip('Run under torchrun --nproc_per_node=2 for TP=2 VRAM check')
     from megatron.core import parallel_state
-    from megatron.core.models.common.language_module.language_module import select_cross_entropy
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
     from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -352,7 +398,7 @@ def test_512k_tp2_cp4_lm_head_vram():
         skip_bias_add=True,
     ).cuda().to(torch.bfloat16)
 
-    ce_fn = select_cross_entropy(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te')
+    ce_fn = _resolve_te_cross_entropy()
 
     def compute_lm_loss(lbl, lgt):
         return ce_fn(lgt, lbl.transpose(0, 1).contiguous(), tp_group).transpose(0, 1).contiguous()
