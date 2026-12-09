@@ -9,6 +9,8 @@ is exact: block-granular membership is a superset of the row, and ``lo``/``hi`` 
 inclusive key range, sequence start .. query position) removes the extra tokens.
 """
 
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
@@ -512,6 +514,8 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
                 )
             return tile > 0
     nb = sel.shape[1]
+    if T == 0 or nb == 0:
+        return torch.zeros(nqt, nkt, dtype=torch.bool, device=sel.device)
     full_q = (T // bq) * bq
     if full_q == T:
         picked = sel.view(nqt, bq, nb).amax(dim=1).to(torch.int32)

@@ -4,12 +4,17 @@ list every attended key's tile (including the bit-packed Triton kernels on CUDA)
 import pytest
 import random
 
-from mcore_bridge.model.modules.kernels import qsa_kernels as qk
-from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import (_tile_mask, build_bitpacked_sel, build_tile_index,
-                                                                      build_tile_index_pair, qsa_block_sparse_attention)
-
 torch = pytest.importorskip('torch')
 pytest.importorskip('triton')
+
+from mcore_bridge.model.modules.kernels import qsa_block_sparse_attn as qbs  # noqa: E402
+from mcore_bridge.model.modules.kernels import qsa_kernels as qk  # noqa: E402
+
+_tile_mask = qbs._tile_mask
+build_bitpacked_sel = qbs.build_bitpacked_sel
+build_tile_index = qbs.build_tile_index
+build_tile_index_pair = qbs.build_tile_index_pair
+qsa_block_sparse_attention = qbs.qsa_block_sparse_attention
 
 BQ = 64
 _rng = random.Random(0)
