@@ -33,6 +33,25 @@ def test_env_parsing(monkeypatch):
     assert get_full_recompute_offload_layers() == 0
 
 
+def test_tensor_subclass_and_cpu_skipped_cleanly():
+    """Tensor subclasses (Float8Tensor / DTensor / FakeTensor) and CPU tensors must be skipped."""
+
+    class _SubTensor(torch.Tensor):
+        pass
+
+    chain = FullRecomputeCPUOffloadChain(max_offload_layers=-1, min_bytes=1)
+    cpu_t = torch.randn(4, 4, requires_grad=True)
+    with chain.checkpoint_scope(cpu_t):
+        y = (cpu_t * 2).sum()
+    y.backward()
+    assert chain._offloaded_count == 0
+
+    sub_t = torch.Tensor._make_subclass(_SubTensor, torch.randn(4, 4), require_grad=False)
+    with chain.checkpoint_scope(sub_t):
+        pass
+    assert chain._offloaded_count == 0
+
+
 @_skipif_no_cuda
 def test_full_recompute_cpu_offload_bitwise_parity_and_vram():
     """Verify bit-exact parity (loss/dX/dW == 0.000000), multi-microbatch 1F1B safety, and VRAM reduction."""

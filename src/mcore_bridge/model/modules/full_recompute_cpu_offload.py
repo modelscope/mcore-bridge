@@ -61,7 +61,8 @@ class _DeviceOffloadRuntime:
         return 1 << (cap - 1).bit_length()
 
     def acquire_cpu_buf(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
-        nbytes = math.prod(shape) * dtype.itemsize
+        itemsize = getattr(dtype, 'itemsize', None) or torch.empty((), dtype=dtype).element_size()
+        nbytes = math.prod(shape) * itemsize
         best_idx = -1
         best_size = None
         for idx, (_, buf) in enumerate(self._pool):
@@ -166,6 +167,9 @@ class _OffloadedBoundaryTensor:
         self.ev_h2d = ev_h2d
 
     def unpack(self) -> torch.Tensor:
+        if self._unpacked:
+            raise RuntimeError(
+                'Offloaded checkpoint boundary tensor cannot be unpacked more than once (e.g. retain_graph=True).')
         compute_stream = torch.cuda.current_stream(self.device)
         if self.gpu_buf is None:
             self.prefetch(compute_stream)
@@ -209,7 +213,7 @@ class FullRecomputeCPUOffloadChain:
     @contextmanager
     def checkpoint_scope(self, hidden_states: torch.Tensor):
         """Saved-tensor hook context scoping offload strictly to ``hidden_states``."""
-        if (not self.should_offload_next() or not isinstance(hidden_states, torch.Tensor) or not hidden_states.is_cuda
+        if (not self.should_offload_next() or type(hidden_states) is not torch.Tensor or not hidden_states.is_cuda
                 or hidden_states.numel() * hidden_states.element_size() < self.min_bytes):
             yield
             return
@@ -220,8 +224,8 @@ class FullRecomputeCPUOffloadChain:
         offloaded_here = [False]
 
         def pack_hook(t: torch.Tensor):
-            if (not offloaded_here[0] and t.is_cuda and not isinstance(t, torch.nn.Parameter)
-                    and t.data_ptr() == target_ptr and tuple(t.shape) == target_shape and t.dtype == target_dtype):
+            if (not offloaded_here[0] and type(t) is torch.Tensor and t.is_cuda and t.data_ptr() == target_ptr
+                    and tuple(t.shape) == target_shape and t.dtype == target_dtype):
                 rt = _get_runtime(t.device)
                 compute_stream = torch.cuda.current_stream(t.device)
                 t_contig = t.contiguous()
