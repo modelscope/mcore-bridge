@@ -12,13 +12,35 @@ remaining mathematically equivalent to ``ColumnParallelLinear + vocab_parallel_c
 under TP, SP, CP, DistributedOptimizer, and MTP.
 """
 
+import inspect
 import os
 import torch
 import torch.nn.functional as F
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.mappings import (copy_to_tensor_model_parallel_region,
                                                     gather_from_sequence_parallel_region)
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
+
+
+def _resolve_mtp_acceptance_fn() -> Tuple[Optional[Callable], bool]:
+    """Return ``(fn, needs_output_layer_args)`` for the installed Megatron-Core.
+
+    - Megatron 0.18.x: ``_compute_mtp_acceptance_counts`` does not exist -> ``(None, False)``.
+    - Megatron 0.19.x: signature requires ``(logits, labels, mask, output_layer,
+      runtime_gather_output, tp_group=None)`` -> ``(fn, True)``.
+    - Megatron 0.20.x / dev: signature accepts ``(logits, labels, mask, tp_group=None[, ...])``
+      -> ``(fn, False)``.
+    """
+    from megatron.core.transformer import multi_token_prediction as _mtp_mod
+
+    acc_fn = getattr(_mtp_mod, '_compute_mtp_acceptance_counts', None)
+    if acc_fn is None:
+        return None, False
+    try:
+        params = inspect.signature(acc_fn).parameters
+    except (ValueError, TypeError):
+        params = {}
+    return acc_fn, ('output_layer' in params)
 
 
 def get_chunked_ce_size() -> int:
@@ -77,15 +99,17 @@ class _ChunkedVocabParallelLMHeadCE(torch.autograd.Function):
         acc_mask: Optional[torch.Tensor],
         tp_group,
         acc_out: Optional[list],
+        output_layer=None,
+        runtime_gather_output: Optional[bool] = False,
     ):
         S, B, _ = h_full.shape
         loss_out = None
         acc_correct = None
         acc_total = None
         acc_fn = None
+        acc_needs_output_layer = False
         if acc_mask is not None:
-            from megatron.core.transformer.multi_token_prediction import _compute_mtp_acceptance_counts
-            acc_fn = _compute_mtp_acceptance_counts
+            acc_fn, acc_needs_output_layer = _resolve_mtp_acceptance_fn()
 
         with torch.no_grad():
             for s0 in range(0, S, chunk_size):
@@ -95,7 +119,17 @@ class _ChunkedVocabParallelLMHeadCE(torch.autograd.Function):
                     logits_c = scale_logits_fn(logits_c)
                 labels_c = labels[:, s0:s1]
                 if acc_fn is not None:
-                    c_c, t_c = acc_fn(logits_c, labels_c, acc_mask[:, s0:s1], tp_group=tp_group)
+                    if acc_needs_output_layer:
+                        c_c, t_c = acc_fn(
+                            logits_c,
+                            labels_c,
+                            acc_mask[:, s0:s1],
+                            output_layer,
+                            runtime_gather_output,
+                            tp_group=tp_group,
+                        )
+                    else:
+                        c_c, t_c = acc_fn(logits_c, labels_c, acc_mask[:, s0:s1], tp_group=tp_group)
                     acc_correct = c_c if acc_correct is None else (acc_correct + c_c)
                     acc_total = t_c if acc_total is None else (acc_total + t_c)
                 loss_c = compute_language_model_loss(labels_c, logits_c)
@@ -105,10 +139,13 @@ class _ChunkedVocabParallelLMHeadCE(torch.autograd.Function):
                 del logits_c, loss_c
 
         if acc_out is not None and acc_mask is not None:
-            if acc_correct is None:
-                acc_correct = torch.zeros((), dtype=torch.float32, device=h_full.device)
-                acc_total = torch.zeros((), dtype=torch.float32, device=h_full.device)
-            acc_out.extend([acc_correct, acc_total])
+            if acc_fn is None:
+                acc_out.extend([None, None])
+            else:
+                if acc_correct is None:
+                    acc_correct = torch.zeros((), dtype=torch.float32, device=h_full.device)
+                    acc_total = torch.zeros((), dtype=torch.float32, device=h_full.device)
+                acc_out.extend([acc_correct, acc_total])
 
         ctx.compute_language_model_loss = compute_language_model_loss
         ctx.scale_logits_fn = scale_logits_fn
@@ -186,6 +223,8 @@ class _ChunkedVocabParallelLMHeadCE(torch.autograd.Function):
             None,
             None,
             None,
+            None,
+            None,
         )
 
 
@@ -200,10 +239,12 @@ def chunked_lm_head_cross_entropy(
     scale_logits_fn: Optional[Callable] = None,
     chunk_size: Optional[int] = None,
     acc_mask: Optional[torch.Tensor] = None,
+    runtime_gather_output: Optional[bool] = False,
 ):
     """Drop-in chunked replacement for ``output_layer(h)`` + ``compute_language_model_loss(labels, logits)``.
 
-    Returns ``loss`` ``[B, S]``, or ``(loss, correct, total)`` when ``acc_mask`` is provided.
+    Returns ``loss`` ``[B, S]``, or ``(loss, correct, total)`` when ``acc_mask`` is provided
+    (``correct`` and ``total`` are ``None`` on Megatron 0.18 where acceptance counting is absent).
     """
     cs = get_chunked_ce_size() if chunk_size is None else int(chunk_size)
     tp_size = _tp_world_size(tp_group)
@@ -234,6 +275,8 @@ def chunked_lm_head_cross_entropy(
         acc_mask,
         tp_group,
         acc_out,
+        output_layer,
+        runtime_gather_output,
     )
     if acc_mask is not None:
         return loss, acc_out[0], acc_out[1]

@@ -15,8 +15,8 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mcore_bridge.model.modules.chunked_lm_head_ce import (can_use_chunked_lm_head_ce, chunked_lm_head_cross_entropy,
-                                                           get_chunked_ce_size)
+from mcore_bridge.model.modules.chunked_lm_head_ce import (_resolve_mtp_acceptance_fn, can_use_chunked_lm_head_ce,
+                                                           chunked_lm_head_cross_entropy, get_chunked_ce_size)
 
 
 def test_chunked_ce_gating_and_env(monkeypatch):
@@ -91,17 +91,133 @@ def test_chunked_ce_cpu_parity_with_and_without_bias():
         assert torch.allclose(layer.weight.grad, dw_ref, atol=1e-5, rtol=1e-5)
         if use_bias:
             assert torch.allclose(layer.bias.grad, db_ref, atol=1e-5, rtol=1e-5)
-        preds = logits_ref.transpose(0, 1).argmax(dim=-1)
-        expected_c = ((preds == labels) & (loss_mask > 0)).sum()
-        expected_t = (loss_mask > 0).sum()
-        assert int(c_chk.item()) == int(expected_c.item())
-        assert int(t_chk.item()) == int(expected_t.item())
+        if c_chk is not None:
+            preds = logits_ref.transpose(0, 1).argmax(dim=-1)
+            expected_c = ((preds == labels) & (loss_mask > 0)).sum()
+            expected_t = (loss_mask > 0).sum()
+            assert int(c_chk.item()) == int(expected_c.item())
+            assert int(t_chk.item()) == int(expected_t.item())
+        else:
+            assert t_chk is None
+
+
+def test_megatron_018_019_020_mtp_compat(monkeypatch):
+    """Verify chunked MTP path adapts cleanly across Megatron 0.18, 0.19, and 0.20+ APIs."""
+    from megatron.core import parallel_state
+    from megatron.core.transformer import multi_token_prediction as mtp_mod
+    from types import SimpleNamespace
+
+    from mcore_bridge.model import mtp as bridge_mtp
+
+    torch.manual_seed(7)
+    S, B, H, V = 48, 2, 16, 32
+    layer = nn.Linear(H, V, bias=False)
+    labels = torch.randint(0, V, (B, S), dtype=torch.long)
+    loss_mask = torch.ones((B, S), dtype=torch.float32)
+
+    def compute_lm_loss(lbl, lgt):
+        lgt_bsv = lgt.transpose(0, 1).contiguous()
+        return F.cross_entropy(lgt_bsv.reshape(-1, V), lbl.reshape(-1), reduction='none').view(B, -1)
+
+    def _roll_5arg(tensor, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None):
+        rolled = torch.roll(tensor, shifts=shifts, dims=dims)
+        rolled[..., -1] = 0
+        return rolled, rolled.sum()
+
+    def _roll_8arg(tensor,
+                   shifts=-1,
+                   dims=-1,
+                   cp_group=None,
+                   packed_seq_params=None,
+                   return_sum=True,
+                   cp_layout='zigzag',
+                   fill_value=0):
+        rolled = torch.roll(tensor, shifts=shifts, dims=dims)
+        rolled[..., -1] = fill_value
+        return rolled, (rolled.sum() if return_sum else None)
+
+    class _NoopAutoScaler:
+
+        @staticmethod
+        def apply(h, mtp_loss):
+            return h + mtp_loss.sum() * 0.0
+
+    cfg = SimpleNamespace(
+        mtp_num_layers=1,
+        mtp_loss_scaling_factor=0.1,
+        calculate_per_token_loss=False,
+        mtp_detach_heads=False,
+        fp16_lm_cross_entropy=False,
+        attention_cp_layout='zigzag',
+    )
+    monkeypatch.setenv('MCORE_CHUNKED_CE_SIZE', '16')
+    monkeypatch.setattr(parallel_state, 'get_data_parallel_group', lambda with_context_parallel=True: None)
+    monkeypatch.setattr(mtp_mod, 'MTPLossAutoScaler', _NoopAutoScaler)
+
+    # 1. Megatron 0.18: no _compute_mtp_acceptance_counts, save_loss_to_tracker only, 5-arg roll_tensor
+    logged_018 = []
+
+    class _Helper018:
+
+        @staticmethod
+        def save_loss_to_tracker(loss, layer_number, num_layers, avg_group=None):
+            logged_018.append((float(loss.item()), layer_number, num_layers))
+
+    monkeypatch.delattr(mtp_mod, '_compute_mtp_acceptance_counts', raising=False)
+    monkeypatch.setattr(mtp_mod, 'MTPLossLoggingHelper', _Helper018)
+    monkeypatch.setattr(mtp_mod, 'roll_tensor', _roll_5arg)
+    h_in = torch.randn(2 * S, B, H, requires_grad=True)
+    out = bridge_mtp.process_mtp_loss(
+        h_in, labels, loss_mask, layer, None, False, True, compute_lm_loss, cfg, cp_group=None)
+    assert out.shape == (S, B, H)
+    assert len(logged_018) == 1 and logged_018[0][1:] == (0, 1)
+
+    # 2. Megatron 0.19: 6-arg _compute_mtp_acceptance_counts(..., output_layer, runtime_gather_output, tp_group),
+    #    save_metrics_to_tracker, 5-arg roll_tensor
+    acc_calls_019 = []
+    logged_019 = []
+
+    def _acc_019(mtp_logits, mtp_labels, mask, output_layer, runtime_gather_output, tp_group=None):
+        acc_calls_019.append((output_layer, runtime_gather_output))
+        preds = mtp_logits.transpose(0, 1).argmax(dim=-1)
+        return ((preds == mtp_labels) & (mask > 0)).sum().float(), (mask > 0).sum().float()
+
+    class _Helper019:
+
+        @staticmethod
+        def save_metrics_to_tracker(loss, correct, total, layer_number, num_layers, avg_group=None):
+            logged_019.append((float(correct.item()), float(total.item()), layer_number))
+
+    monkeypatch.setattr(mtp_mod, '_compute_mtp_acceptance_counts', _acc_019, raising=False)
+    monkeypatch.setattr(mtp_mod, 'MTPLossLoggingHelper', _Helper019)
+    monkeypatch.setattr(mtp_mod, 'roll_tensor', _roll_5arg)
+    h_in = torch.randn(2 * S, B, H, requires_grad=True)
+    out = bridge_mtp.process_mtp_loss(
+        h_in, labels, loss_mask, layer, None, False, True, compute_lm_loss, cfg, cp_group=None)
+    assert out.shape == (S, B, H)
+    assert len(acc_calls_019) == 3 and all(o is layer and g is False for o, g in acc_calls_019)
+    assert len(logged_019) == 1 and int(logged_019[0][1]) == B * (S - 1)
+
+    # 3. Megatron 0.20+: 4-arg _compute_mtp_acceptance_counts(..., tp_group), 8-arg roll_tensor
+    acc_calls_020 = []
+
+    def _acc_020(mtp_logits, mtp_labels, mask, tp_group=None):
+        acc_calls_020.append(tp_group)
+        preds = mtp_logits.transpose(0, 1).argmax(dim=-1)
+        return ((preds == mtp_labels) & (mask > 0)).sum().float(), (mask > 0).sum().float()
+
+    monkeypatch.setattr(mtp_mod, '_compute_mtp_acceptance_counts', _acc_020, raising=False)
+    monkeypatch.setattr(mtp_mod, 'roll_tensor', _roll_8arg)
+    h_in = torch.randn(2 * S, B, H, requires_grad=True)
+    out = bridge_mtp.process_mtp_loss(
+        h_in, labels, loss_mask, layer, None, False, True, compute_lm_loss, cfg, cp_group=None)
+    assert out.shape == (S, B, H)
+    assert len(acc_calls_020) == 3
 
 
 def _run_tp_chunked_ce_test(tp_size: int, tp_group, sp: bool, ce_impl: str):
     from megatron.core.tensor_parallel.cross_entropy import vocab_parallel_cross_entropy
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
-    from megatron.core.transformer.multi_token_prediction import _compute_mtp_acceptance_counts
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -160,7 +276,13 @@ def _run_tp_chunked_ce_test(tp_size: int, tp_group, sp: bool, ce_impl: str):
     out_layer.weight.data.copy_(w_init)
     out_layer.weight.grad = None
     logits_ref, _ = out_layer(h_ref)
-    c_ref, t_ref = _compute_mtp_acceptance_counts(logits_ref, labels, loss_mask, tp_group=tp_group)
+    acc_fn, needs_out = _resolve_mtp_acceptance_fn()
+    if acc_fn is None:
+        c_ref, t_ref = None, None
+    elif needs_out:
+        c_ref, t_ref = acc_fn(logits_ref, labels, loss_mask, out_layer, False, tp_group=tp_group)
+    else:
+        c_ref, t_ref = acc_fn(logits_ref, labels, loss_mask, tp_group=tp_group)
     loss_ref = compute_lm_loss(labels, logits_ref)
     loss_ref.backward(grad_loss.to(loss_ref.dtype))
     dh_ref = h_ref.grad.detach().clone()
@@ -186,7 +308,10 @@ def _run_tp_chunked_ce_test(tp_size: int, tp_group, sp: bool, ce_impl: str):
     dh_diff = (dh_chk - dh_ref).abs().max().item()
     dw_diff = (dw_chk - dw_ref).abs().max().item()
     dw_rel = (dw_chk.float() - dw_ref.float()).norm().item() / max(dw_ref.float().norm().item(), 1e-12)
-    assert torch.equal(c_chk, c_ref) and torch.equal(t_chk, t_ref)
+    if c_ref is not None:
+        assert torch.equal(c_chk, c_ref) and torch.equal(t_chk, t_ref)
+    else:
+        assert c_chk is None and t_chk is None
     assert loss_diff <= 1e-4, f'loss mismatch {loss_diff}'
     assert dh_diff <= 1e-3, f'dh mismatch {dh_diff}'
     assert dw_diff <= 2e-2 and dw_rel <= 1e-2, f'dw mismatch abs={dw_diff} rel={dw_rel}'
