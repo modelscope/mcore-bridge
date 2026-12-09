@@ -10,7 +10,8 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint as ckpt
 
-from mcore_bridge.model.modules.full_recompute_cpu_offload import (FullRecomputeCPUOffloadChain, _get_runtime,
+from mcore_bridge.model.modules.full_recompute_cpu_offload import (FullRecomputeCPUOffloadChain, _DeviceOffloadRuntime,
+                                                                   _get_runtime, clear_full_recompute_offload_cache,
                                                                    get_full_recompute_offload_layers)
 
 
@@ -50,6 +51,31 @@ def test_tensor_subclass_and_cpu_skipped_cleanly():
     with chain.checkpoint_scope(sub_t):
         pass
     assert chain._offloaded_count == 0
+
+
+def test_quantize_capacity_and_clear_cache():
+    """Verify <=12.5% octave-step quantization (no 2x jump past 512 MiB) and explicit cache clear."""
+    mib = 1024 * 1024
+    q = _DeviceOffloadRuntime._quantize_capacity
+    assert q(1) == 4 * mib
+    assert q(4 * mib) == 4 * mib
+    assert q(512 * mib) == 512 * mib
+    # Just past 512 MiB rounds to 576 MiB (+12.5%), NOT 1024 MiB (+100%).
+    assert q(512 * mib + 1) == 576 * mib
+    assert q(576 * mib) == 576 * mib
+    assert q(1024 * mib) == 1024 * mib
+
+    prev = 0
+    for mb in range(32, 1025, 7):
+        nbytes = mb * mib
+        cap = q(nbytes)
+        assert cap >= nbytes
+        assert cap <= nbytes * 1.125 + 4 * mib
+        assert cap >= prev
+        prev = cap
+
+    # Explicit cache clear is safe even when no CUDA runtime has been initialized.
+    assert clear_full_recompute_offload_cache() >= 0
 
 
 @_skipif_no_cuda
