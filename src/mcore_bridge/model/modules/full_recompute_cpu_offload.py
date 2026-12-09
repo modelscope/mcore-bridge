@@ -54,11 +54,14 @@ class _DeviceOffloadRuntime:
 
     @staticmethod
     def _quantize_capacity(nbytes: int) -> int:
-        # Round up to next power-of-two bytes (min 4 MiB) so variable packed sequence lengths
-        # within the same order of magnitude (e.g. 491K-524K -> 512 MiB) always hit the exact
-        # same pinned slab without triggering PyTorch CachingHostAllocator slab proliferation.
+        # Quantize upward to 8 steps per power-of-two octave (<= 12.5% overhead, min 4 MiB).
+        # Keeps pinned slab counts tightly bounded across variable packed lengths while
+        # avoiding 2x host-RAM jumps at power-of-two boundaries (e.g. 512.1 MiB -> 576 MiB
+        # instead of 1024 MiB).
         cap = max(int(nbytes), _DEFAULT_MIN_OFFLOAD_BYTES)
-        return 1 << (cap - 1).bit_length()
+        octave_bits = (cap - 1).bit_length()
+        step = max(_DEFAULT_MIN_OFFLOAD_BYTES, 1 << max(0, octave_bits - 4))
+        return ((cap + step - 1) // step) * step
 
     def acquire_cpu_buf(self, shape: Tuple[int, ...], dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
         itemsize = getattr(dtype, 'itemsize', None) or torch.empty((), dtype=dtype).element_size()
@@ -94,6 +97,16 @@ class _DeviceOffloadRuntime:
     def release_cpu_buf(self, backing: torch.Tensor, done_event: Optional[torch.cuda.Event]) -> None:
         self._pool.append((done_event, backing))
 
+    def clear_pool(self) -> int:
+        """Synchronize pending events and release all pooled pinned host buffers."""
+        count = len(self._pool)
+        while self._pool:
+            ev, buf = self._pool.pop()
+            if ev is not None:
+                ev.synchronize()
+            del buf
+        return count
+
 
 _RUNTIMES: Dict[int, _DeviceOffloadRuntime] = {}
 
@@ -105,6 +118,29 @@ def _get_runtime(device: torch.device) -> _DeviceOffloadRuntime:
         rt = _DeviceOffloadRuntime(torch.device('cuda', idx))
         _RUNTIMES[idx] = rt
     return rt
+
+
+def clear_full_recompute_offload_cache(device: Optional[torch.device] = None) -> int:
+    """Release pooled pinned CPU offload buffers and flush PyTorch's host cache.
+
+    Useful when transitioning from training to evaluation / inference within the same
+    process. Returns the number of pooled host buffers released.
+    """
+    released = 0
+    if device is None:
+        targets = list(_RUNTIMES.values())
+    else:
+        idx = device.index if device.index is not None else (
+            torch.cuda.current_device() if torch.cuda.is_available() else 0)
+        rt = _RUNTIMES.get(idx)
+        targets = [rt] if rt is not None else []
+    for rt in targets:
+        released += rt.clear_pool()
+    if released > 0:
+        host_empty_cache = getattr(torch._C, '_host_emptyCache', None)
+        if host_empty_cache is not None:
+            host_empty_cache()
+    return released
 
 
 class _OffloadedBoundaryTensor:
