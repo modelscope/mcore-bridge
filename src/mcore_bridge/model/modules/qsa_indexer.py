@@ -12,6 +12,10 @@ _ORIG_EINSUM = torch.einsum
 # scoring is chunked over queries to avoid OOM from the full [T, n_heads, NB] fp32 tensor.
 # Tests monkeypatch this to compare one chunk (un-chunked reference) vs many chunks.
 _QSA_INDEX_SCORE_CHUNK_BYTES = 1024 * 1024 * 1024
+# Bound the Triton score tile and rare boundary-tie radix-sort fallback so 512K contexts
+# (NB=131,072 with heavy -inf causal ties) do not spike CUB sort workspace VRAM.
+_QSA_INDEX_TRITON_SCORE_CHUNK_BYTES = 256 * 1024 * 1024
+_QSA_INDEX_TIE_SORT_CHUNK_BYTES = 64 * 1024 * 1024
 
 
 class Qwen4ExpTextRMSNorm(nn.Module):
@@ -94,8 +98,11 @@ def _stable_topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
     if boundary_tie.any():
         flat_scores = scores.reshape(-1, n)
         flat_idx = idx.reshape(-1, k)
-        mask = boundary_tie.reshape(-1)
-        flat_idx[mask] = torch.sort(flat_scores[mask], dim=-1, descending=True, stable=True).indices[:, :k]
+        tie_rows = torch.nonzero(boundary_tie.reshape(-1), as_tuple=False).squeeze(-1)
+        sort_chunk = max(1, _QSA_INDEX_TIE_SORT_CHUNK_BYTES // max(1, n * 8))
+        for i0 in range(0, tie_rows.numel(), sort_chunk):
+            sub_rows = tie_rows[i0:i0 + sort_chunk]
+            flat_idx[sub_rows] = torch.sort(flat_scores[sub_rows], dim=-1, descending=True, stable=True).indices[:, :k]
         idx = flat_idx.view_as(idx)
 
     return idx
@@ -125,7 +132,8 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
             use_triton = (torch.einsum is _ORIG_EINSUM) and can_use_triton_scorer(q, doc_keys)
             if use_triton:
                 # Fused kernel outputs [chunk, blocks] fp32 directly without the [chunk, heads, blocks] workspace.
-                chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (blocks * 4))
+                triton_budget = min(_QSA_INDEX_SCORE_CHUNK_BYTES, _QSA_INDEX_TRITON_SCORE_CHUNK_BYTES)
+                chunk = max(1, triton_budget // (blocks * 4))
                 for start in range(doc_start, doc_end, chunk):
                     end = min(start + chunk, doc_end)
                     visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
@@ -292,7 +300,8 @@ class QSAIndexer(nn.Module):
         keep = torch.empty((b, s, k), dtype=torch.bool, device=device)
         use_triton = (torch.einsum is _ORIG_EINSUM) and can_use_triton_scorer(q[0], block_keys[0])
         if use_triton:
-            chunk_size = max(1, min(s, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, max_blocks * 4)))
+            triton_budget = min(_QSA_INDEX_SCORE_CHUNK_BYTES, _QSA_INDEX_TRITON_SCORE_CHUNK_BYTES)
+            chunk_size = max(1, min(s, triton_budget // max(1, max_blocks * 4)))
             for bi in range(b):
                 q_bi = q[bi]
                 k_bi = block_keys[bi]

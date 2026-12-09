@@ -107,3 +107,19 @@ def test_qsa_packed_and_unpacked_triton_bf16_match_fp32_selection():
             matches += len(s1 & s2)
             total += len(s1)
     assert matches / total > 0.98
+
+
+def test_stable_topk_boundary_tie_chunked_fallback(monkeypatch):
+    # Force multi-chunk fallback sorting on heavy -inf causal boundary ties.
+    monkeypatch.setattr(qi, '_QSA_INDEX_TIE_SORT_CHUNK_BYTES', 256)
+    torch.manual_seed(17)
+    n, k = 64, 16
+    scores = torch.randn(23, n, dtype=torch.float32)
+    # Early causal rows with fewer than k valid entries all tie on -inf at the boundary.
+    for row in range(15):
+        scores[row, row + 1:] = float('-inf')
+    # Finite ties at the boundary as well.
+    scores[15:20, :30] = 0.5
+    got = qi._stable_topk_indices(scores, k)
+    ref = torch.sort(scores, dim=-1, descending=True, stable=True).indices[:, :k]
+    assert torch.equal(got, ref)
