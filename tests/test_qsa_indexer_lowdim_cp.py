@@ -4,6 +4,7 @@
 import torch
 import torch.nn as nn
 from types import SimpleNamespace
+from typing import List
 
 from mcore_bridge.model.modules.qsa_indexer import QSAIndexer
 
@@ -55,7 +56,7 @@ def _make_cpu_indexer(hidden_size: int = 2048,
     return idx
 
 
-def _zigzag_shard_and_reconstruct(x: torch.Tensor, cp_size: int) -> torch.Tensor:
+def _zigzag_shard_and_reconstruct(x: torch.Tensor, cp_size: int) -> List[torch.Tensor]:
     """Simulate CP zigzag sharding -> per-rank local projection -> CP all-gather reconstruct."""
     chunks = list(torch.chunk(x, 2 * cp_size, dim=0))
     shards = [torch.cat([chunks[r], chunks[2 * cp_size - 1 - r]], dim=0) for r in range(cp_size)]
@@ -121,3 +122,18 @@ def test_lowdim_cp_allgather_thd_parity():
         pre = idx.split_qk(qk_full)
         got = idx.select_token_indices_thd(None, freqs, cu, force_materialize=True, preprojected_qk=pre)
         assert torch.equal(got, ref), f'thd CP={cp_size} mismatch'
+
+        # Also verify 3D [T, 1, H] thd input shape preserved across CP reconstruct
+        reconstructed_docs_3d = []
+        offset = 0
+        for dl in doc_lens:
+            doc_h = hidden[offset:offset + dl].unsqueeze(1)
+            h_shards = _zigzag_shard_and_reconstruct(doc_h, cp_size)
+            qk_shards = [idx.project_qk_raw(sh) for sh in h_shards]
+            assert qk_shards[0].ndim == 3 and qk_shards[0].shape[1] == 1
+            reconstructed_docs_3d.append(_zigzag_unshard(qk_shards, cp_size))
+            offset += dl
+        qk_full_3d = torch.cat(reconstructed_docs_3d, dim=0)
+        pre_3d = idx.split_qk(qk_full_3d.reshape(T, -1))
+        got_3d = idx.select_token_indices_thd(None, freqs, cu, force_materialize=True, preprojected_qk=pre_3d)
+        assert torch.equal(got_3d, ref), f'thd 3D CP={cp_size} mismatch'

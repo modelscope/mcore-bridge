@@ -216,7 +216,7 @@ class Qwen4ExpLayer(TransformerLayer):
             else:
                 psp_for_cp = packed_seq_params
             local_len = hidden_states.shape[0]
-            qk_local = self.self_attention.indexer.project_qk_raw(hidden_states.reshape(local_len, -1))
+            qk_local = self.self_attention.indexer.project_qk_raw(hidden_states)
             qk_full = reconstruct_tensor_cp(qk_local, psp_for_cp, dim=0)
             full_len = qk_full.shape[0]
             preprojected_qk = self.self_attention.indexer.split_qk(qk_full.reshape(full_len, -1))
