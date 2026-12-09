@@ -106,7 +106,7 @@ class QSAIndexer(nn.Module):
     """QSA block selection: score compressed key blocks, keep the top-k per query.
 
     ``_score_and_topk_blocks`` is shared by ``selection_as_mask`` ([b,1,s,s] bool) and
-    ``selection_as_token_indices`` ([b,s,K] int64) so both encodings select the same key set.
+    ``selection_as_token_indices`` ([b,sq,K] int32) so both encodings select the same key set.
     ``select_token_indices_thd`` is a separate thd implementation (per-document causal prefix;
     TE rejects arbitrary masks under thd). Dispatch: sbhd+CP==1 -> mask; thd or CP>1 -> indices.
     """
@@ -338,10 +338,11 @@ class QSAIndexer(nn.Module):
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
 
         Returns:
-            ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1`` unused; every
-            index stays inside its query's document and causal prefix. ``None`` when selection
-            is a no-op for every document, unless ``force_materialize`` is set (thd under CP,
-            where TE's packed fallback has no usable backend on sm100).
+            ``[TQ, K]`` int32 pack-space indices (``K = block_topk*R + R``), ``-1`` unused
+            (``TQ == T`` when ``query_positions`` is ``None``); every index stays inside its
+            query's document and causal prefix. ``None`` when selection is a no-op for every
+            document, unless ``force_materialize`` is set (thd under CP, where TE's packed
+            fallback has no usable backend on sm100).
         """
         T, _ = hidden_tok.shape
         R = self.compress_ratio
