@@ -563,16 +563,22 @@ class GPTModel(McoreGPTModel):
         fp8_or_fp4_on_lm_head = (
             bool(getattr(self.config, 'fp8', None) or getattr(self.config, 'fp4', None))
             and not getattr(self.config, 'first_last_layers_bf16', False))
-        if (self.config.task_type == 'causal_lm' and not in_inference_mode
-                and not has_config_logger_enabled(self.config) and not fp8_or_fp4_on_lm_head
-                and not getattr(self.config, 'fp16_lm_cross_entropy', False) and can_use_chunked_lm_head_ce(
-                    self.output_layer,
-                    labels,
-                    output_weight=output_weight,
-                    runtime_gather_output=runtime_gather_output,
-                    has_custom_output_transform=(type(self)._forward_output_layer
-                                                 is not GPTModel._forward_output_layer),
-                )):
+        tp_group = getattr(getattr(self, 'pg_collection', None), 'tp', None)
+        can_chunk = (
+            self.config.task_type == 'causal_lm' and not in_inference_mode
+            and not has_config_logger_enabled(self.config) and not fp8_or_fp4_on_lm_head
+            and not getattr(self.config, 'fp16_lm_cross_entropy', False)
+            and not getattr(self.config, 'output_cross_entropy_loss', False) and can_use_chunked_lm_head_ce(
+                self.output_layer,
+                labels,
+                output_weight=output_weight,
+                runtime_gather_output=runtime_gather_output,
+                has_custom_output_transform=(type(self)._forward_output_layer is not GPTModel._forward_output_layer),
+                has_custom_loss=(type(self).compute_language_model_loss is not GPTModel.compute_language_model_loss),
+                hidden_states_shape=tuple(hidden_states.shape),
+                tp_group=tp_group,
+            ))
+        if can_chunk:
             scale_fn = getattr(self, '_scale_logits', None) if getattr(self.config, 'use_mup', False) else None
             return chunked_lm_head_cross_entropy(
                 hidden_states,
@@ -580,7 +586,7 @@ class GPTModel(McoreGPTModel):
                 self.output_layer,
                 self.compute_language_model_loss,
                 output_weight=output_weight,
-                tp_group=getattr(getattr(self, 'pg_collection', None), 'tp', None),
+                tp_group=tp_group,
                 scale_logits_fn=scale_fn,
                 runtime_gather_output=runtime_gather_output,
             )

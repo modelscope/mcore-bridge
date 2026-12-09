@@ -888,20 +888,31 @@ def process_mtp_loss(
 ) -> torch.Tensor:
     from .modules.chunked_lm_head_ce import can_use_chunked_lm_head_ce
     has_custom_transform = False
+    has_custom_loss = False
     if hasattr(output_layer, '_model'):
         from .gpt_model import GPTModel
-        has_custom_transform = type(output_layer._model)._forward_output_layer is not GPTModel._forward_output_layer
+        model_cls = type(output_layer._model)
+        has_custom_transform = model_cls._forward_output_layer is not GPTModel._forward_output_layer
+        has_custom_loss = model_cls.compute_language_model_loss is not GPTModel.compute_language_model_loss
     check_labels = labels if labels is not None else extra.get('input_ids')
+    num_chunks = 1 + int(getattr(config, 'mtp_num_layers', 0))
+    if hidden_states.dim() == 3 and num_chunks > 0 and hidden_states.shape[0] % num_chunks == 0:
+        per_head_shape = (hidden_states.shape[0] // num_chunks, hidden_states.shape[1], hidden_states.shape[2])
+    else:
+        per_head_shape = ()
     fp8_or_fp4_on_lm_head = (
         bool(getattr(config, 'fp8', None) or getattr(config, 'fp4', None))
         and not getattr(config, 'first_last_layers_bf16', False))
     use_chunked = (not getattr(config, 'fp16_lm_cross_entropy', False) and not fp8_or_fp4_on_lm_head
-                   and can_use_chunked_lm_head_ce(
+                   and not getattr(config, 'output_cross_entropy_loss', False) and can_use_chunked_lm_head_ce(
                        output_layer,
                        check_labels,
                        output_weight=output_weight,
                        runtime_gather_output=runtime_gather_output,
                        has_custom_output_transform=has_custom_transform,
+                       has_custom_loss=has_custom_loss,
+                       hidden_states_shape=per_head_shape,
+                       tp_group=extra.get('tp_group'),
                    ))
     if use_chunked:
         return _process_mtp_loss_chunked(
