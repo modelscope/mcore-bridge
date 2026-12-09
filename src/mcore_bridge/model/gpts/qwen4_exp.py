@@ -599,13 +599,16 @@ class Qwen4ExpBridge(Qwen3NextBridge):
                         targets.append((layer_num - 1, ple_emb))
         if not targets:
             return 0
+        loaded = 0
         with SafetensorLazyLoader(hf_model_dir) as loader:
             hf_sd = loader.get_state_dict()
             for layer_idx, ple_emb in targets:
                 layer_prefix = f'{self.hf_layers_prefix}.{layer_idx}.'
                 layer_sd = self._remove_prefix(hf_sd, layer_prefix)
                 ple_emb.fill_table_from_hf(layer_sd)
-        return len(targets)
+                if getattr(ple_emb, '_host_table_loaded', False):
+                    loaded += 1
+        return loaded
 
     def _set_layer_state(self, mg_layer, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         hf_prefix = f'{hf_prefix}{layer_idx}.'

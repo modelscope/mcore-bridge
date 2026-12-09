@@ -100,3 +100,14 @@ def test_load_offloaded_ple_tables_reloads_from_safetensors(monkeypatch, tmp_pat
     assert torch.allclose(emb.host_table, full_table)
     # Second call is a no-op because _host_table_loaded is already True
     assert bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path)) == 0
+
+    # Missing shards must return 0 (actual loaded count) and keep _host_table_loaded False
+    missing_emb = _make_offloaded_ngram_embedding(monkeypatch)
+    missing_layer = nn.Module()
+    missing_layer.layer_number = 99
+    missing_layer.ple = nn.Module()
+    missing_layer.ple.ple_embedding = missing_emb
+    missing_model = nn.Module()
+    missing_model.layer = missing_layer
+    assert bridge.load_offloaded_ple_tables([missing_model], str(tmp_path)) == 0
+    assert missing_emb._host_table_loaded is False
