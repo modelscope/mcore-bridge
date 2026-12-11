@@ -423,7 +423,15 @@ class ModelConfig(TransformerConfig):
             self.rotary_interleaved = False
         # Megatron asserts coeff is a per-layer list when load_balancing_type is a list; broadcast scalar.
         if isinstance(self.moe_router_load_balancing_type, list) and not isinstance(self.moe_aux_loss_coeff, list):
-            self.moe_aux_loss_coeff = [self.moe_aux_loss_coeff] * len(self.moe_router_load_balancing_type)
+            coeff = self.moe_aux_loss_coeff
+            self.moe_aux_loss_coeff = [coeff] * len(self.moe_router_load_balancing_type)
+            # Broadcasting the default 0.0 onto an aux-loss variant silently disables load balancing (router collapse).
+            if coeff == 0 and any(t not in ('none', None) for t in self.moe_router_load_balancing_type):
+                import warnings
+                warnings.warn(
+                    'moe_aux_loss_coeff=0 was broadcast to a per-layer list with an aux-loss '
+                    'moe_router_load_balancing_type; the load-balancing loss is silently zero (router collapse '
+                    'risk). Set an explicit positive --moe_aux_loss_coeff.', stacklevel=2)
         super().__post_init__()
 
         self._check_npu()
