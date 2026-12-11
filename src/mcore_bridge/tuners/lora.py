@@ -28,6 +28,7 @@ from typing import Any, List, Optional, Tuple
 
 from mcore_bridge.utils import get_current_device, get_logger
 
+from .cuda_grouped_lora import forward_te_grouped_linear
 from .npu_lora import NpuGroupedLoraLinear, is_expert_layer
 from .utils import tuners_sharded_state_dict
 
@@ -447,7 +448,9 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                 else:
                     self.base_layer.return_layernorm_output = True
                     (result, x), bias = self.base_layer(x, *args, **kwargs)
-        elif isinstance(self.base_layer, (TELinear, TEGroupedLinear, ColumnParallelLinear, RowParallelLinear)):
+        elif isinstance(self.base_layer, TEGroupedLinear):
+            result, bias = forward_te_grouped_linear(self.base_layer, x, *args, allow_trainable_wgrad=False, **kwargs)
+        elif isinstance(self.base_layer, (TELinear, ColumnParallelLinear, RowParallelLinear)):
             result, bias = self.base_layer(x, *args, **kwargs)
         elif isinstance(self.base_layer, TopKRouter):
             with self._patch_router_gating():
@@ -472,12 +475,22 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                     transformer_engine.pytorch.fp8_autocast(
                         enabled=False) if getattr(self.config, 'fp8_param', False) else nullcontext())
                 with fp8_context:
-                    lora_result = lora_A(dropout(x), *args, **kwargs) if isinstance(
-                        lora_A, (TEGroupedLinear, NpuGroupedLoraLinear)) else lora_A(dropout(x))
+                    if isinstance(lora_A, TEGroupedLinear):
+                        lora_result = forward_te_grouped_linear(
+                            lora_A, dropout(x), *args, allow_trainable_wgrad=True, **kwargs)
+                    elif isinstance(lora_A, NpuGroupedLoraLinear):
+                        lora_result = lora_A(dropout(x), *args, **kwargs)
+                    else:
+                        lora_result = lora_A(dropout(x))
                     if isinstance(lora_result, tuple):
                         lora_result = lora_result[0]
-                    lora_result = lora_B(lora_result, *args, **kwargs) if isinstance(
-                        lora_B, (TEGroupedLinear, NpuGroupedLoraLinear)) else lora_B(lora_result)
+                    if isinstance(lora_B, TEGroupedLinear):
+                        lora_result = forward_te_grouped_linear(
+                            lora_B, lora_result, *args, allow_trainable_wgrad=True, **kwargs)
+                    elif isinstance(lora_B, NpuGroupedLoraLinear):
+                        lora_result = lora_B(lora_result, *args, **kwargs)
+                    else:
+                        lora_result = lora_B(lora_result)
                 if isinstance(lora_result, tuple):
                     lora_result = lora_result[0]
                 lora_result = lora_result * scaling
