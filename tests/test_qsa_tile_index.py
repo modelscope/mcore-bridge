@@ -5,7 +5,7 @@ import pytest
 import random
 
 from mcore_bridge.model.modules.kernels import qsa_kernels as qk
-from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import build_tile_index, build_tile_index_pair
+from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import _tile_mask, build_tile_index, build_tile_index_pair
 
 torch = pytest.importorskip('torch')
 pytest.importorskip('triton')
@@ -140,3 +140,33 @@ def test_packed_cu_seqlens_alignment(cu, padded, total, expected):
     aligned = qk._packed_cu_seqlens(psp, total)
     assert aligned.tolist() == expected
     assert aligned.dtype == torch.long
+
+
+@pytest.mark.parametrize('T', [1, 7, 63, 64, 65, 127, 128, 129, 257])
+@pytest.mark.parametrize('bq', [16, 64])
+def test_tile_mask_off_grid_matches_padded_without_full_copy(T, bq, monkeypatch):
+    bk = 64
+    block_size = 4
+    nb = -(-T // block_size)
+    g = torch.Generator().manual_seed(T * 100 + bq)
+    sel = (torch.rand((T, nb), generator=g) < 0.15).to(torch.uint8)
+    block_first = torch.arange(nb, dtype=torch.long) * block_size
+    block_last = (block_first + block_size - 1).clamp(max=T - 1)
+
+    # Reference implementation using F.pad
+    nqt = -(-T // bq)
+    nkt = -(-T // bk)
+    pad_q = nqt * bq - T
+    sel_padded = torch.nn.functional.pad(sel, (0, 0, 0, pad_q)) if pad_q else sel
+    picked_ref = sel_padded.view(nqt, bq, nb).amax(dim=1).to(torch.int32)
+    ref = torch.zeros(nqt, nkt, dtype=torch.int32)
+    ref.index_add_(1, block_first // bk, picked_ref)
+    ref.index_add_(1, block_last // bk, picked_ref)
+    ref = ref > 0
+
+    def _forbid_pad(*args, **kwargs):
+        raise AssertionError('_tile_mask must not call torch.nn.functional.pad')
+
+    monkeypatch.setattr(torch.nn.functional, 'pad', _forbid_pad)
+    got = _tile_mask(sel, block_first, block_last, bq, bk)
+    assert torch.equal(got, ref)
