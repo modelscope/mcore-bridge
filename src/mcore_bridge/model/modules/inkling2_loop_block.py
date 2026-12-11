@@ -1087,7 +1087,7 @@ class Inkling2LoopBlock(TransformerBlock):
             spec = TransformerBlockSubmodules(layer_specs=[get_layer_spec()] * config.num_layers)
         # The base builds `self.layers` from the spec, owns `input_tensor`, `pg_collection`
         # and the pipeline bookkeeping; only the looped forward stays ours.
-        super().__init__(config, spec, post_layer_norm, pre_process, post_process, pg_collection, vp_stage, name)
+        super().__init__(config, spec, post_layer_norm, pre_process, post_process, pg_collection, vp_stage)
         _patch_bounded_fused_adam()
         self.hf_config = deepcopy(config.hf_config.text_config)
         # Our attention never goes through transformers' dispatch; pinning eager keeps any HF
