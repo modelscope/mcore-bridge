@@ -2134,7 +2134,10 @@ class GPTBridge:
                         logger.info(f'{self.hf_score_key} not found in the checkpoint; '
                                     'randomly initializing the sequence-classification head.')
             elif to_mcore and lm_model.output_layer.weight is not None:
-                self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, self.hf_embed_key, to_mcore)
+                # Untied causal_lm head is a distinct lm_head, not the embedding; loading the embedding
+                # here corrupts logits (tied models have output_layer.weight is None and skip this).
+                head_key = self.hf_lm_head_key if self.hf_lm_head_key in hf_state_dict else self.hf_embed_key
+                self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, head_key, to_mcore)
         self._set_final_layernorm(lm_model, hf_state_dict, to_mcore)
 
         if to_mcore:
