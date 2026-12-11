@@ -14,6 +14,8 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import WrappedTensor, deprecate_inference_params, get_pg_rank, make_viewless_tensor
 from typing import List, Optional, Set, Union, cast
 
+from .full_recompute_cpu_offload import FullRecomputeCPUOffloadChain, get_full_recompute_offload_layers
+
 try:
     from megatron.core.transformer.hyper_connection import HyperConnectionModule, learned_output_contract
 except ImportError:
@@ -152,6 +154,8 @@ class TransformerBlock(McoreTransformerBlock):
         _extra_flat_tensors = []
         _extra_schemas = [_checkpoint_flatten(v, _extra_flat_tensors) for v in kwargs.values()]
 
+        _offload_chain = FullRecomputeCPUOffloadChain(get_full_recompute_offload_layers())
+
         def checkpoint_handler(forward_func):
             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
 
@@ -169,28 +173,29 @@ class TransformerBlock(McoreTransformerBlock):
                 )
 
             # TODO: check if fp4 is supported in this case
-            if self.config.fp8 or self.config.fp4:
-                return te_checkpoint(
-                    wrapped_forward,
-                    self.config.distribute_saved_activations,
-                    tensor_parallel.random.get_cuda_rng_tracker,
-                    self.pg_collection.tp,
-                    hidden_states,
-                    context,
-                    context_mask,
-                    padding_mask,
-                    *_extra_flat_tensors,
-                )
-            else:
-                return tensor_parallel.checkpoint(
-                    wrapped_forward,
-                    self.config.distribute_saved_activations,
-                    hidden_states,
-                    context,
-                    context_mask,
-                    padding_mask,
-                    *_extra_flat_tensors,
-                )
+            with _offload_chain.checkpoint_scope(hidden_states):
+                if self.config.fp8 or self.config.fp4:
+                    return te_checkpoint(
+                        wrapped_forward,
+                        self.config.distribute_saved_activations,
+                        tensor_parallel.random.get_cuda_rng_tracker,
+                        self.pg_collection.tp,
+                        hidden_states,
+                        context,
+                        context_mask,
+                        padding_mask,
+                        *_extra_flat_tensors,
+                    )
+                else:
+                    return tensor_parallel.checkpoint(
+                        wrapped_forward,
+                        self.config.distribute_saved_activations,
+                        hidden_states,
+                        context,
+                        context_mask,
+                        padding_mask,
+                        *_extra_flat_tensors,
+                    )
 
         if self.config.recompute_method == 'uniform':
             # Uniform recompute: divide layers into chunks and checkpoint each chunk's
