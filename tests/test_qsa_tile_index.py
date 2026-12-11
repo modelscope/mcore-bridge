@@ -1,14 +1,20 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU-only: a packed selection must attend exactly its keys, and the tile map must
-list every attended key's tile."""
+"""CPU + CUDA tests: a packed selection must attend exactly its keys, and the tile map must
+list every attended key's tile (including the bit-packed Triton kernels on CUDA)."""
 import pytest
 import random
 
-from mcore_bridge.model.modules.kernels import qsa_kernels as qk
-from mcore_bridge.model.modules.kernels.qsa_block_sparse_attn import build_tile_index, build_tile_index_pair
-
 torch = pytest.importorskip('torch')
 pytest.importorskip('triton')
+
+from mcore_bridge.model.modules.kernels import qsa_block_sparse_attn as qbs  # noqa: E402
+from mcore_bridge.model.modules.kernels import qsa_kernels as qk  # noqa: E402
+
+_tile_mask = qbs._tile_mask
+build_bitpacked_sel = qbs.build_bitpacked_sel
+build_tile_index = qbs.build_tile_index
+build_tile_index_pair = qbs.build_tile_index_pair
+qsa_block_sparse_attention = qbs.qsa_block_sparse_attention
 
 BQ = 64
 _rng = random.Random(0)
@@ -60,8 +66,14 @@ def _admitted(layout, idx, block_size, sel, lo, hi):
     tok_base = layout.token_start
     blk_base = layout.token_block_start
     blk = blk_base.unsqueeze(1) + (keys[None, :] - tok_base.unsqueeze(1)) // block_size
-    inside = (blk >= 0) & (blk < sel.shape[1])
-    gathered = torch.gather(sel.long(), 1, blk.clamp(0, sel.shape[1] - 1))
+    if sel.dtype == torch.int32:
+        inside = (blk >= 0) & (blk < layout.num_blocks)
+        clamped = blk.clamp(0, max(layout.num_blocks - 1, 0))
+        words = torch.gather(sel.to(torch.int64), 1, clamped >> 5)
+        gathered = (words >> (clamped & 31)) & 1
+    else:
+        inside = (blk >= 0) & (blk < sel.shape[1])
+        gathered = torch.gather(sel.long(), 1, blk.clamp(0, sel.shape[1] - 1))
     return (gathered != 0) & inside & (keys[None, :] >= lo[:, None]) & (keys[None, :] <= hi[:, None])
 
 
@@ -140,3 +152,159 @@ def test_packed_cu_seqlens_alignment(cu, padded, total, expected):
     aligned = qk._packed_cu_seqlens(psp, total)
     assert aligned.tolist() == expected
     assert aligned.dtype == torch.long
+
+
+def _dense_uint8_sel(idx, blk_base, tok_base, num_blocks, ratio):
+    sel_u8 = torch.zeros(idx.shape[0], num_blocks, dtype=torch.uint8, device=idx.device)
+    valid = idx >= 0
+    if bool(valid.any()):
+        rows = torch.arange(idx.shape[0], device=idx.device).unsqueeze(1).expand_as(idx)
+        blk = (blk_base.unsqueeze(1).long() +
+               (idx - tok_base.unsqueeze(1)).div(ratio, rounding_mode='floor')).clamp_(0, num_blocks - 1)
+        sel_u8[rows[valid], blk[valid]] = 1
+    return sel_u8
+
+
+@pytest.mark.parametrize('lens,ratio', PACKS[:6], ids=lambda x: str(x))
+def test_bitpacked_sel_matches_uint8_tile_lists(lens, ratio):
+    layout, idx = _selection_rows(lens, ratio)
+    sel_packed, _lo, _hi, blk_base, tok_base, block_first, block_last = qk._block_form(idx, layout, ratio)
+    assert sel_packed.dtype == torch.int32
+    assert sel_packed.shape == (idx.shape[0], (layout.num_blocks + 31) // 32)
+
+    sel_u8 = _dense_uint8_sel(idx, blk_base, tok_base, layout.num_blocks, ratio)
+
+    for bk in (64, 32):
+        p_kl, p_kc, p_ql, p_qc = build_tile_index_pair(sel_packed, block_first, block_last, BQ, bk)
+        u_kl, u_kc, u_ql, u_qc = build_tile_index_pair(sel_u8, block_first, block_last, BQ, bk)
+        assert torch.equal(p_kl, u_kl) and torch.equal(p_kc, u_kc)
+        assert torch.equal(p_ql, u_ql) and torch.equal(p_qc, u_qc)
+
+
+CUDA_PACKS = [
+    *PACKS,
+    ([260, 131], 4),  # nb > 64: exercises word boundaries and bit 31 (int32 sign bit)
+    ([65, 33, 129, 7], 3),  # non-power-of-two ratio across multiple words
+]
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+
+
+@requires_cuda
+@pytest.mark.parametrize('lens,ratio', CUDA_PACKS, ids=lambda x: str(x))
+@pytest.mark.parametrize('idx_dtype', [torch.int64, torch.int32])
+def test_cuda_bitpacked_sel_matches_cpu_and_uint8(lens, ratio, idx_dtype):
+    layout_cpu, idx_cpu = _selection_rows(lens, ratio)
+    # Explicitly force bit 31 (and bit 63 when present) to be set in at least one row
+    # so signed int32 bit-shift behavior is verified on GPU.
+    if layout_cpu.num_blocks > 31:
+        extra_cols = [int(layout_cpu.block_first_token[31])]
+        if layout_cpu.num_blocks > 63:
+            extra_cols.append(int(layout_cpu.block_first_token[63]))
+        pad = torch.full((idx_cpu.shape[0], len(extra_cols)), -1, dtype=idx_cpu.dtype)
+        for col, tok in enumerate(extra_cols):
+            # pick a query belonging to the same sequence as tok
+            seq_start = int(layout_cpu.token_start[tok])
+            q_row = int((layout_cpu.token_start == seq_start).nonzero()[-1])
+            pad[q_row, col] = tok
+        idx_cpu = torch.cat([idx_cpu, pad], dim=1)
+
+    sel_cpu, _, _, blk_base_cpu, tok_base_cpu, _, _ = qk._block_form(idx_cpu, layout_cpu, ratio)
+    sel_u8_cpu = _dense_uint8_sel(idx_cpu, blk_base_cpu, tok_base_cpu, layout_cpu.num_blocks, ratio)
+
+    cu = torch.tensor([0, *lens], dtype=torch.long, device='cuda').cumsum(0)
+    layout_gpu = qk._PackedBlockLayout(cu, ratio, 'cuda')
+    idx_gpu = idx_cpu.to(device='cuda', dtype=idx_dtype)
+    sel_gpu, _, _, _, _, _, _ = qk._block_form(idx_gpu, layout_gpu, ratio)
+
+    assert sel_gpu.device.type == 'cuda'
+    assert sel_gpu.dtype == torch.int32
+    assert sel_gpu.shape == sel_cpu.shape
+    assert torch.equal(sel_gpu.cpu(), sel_cpu)
+
+    shifts = torch.arange(32, dtype=torch.int64)
+    unpacked = ((sel_gpu.cpu().to(torch.int64).unsqueeze(-1) >> shifts) & 1).view(idx_cpu.shape[0],
+                                                                                  -1)[:, :layout_cpu.num_blocks]
+    assert torch.equal(unpacked.to(torch.uint8), sel_u8_cpu)
+
+
+@requires_cuda
+@pytest.mark.parametrize('lens,ratio', CUDA_PACKS, ids=lambda x: str(x))
+def test_cuda_bitpacked_tile_mask_matches_uint8_and_cpu(lens, ratio):
+    layout_cpu, idx_cpu = _selection_rows(lens, ratio)
+    # Zero out an entire query tile when T > BQ to cover all-empty (-1) CP padding tiles.
+    if idx_cpu.shape[0] > BQ:
+        idx_cpu = idx_cpu.clone()
+        idx_cpu[:BQ] = -1
+
+    sel_cpu, _, _, _, _, bf_cpu, bl_cpu = qk._block_form(idx_cpu, layout_cpu, ratio)
+    cu = torch.tensor([0, *lens], dtype=torch.long, device='cuda').cumsum(0)
+    layout_gpu = qk._PackedBlockLayout(cu, ratio, 'cuda')
+    idx_gpu = idx_cpu.cuda()
+    sel_gpu, _, _, blk_base_gpu, tok_base_gpu, bf_gpu, bl_gpu = qk._block_form(idx_gpu, layout_gpu, ratio)
+    sel_u8_gpu = _dense_uint8_sel(idx_gpu, blk_base_gpu, tok_base_gpu, layout_gpu.num_blocks, ratio)
+
+    for bk in (64, 32):
+        mask_packed_gpu = _tile_mask(sel_gpu, bf_gpu, bl_gpu, BQ, bk)
+        mask_u8_gpu = _tile_mask(sel_u8_gpu, bf_gpu, bl_gpu, BQ, bk)
+        mask_cpu = _tile_mask(sel_cpu, bf_cpu, bl_cpu, BQ, bk)
+        assert mask_packed_gpu.device.type == 'cuda'
+        assert mask_packed_gpu.dtype == torch.bool
+        assert torch.equal(mask_packed_gpu, mask_u8_gpu)
+        assert torch.equal(mask_packed_gpu.cpu(), mask_cpu)
+
+        p_kl, p_kc = build_tile_index(sel_gpu, bf_gpu, bl_gpu, BQ, bk)
+        u_kl, u_kc = build_tile_index(sel_u8_gpu, bf_gpu, bl_gpu, BQ, bk)
+        assert torch.equal(p_kl, u_kl) and torch.equal(p_kc, u_kc)
+
+        p_kl, p_kc, p_ql, p_qc = build_tile_index_pair(sel_gpu, bf_gpu, bl_gpu, BQ, bk)
+        u_kl, u_kc, u_ql, u_qc = build_tile_index_pair(sel_u8_gpu, bf_gpu, bl_gpu, BQ, bk)
+        assert torch.equal(p_kl, u_kl) and torch.equal(p_kc, u_kc)
+        assert torch.equal(p_ql, u_ql) and torch.equal(p_qc, u_qc)
+
+
+@requires_cuda
+def test_cuda_bitpacked_sel_empty_and_all_pad():
+    T, nb = 280, 70
+    blk_base = torch.zeros(T, dtype=torch.int32, device='cuda')
+    tok_base = torch.zeros(T, dtype=torch.int32, device='cuda')
+    idx_pad = torch.full((T, 16), -1, dtype=torch.int64, device='cuda')
+    sel_pad = build_bitpacked_sel(idx_pad, blk_base, tok_base, nb, 4)
+    assert sel_pad.shape == (T, (nb + 31) // 32)
+    assert int(sel_pad.abs().sum().item()) == 0
+
+    bf = torch.arange(nb, dtype=torch.int32, device='cuda') * 4
+    bl = (bf + 3).clamp_max(T - 1)
+    mask = _tile_mask(sel_pad, bf, bl, BQ, 64)
+    assert not bool(mask.any().item())
+
+
+@requires_cuda
+@pytest.mark.parametrize('lens,ratio', [([61, 128], 4), ([260, 131], 4), ([65, 33, 129, 7], 3)], ids=lambda x: str(x))
+def test_cuda_qsa_block_sparse_attention_bitpacked_matches_uint8(lens, ratio):
+    _, idx_cpu = _selection_rows(lens, ratio)
+    cu = torch.tensor([0, *lens], dtype=torch.long, device='cuda').cumsum(0)
+    layout_gpu = qk._PackedBlockLayout(cu, ratio, 'cuda')
+    idx_gpu = idx_cpu.cuda()
+    sel_packed, lo, hi, blk_base, tok_base, bf, bl = qk._block_form(idx_gpu, layout_gpu, ratio)
+    sel_u8 = _dense_uint8_sel(idx_gpu, blk_base, tok_base, layout_gpu.num_blocks, ratio)
+
+    T, hq, hkv, d = idx_gpu.shape[0], 4, 2, 64
+    scale = d**-0.5
+    g = torch.Generator(device='cuda').manual_seed(42)
+    q0 = torch.randn(T, hq, d, device='cuda', dtype=torch.bfloat16, generator=g)
+    k0 = torch.randn(T, hkv, d, device='cuda', dtype=torch.bfloat16, generator=g)
+    v0 = torch.randn(T, hkv, d, device='cuda', dtype=torch.bfloat16, generator=g)
+    dout = torch.randn(T, hq, d, device='cuda', dtype=torch.bfloat16, generator=g)
+
+    q_p, k_p, v_p = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+    q_u, k_u, v_u = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+
+    o_p = qsa_block_sparse_attention(q_p, k_p, v_p, sel_packed, lo, hi, blk_base, tok_base, bf, bl, scale, ratio)
+    o_u = qsa_block_sparse_attention(q_u, k_u, v_u, sel_u8, lo, hi, blk_base, tok_base, bf, bl, scale, ratio)
+    o_p.backward(dout)
+    o_u.backward(dout)
+
+    assert torch.allclose(o_p, o_u, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(q_p.grad, q_u.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(k_p.grad, k_u.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(v_p.grad, v_u.grad, atol=1e-4, rtol=1e-4)
