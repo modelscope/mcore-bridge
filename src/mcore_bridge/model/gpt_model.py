@@ -356,7 +356,6 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[torch.Tensor] = None,
-        mtp_labels: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoeder and finally into the post
@@ -367,9 +366,6 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         Args:
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
-            mtp_labels: Targets for the MTP heads only, same already-shifted layout as ``labels``.
-                Lets callers that compute the main loss outside the model (RL, ``labels=None``)
-                train the MTP heads. Ignored when ``labels`` is given.
         """
         if self.config.position_embedding_type == 'mrope' and position_ids.ndim == 2:  # qwen3_asr
             position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
@@ -445,7 +441,6 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             input_ids=input_ids,
             position_ids=position_ids,
             labels=labels,
-            mtp_labels=mtp_labels,
             rotary_pos_emb=rotary_pos_emb,
             rotary_pos_cos=rotary_pos_cos,
             rotary_pos_sin=rotary_pos_sin,
@@ -541,15 +536,12 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                      runtime_gather_output=None,
                      extra_block_kwargs=None,
                      inference_context=None,
-                     mtp_labels=None,
                      **kwargs):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
         Applies Multi-Token Prediction if enabled, generates output logits through
         the output layer, and computes language model loss when labels are provided.
 
-        ``mtp_labels`` drives the MTP heads when the main loss is *not* computed here. See
-        :meth:`forward` for the layout; it is ignored once ``labels`` is available.
         """
         if not self.post_process:
             if self.config.is_multimodal and self.config.mtp_num_layers:
@@ -569,7 +561,6 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             # A classification / embedding head has no next-token target, so neither the main loss
             # nor the MTP heads have anything to train against.
             labels = None
-            mtp_labels = None
         in_inference_mode = inference_context is not None and not self.training
         if in_inference_mode:
             assert runtime_gather_output, 'Inference must always gather TP logits'
@@ -579,9 +570,9 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        # MTP targets come from ``labels`` when the main loss is computed here (SFT), else from
-        # ``mtp_labels`` (RL computes the policy loss outside and passes ``labels=None``).
-        mtp_targets = labels if labels is not None else mtp_labels
+        # MTP targets come from ``labels``; an RL pass that computes the main loss outside can
+        # derive them from ``input_ids`` below.
+        mtp_targets = labels
         if mtp_targets is None and loss_mask is not None:
             # A loss_mask-only pass (the caller computes the main loss outside): derive the targets from
             # ``input_ids`` the way upstream ``process_mtp_loss`` does, label[i] = input_ids[i + 1], and roll
