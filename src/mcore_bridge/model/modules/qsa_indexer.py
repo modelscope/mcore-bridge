@@ -48,12 +48,14 @@ def _stable_topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
+def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, query_positions=None):
     """Score each packed document against its own complete blocks.
 
     Return pack-space block IDs with the same padded width as global scoring.
     Invalid entries are identified by ``keep``, including documents without a
     complete block. Stable sorting retains the earlier block on score ties.
+    When ``query_positions`` ``[TQ]`` is provided (CP query sharding), ``q`` holds
+    only those ``TQ`` queries and only their rows are scored and returned.
     """
     total, heads, dim = q.shape
     k = min(block_topk, block_keys.shape[0])
@@ -62,6 +64,7 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
     boundaries = cu_seqlens.tolist()
     block_start = 0
     scale = math.sqrt(dim)
+    q_pos = None if query_positions is None else query_positions.to(device=q.device, dtype=torch.long).reshape(-1)
     for doc_start, doc_end in zip(boundaries, boundaries[1:]):
         blocks = (doc_end - doc_start) // compress_ratio
         block_end = block_start + blocks
@@ -70,16 +73,31 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
             keys = block_keys[block_start:block_end].float()
             block_ids = torch.arange(blocks, device=q.device)
             chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (heads * blocks * 4))
-            for start in range(doc_start, doc_end, chunk):
-                end = min(start + chunk, doc_end)
-                scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
-                scores = torch.relu(scores).sum(dim=1) / scale
-                visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
-                valid = block_ids[None, :] < visible[:, None]
-                scores.masked_fill_(~valid, float('-inf'))
-                selected = _stable_topk_indices(scores, local_k)
-                top_blocks[start:end, :local_k] = selected + block_start
-                keep[start:end, :local_k] = valid.gather(1, selected)
+            if q_pos is None:
+                for start in range(doc_start, doc_end, chunk):
+                    end = min(start + chunk, doc_end)
+                    scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
+                    scores = torch.relu(scores).sum(dim=1) / scale
+                    visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
+                    valid = block_ids[None, :] < visible[:, None]
+                    scores.masked_fill_(~valid, float('-inf'))
+                    selected = _stable_topk_indices(scores, local_k)
+                    top_blocks[start:end, :local_k] = selected + block_start
+                    keep[start:end, :local_k] = valid.gather(1, selected)
+            else:
+                local_rows = torch.nonzero((q_pos >= doc_start) & (q_pos < doc_end), as_tuple=False).squeeze(-1)
+                n_local = local_rows.numel()
+                for i0 in range(0, n_local, chunk):
+                    rows_c = local_rows[i0:i0 + chunk]
+                    pos_c = q_pos[rows_c]
+                    scores = torch.einsum('thd,kd->thk', q[rows_c].float(), keys)
+                    scores = torch.relu(scores).sum(dim=1) / scale
+                    visible = (pos_c - doc_start + 1) // compress_ratio
+                    valid = block_ids[None, :] < visible[:, None]
+                    scores.masked_fill_(~valid, float('-inf'))
+                    selected = _stable_topk_indices(scores, local_k)
+                    top_blocks[rows_c, :local_k] = selected + block_start
+                    keep[rows_c, :local_k] = valid.gather(1, selected)
         block_start = block_end
     return top_blocks, keep
 
@@ -88,7 +106,7 @@ class QSAIndexer(nn.Module):
     """QSA block selection: score compressed key blocks, keep the top-k per query.
 
     ``_score_and_topk_blocks`` is shared by ``selection_as_mask`` ([b,1,s,s] bool) and
-    ``selection_as_token_indices`` ([b,s,K] int64) so both encodings select the same key set.
+    ``selection_as_token_indices`` ([b,sq,K] int32) so both encodings select the same key set.
     ``select_token_indices_thd`` is a separate thd implementation (per-document causal prefix;
     TE rejects arbitrary masks under thd). Dispatch: sbhd+CP==1 -> mask; thd or CP>1 -> indices.
     """
@@ -133,7 +151,7 @@ class QSAIndexer(nn.Module):
                            'select_token_indices_thd, not forward.')
 
     @torch.no_grad()
-    def _score_and_topk_blocks(self, hidden_states: torch.Tensor, freqs: torch.Tensor):
+    def _score_and_topk_blocks(self, hidden_states: torch.Tensor, freqs: torch.Tensor, query_positions=None):
         """The selection itself: score every (query, block) pair and keep the top-k.
 
         Shared by ``selection_as_mask`` / ``selection_as_token_indices`` so both
@@ -184,7 +202,15 @@ class QSAIndexer(nn.Module):
             return torch.cat((t_rope, t_pass), dim=-1)
 
         # queries rotate at their own position: cos [bf, s, rot] -> [bf, s, 1, rot]
-        q = apply_rope(q, cos.unsqueeze(2), sin.unsqueeze(2))
+        if query_positions is not None:
+            q_pos = query_positions.to(device=device, dtype=torch.long).reshape(-1)
+            q = apply_rope(q[:, q_pos], cos[:, q_pos].unsqueeze(2), sin[:, q_pos].unsqueeze(2))
+            sq = q_pos.numel()
+            n_blocks = (q_pos + 1) // R
+        else:
+            q = apply_rope(q, cos.unsqueeze(2), sin.unsqueeze(2))
+            sq = s
+            n_blocks = (torch.arange(s, device=device) + 1) // R
 
         # ---- pool every block once (shared across queries) ----
         usable = max_blocks * R
@@ -196,15 +222,14 @@ class QSAIndexer(nn.Module):
         block_keys = apply_rope(pooled, cos[:, starts], sin[:, starts])  # [b, nb, d]
 
         # Bound score workspace by queries, preserving all candidate blocks.
-        chunk_size = max(1, min(s, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, b * self.index_n_heads * max_blocks * 4)))
-        n_blocks = (torch.arange(s, device=device) + 1) // R
+        chunk_size = max(1, min(sq, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, b * self.index_n_heads * max_blocks * 4)))
         block_ids = torch.arange(max_blocks, device=device)
         k = min(self.block_topk, max_blocks)
-        top_blocks = torch.empty((b, s, k), dtype=torch.long, device=device)
-        keep = torch.empty((b, s, k), dtype=torch.bool, device=device)
+        top_blocks = torch.empty((b, sq, k), dtype=torch.long, device=device)
+        keep = torch.empty((b, sq, k), dtype=torch.bool, device=device)
         keys_float = block_keys.float()
-        for start in range(0, s, chunk_size):
-            end = min(start + chunk_size, s)
+        for start in range(0, sq, chunk_size):
+            end = min(start + chunk_size, sq)
             scores = torch.einsum('bqhd,bkd->bqhk', q[:, start:end].float(), keys_float)
             scores = torch.relu(scores).sum(dim=2) / math.sqrt(self.index_head_dim)
             scores = scores.masked_fill((block_ids[None, :] >= n_blocks[start:end, None])[None], float('-inf'))
@@ -253,49 +278,56 @@ class QSAIndexer(nn.Module):
         return ~allowed.unsqueeze(1)  # True == masked out
 
     @torch.no_grad()
-    def selection_as_token_indices(self, hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def selection_as_token_indices(self,
+                                   hidden_states: torch.Tensor,
+                                   freqs: torch.Tensor,
+                                   query_positions=None) -> torch.Tensor:
         """Encode the selection as token indices for the sparse kernel.
 
         Returns:
-            ``[b, s, K]`` int64 (``K = block_topk*R + R``) with ``-1`` marking
+            ``[b, sq, K]`` int32 (``K = block_topk*R + R``) with ``-1`` marking
             unused slots, or ``None`` when selection is a no-op. Indices live in
             per-sample sequence space, matching ``qsa_sparse_attention``'s sbhd
-            branch. Top-block tokens and the query's own partial-block tail are
-            disjoint, so the kernel attends each selected key exactly once.
+            branch. When ``query_positions`` is provided (CP query sharding),
+            only those ``sq`` local queries are scored and returned.
 
         Same layout constraints as ``selection_as_mask`` (causal, unpacked).
         """
-        core = self._score_and_topk_blocks(hidden_states, freqs)
+        core = self._score_and_topk_blocks(hidden_states, freqs, query_positions=query_positions)
         if core is None:
             return None
         top_blocks, keep, n_blocks = core
         s, b, _ = hidden_states.shape
+        sq = top_blocks.shape[1]
         R = self.compress_ratio
         device = hidden_states.device
         k = top_blocks.shape[-1]
         arange_r = torch.arange(R, device=device)
 
-        # top-k blocks expanded to tokens: [b, s, k, R] -> [b, s, k*R]; dropped
+        # top-k blocks expanded to tokens: [b, sq, k, R] -> [b, sq, k*R]; dropped
         # (-inf) slots carry -1 so the kernel skips them.
         tok = top_blocks.unsqueeze(-1) * R + arange_r
         top_idx = tok.flatten(-2)
-        top_keep = keep.unsqueeze(-1).expand(-1, -1, -1, R).reshape(b, s, k * R)
+        top_keep = keep.unsqueeze(-1).expand(-1, -1, -1, R).reshape(b, sq, k * R)
         top_idx = torch.where(top_keep, top_idx, top_idx.new_full((), -1))
 
-        # tail: the query's own partial block, causally truncated: [b, s, R]
-        pos = torch.arange(s, device=device)
-        tail_idx = (n_blocks * R)[:, None] + arange_r[None, :]  # [s, R]
+        # tail: the query's own partial block, causally truncated: [b, sq, R]
+        pos = torch.arange(
+            s, device=device) if query_positions is None else query_positions.to(
+                device=device, dtype=torch.long).reshape(-1)
+        tail_idx = (n_blocks * R)[:, None] + arange_r[None, :]  # [sq, R]
         tail_idx = torch.where(tail_idx <= pos[:, None], tail_idx, tail_idx.new_full((), -1))
-        tail_idx = tail_idx[None].expand(b, s, R)
+        tail_idx = tail_idx[None].expand(b, sq, R)
 
-        return torch.cat([top_idx, tail_idx], dim=-1).to(torch.int64)
+        return torch.cat([top_idx, tail_idx], dim=-1).to(torch.int32)
 
     @torch.no_grad()
     def select_token_indices_thd(self,
                                  hidden_tok: torch.Tensor,
                                  freqs: torch.Tensor,
                                  cu_seqlens: torch.Tensor,
-                                 force_materialize: bool = False) -> torch.Tensor:
+                                 force_materialize: bool = False,
+                                 query_positions=None) -> torch.Tensor:
         """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
         prefix is per-document (from ``cu_seqlens``) and the batch dim is flattened into ``T``.
 
@@ -306,10 +338,11 @@ class QSAIndexer(nn.Module):
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
 
         Returns:
-            ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1`` unused; every
-            index stays inside its query's document and causal prefix. ``None`` when selection
-            is a no-op for every document, unless ``force_materialize`` is set (thd under CP,
-            where TE's packed fallback has no usable backend on sm100).
+            ``[TQ, K]`` int32 pack-space indices (``K = block_topk*R + R``), ``-1`` unused
+            (``TQ == T`` when ``query_positions`` is ``None``); every index stays inside its
+            query's document and causal prefix. ``None`` when selection is a no-op for every
+            document, unless ``force_materialize`` is set (thd under CP, where TE's packed
+            fallback has no usable backend on sm100).
         """
         T, _ = hidden_tok.shape
         R = self.compress_ratio
@@ -328,7 +361,10 @@ class QSAIndexer(nn.Module):
         qk = self.index_qk_proj(hidden_tok)[0]
         q, token_k = torch.split(
             qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
+        q_pos = None if query_positions is None else query_positions.to(device=device, dtype=torch.long).reshape(-1)
         q = q.view(T, self.index_n_heads, self.index_head_dim)
+        if q_pos is not None:
+            q = q.index_select(0, q_pos)
         raw_keys = token_k.view(T, self.index_kv_heads, self.index_head_dim).squeeze(1)  # [T, d]
         q = self.q_layernorm(q)
 
@@ -345,7 +381,10 @@ class QSAIndexer(nn.Module):
             t_rope = (t_rope * cos_) + (_rotate_half(t_rope) * sin_)
             return torch.cat((t_rope, t_pass), dim=-1)
 
-        q = apply_rope(q, cos.unsqueeze(1), sin.unsqueeze(1))  # [T, nh, d]
+        if q_pos is not None:
+            q = apply_rope(q, cos.index_select(0, q_pos).unsqueeze(1), sin.index_select(0, q_pos).unsqueeze(1))
+        else:
+            q = apply_rope(q, cos.unsqueeze(1), sin.unsqueeze(1))  # [T, nh, d]
 
         # ---- pool complete blocks in pack space (shared across queries) ----
         NB = int(full_blocks.sum().item())
@@ -367,21 +406,28 @@ class QSAIndexer(nn.Module):
         block_keys = apply_rope(pooled, cos[first_pack], sin[first_pack])  # [NB, d]
 
         # ---- score only in-document blocks, chunked over queries ----
-        q_nblocks = (pos_in_doc + 1) // R  # [T]
-        top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
+        tq = q.shape[0]
+        top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk, query_positions=q_pos)
         k = top_blocks.shape[1]
 
         # ---- top-k blocks -> token indices ----
         arange_r = torch.arange(R, device=device)
-        base = cu_seqlens[block_doc[top_blocks]].long() + block_in_doc_idx[top_blocks] * R  # [T, k]
-        top_idx = (base.unsqueeze(-1) + arange_r).flatten(-2)  # [T, k*R]
-        top_keep = keep.unsqueeze(-1).expand(-1, -1, R).reshape(T, k * R)
+        base = cu_seqlens[block_doc[top_blocks]].long() + block_in_doc_idx[top_blocks] * R  # [tq, k]
+        top_idx = (base.unsqueeze(-1) + arange_r).flatten(-2)  # [tq, k*R]
+        top_keep = keep.unsqueeze(-1).expand(-1, -1, R).reshape(tq, k * R)
         top_idx = torch.where(top_keep, top_idx, top_idx.new_full((), -1))
 
         # ---- tail: the query's own partial block, causally truncated ----
-        tail_base = cu_seqlens[token_doc].long() + q_nblocks * R  # [T]
-        tail_idx = tail_base.unsqueeze(-1) + arange_r[None, :]  # [T, R]
-        token_pos = torch.arange(T, device=device)
+        if q_pos is not None:
+            q_doc = token_doc.index_select(0, q_pos)
+            q_nblocks = (pos_in_doc.index_select(0, q_pos) + 1) // R
+            token_pos = q_pos
+        else:
+            q_doc = token_doc
+            q_nblocks = (pos_in_doc + 1) // R
+            token_pos = torch.arange(T, device=device)
+        tail_base = cu_seqlens[q_doc].long() + q_nblocks * R  # [tq]
+        tail_idx = tail_base.unsqueeze(-1) + arange_r[None, :]  # [tq, R]
         tail_idx = torch.where(tail_idx <= token_pos[:, None], tail_idx, tail_idx.new_full((), -1))
 
-        return torch.cat([top_idx, tail_idx], dim=-1).to(torch.int64)
+        return torch.cat([top_idx, tail_idx], dim=-1).to(torch.int32)

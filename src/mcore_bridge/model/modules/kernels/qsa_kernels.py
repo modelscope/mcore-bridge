@@ -151,32 +151,47 @@ class _PackedBlockLayout:
             0, block_seq)) - 1
 
 
-def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
+def _block_form(indices, layout: _PackedBlockLayout, block_size: int, query_positions=None):
     """Rows -> ``(sel, lo, hi, blk_base, tok_base, block_first, block_last)``: a
     token's block id is ``blk_base + (token - tok_base) // R`` and ``lo``/``hi`` is
-    ``[sequence start, query position]`` (block membership supplies the holes)."""
+    ``[sequence start, query position]`` (block membership supplies the holes).
+
+    When ``query_positions`` ``[TQ]`` is provided (CP query sharding), each row
+    corresponds to a local query whose global pack-space position is
+    ``query_positions[row]``; ``sel`` has only ``TQ`` rows instead of ``TK``.
+    """
     device = indices.device
     total = indices.shape[0]
-    tok_base = layout.token_start.to(torch.int32)
-    blk_base = layout.token_block_start.to(torch.int32)
+    if query_positions is None:
+        tok_base = layout.token_start.to(torch.int32)
+        blk_base = layout.token_block_start.to(torch.int32)
+        hi = torch.arange(total, dtype=torch.int32, device=device)
+    else:
+        q_pos = query_positions.to(device=device, dtype=torch.long).reshape(-1)
+        if q_pos.numel() != total:
+            raise ValueError(f'QSA query_positions length {q_pos.numel()} != indices rows {total}.')
+        tok_base = layout.token_start.index_select(0, q_pos).to(torch.int32)
+        blk_base = layout.token_block_start.index_select(0, q_pos).to(torch.int32)
+        hi = q_pos.to(torch.int32)
     sel = torch.zeros(total, layout.num_blocks, dtype=torch.uint8, device=device)
     valid = indices >= 0
     if bool(valid.any()):
         rows = torch.arange(total, device=device).unsqueeze(1).expand_as(indices)
-        blk = blk_base.unsqueeze(1).long() + (indices - tok_base.unsqueeze(1)).div(block_size, rounding_mode='floor')
+        blk = blk_base.unsqueeze(1).long() + (indices.long() - tok_base.unsqueeze(1).long()).div(
+            block_size, rounding_mode='floor')
         sel[rows[valid], blk[valid].long().clamp_(0, layout.num_blocks - 1)] = 1
     lo = tok_base
-    hi = torch.arange(total, dtype=torch.int32, device=device)
     return (sel, lo, hi, blk_base, tok_base, layout.block_first_token.to(torch.int32),
             layout.block_last_token.to(torch.int32))
 
 
-def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
-    """``q`` [T, Hq, D], ``k``/``v`` [S, Hkv, D], ``indices`` [T, K] (-1 pad).
+def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size, query_positions=None):
+    """``q`` [TQ, Hq, D], ``k``/``v`` [TK, Hkv, D], ``indices`` [TQ, K] (-1 pad).
 
-    ``cu_seqlens`` gives every sequence's start (``_PackedBlockLayout``). ``block_size``
-    must be the indexer's ``compress_ratio``: a different value silently changes which
-    keys are attended.
+    ``cu_seqlens`` gives every sequence's start in the key pack space ``[0, TK]``
+    (``_PackedBlockLayout``). When ``query_positions`` is ``None``, ``TQ == TK`` is
+    required; when ``query_positions`` ``[TQ]`` is provided, the kernel runs directly
+    on the ``TQ`` local queries against all ``TK`` keys with zero full-length scatter.
     """
     if not HAVE_TRITON or q.device.type == 'cpu':
         raise RuntimeError('QSA sparse attention requires triton and accelerator tensors '
@@ -184,26 +199,28 @@ def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
                            'selected for packing (thd) or CP>1, where no dense fallback is correct.')
     if q.shape[-1] & (q.shape[-1] - 1):
         raise RuntimeError(f'QSA sparse attention needs a power-of-two head dim, got {q.shape[-1]}.')
-    if q.shape[0] != k.shape[0]:
-        # The kernel bounds keys by len(q), so callers must equalise q/k lengths first
-        # (_forward_cp scatters the local query shard into a full-length buffer).
-        raise ValueError(f'QSA sparse attention needs len(q) == len(k), got {q.shape[0]} vs {k.shape[0]}.')
-    cu = _align_cu_seqlens(cu_seqlens, q.shape[0]) if cu_seqlens is not None else None
+    if query_positions is None and q.shape[0] != k.shape[0]:
+        raise ValueError(f'QSA sparse attention needs len(q) == len(k) when query_positions is None, '
+                         f'got {q.shape[0]} vs {k.shape[0]}.')
+    if indices.shape[0] != q.shape[0]:
+        raise ValueError(f'QSA sparse attention indices rows {indices.shape[0]} != len(q) {q.shape[0]}.')
+    cu = _align_cu_seqlens(cu_seqlens, k.shape[0]) if cu_seqlens is not None else None
     if cu is None:
-        raise ValueError(f'QSA packed attention needs cu_seqlens whose last entry is {q.shape[0]}, '
+        raise ValueError(f'QSA packed attention needs cu_seqlens whose last entry is {k.shape[0]}, '
                          f'got {None if cu_seqlens is None else cu_seqlens.tolist()}.')
     layout = _PackedBlockLayout(cu, block_size, q.device)
-    sel, lo, hi, blk_base, tok_base, block_first, block_last = _block_form(indices.contiguous(), layout, block_size)
+    sel, lo, hi, blk_base, tok_base, block_first, block_last = _block_form(
+        indices.contiguous(), layout, block_size, query_positions=query_positions)
     return qsa_block_sparse_attention(q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale,
                                       block_size)
 
 
-def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
+def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None, query_positions=None):
     """QSA sparse attention over mcore layouts.
 
-    sbhd: ``q`` [s, b, Hq, D], ``k``/``v`` [s, b, Hkv, D], ``indices``
-        [b, s, K] in per-sample sequence space (each sample is one sequence).
-    thd:  ``q`` [T, Hq, D], ``k``/``v`` [T, Hkv, D], ``indices`` [T, K] in
+    sbhd: ``q`` [sq, b, Hq, D], ``k``/``v`` [sk, b, Hkv, D], ``indices``
+        [b, sq, K] in per-sample sequence space (each sample is one sequence).
+    thd:  ``q`` [TQ, Hq, D], ``k``/``v`` [TK, Hkv, D], ``indices`` [TQ, K] in
         pack space, with ``cu_seqlens`` giving the document boundaries.
 
     Raises rather than returning ``None``: the caller only reaches here for
@@ -211,7 +228,8 @@ def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
     sparse inference.
     """
     if q.dim() == 3:
-        return qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size)
+        return qsa_sparse_attention_thd(
+            q, k, v, indices, cu_seqlens, scale, block_size, query_positions=query_positions)
     if q.dim() != 4:
         raise ValueError(f'qsa_sparse_attention expected 3D (thd) or 4D (sbhd) q, got {tuple(q.shape)}')
     s, b, hq, d = q.shape
@@ -220,10 +238,14 @@ def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
     k_f = k.permute(1, 0, 2, 3).reshape(b * sk, *k.shape[2:])
     v_f = v.permute(1, 0, 2, 3).reshape(b * sk, *v.shape[2:])
     # batch-major flattening: token t = r * sk + p, one sequence per sample
-    off = torch.arange(b, device=q.device).view(b, 1, 1) * sk
+    off = torch.arange(b, device=q.device, dtype=indices.dtype).view(b, 1, 1) * sk
     idx_f = torch.where(indices >= 0, indices + off, indices.new_full((), -1)).reshape(b * s, -1)
     cu = torch.arange(b + 1, device=q.device, dtype=torch.int64) * sk
-    out_f = qsa_sparse_attention_thd(q_f, k_f, v_f, idx_f, cu, scale, block_size)
+    rows = None
+    if query_positions is not None:
+        q_pos = query_positions.to(device=q.device, dtype=torch.int64).reshape(-1)
+        rows = (q_pos[None, :] + torch.arange(b, device=q.device, dtype=torch.int64).view(b, 1) * sk).reshape(-1)
+    out_f = qsa_sparse_attention_thd(q_f, k_f, v_f, idx_f, cu, scale, block_size, query_positions=rows)
     return out_f.view(b, s, hq, d).permute(1, 0, 2, 3)
 
 
@@ -303,7 +325,7 @@ class QSASparseCoreAttention(torch.nn.Module):
             gathered_pos = torch.cat([_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)])
             kv_reorder = torch.argsort(gathered_pos)
         else:
-            sq, b = query.shape[0], query.shape[1]
+            sq = query.shape[0]
             q_pos = _cp_query_global_positions(sq * cp_size, cp_size, cp_rank, device)
             kv_reorder = _cp_gathered_to_logical_order(sq * cp_size, cp_size, device)
         # Gather k/v with a DIFFERENTIABLE all-gather (backward reduce-scatters dk/dv) and undo
@@ -320,43 +342,29 @@ class QSASparseCoreAttention(torch.nn.Module):
         if thd and int(cu_q[-1]) != key_full.shape[0]:
             raise ValueError(f'QSA thd CP: cu_seqlens ends at {int(cu_q[-1])} but the gathered keys have '
                              f'{key_full.shape[0]} tokens; packed_seq_params do not match this shard.')
-        # The kernel requires len(q) == len(k): scatter local queries into a full-length buffer,
-        # run, take our rows back; padding rows carry all -1 selection and produce nothing.
+        # Native CP query sharding: run the sparse kernel directly on the local
+        # 1/cp_size queries against full gathered k/v with `query_positions=q_pos`
+        # (no scatter into full-length q/idx/sel/out buffers). Accepts both
+        # already-sharded local indices (from QSAIndexer under CP) and full-length
+        # indices for backward compatibility.
         if thd:
-            local_idx = indices[q_pos]
-            out_full = qsa_sparse_attention(
-                *self._scatter_q_to_full(query, key_full, value_full, local_idx, q_pos),
-                scale,
-                self.block_size,
-                cu_seqlens=cu_q)
-            return out_full.index_select(0, q_pos)
+            if indices.shape[0] == query.shape[0]:
+                local_idx = indices
+            elif indices.shape[0] == key_full.shape[0]:
+                local_idx = indices[q_pos]
+            else:
+                raise ValueError(f'QSA thd CP indices row count {indices.shape[0]} matches neither local q '
+                                 f'({query.shape[0]}) nor full k ({key_full.shape[0]}).')
+            return qsa_sparse_attention_thd(
+                query, key_full, value_full, local_idx, cu_q, scale, self.block_size, query_positions=q_pos)
         # sbhd: token-space kernel on the batch-major flattening (t = r*sk + p)
-        local_idx = indices[:, q_pos]
         sk = key_full.shape[0]
-        k_f = key_full.permute(1, 0, 2, 3).reshape(b * sk, key_full.shape[2], key_full.shape[3])
-        v_f = value_full.permute(1, 0, 2, 3).reshape(b * sk, value_full.shape[2], value_full.shape[3])
-        off = torch.arange(b, device=device).view(b, 1, 1) * sk
-        idx_f = torch.where(local_idx >= 0, local_idx + off, local_idx.new_full((), -1)).reshape(sq * b, -1)
-        q_f = query.permute(1, 0, 2, 3).reshape(sq * b, query.shape[2], query.shape[3])
-        # batch-major token ids of this rank's rows: sample r contributes q_pos + r*sk
-        rows = (q_pos[None, :] + torch.arange(b, device=device).view(b, 1) * sk).reshape(-1)
-        # each sample is one sequence of length sk in the flattened buffer
-        cu = torch.arange(b + 1, device=device, dtype=torch.int64) * sk
-        out_f = qsa_sparse_attention(
-            *self._scatter_q_to_full(q_f, k_f, v_f, idx_f, rows), scale, self.block_size, cu_seqlens=cu)
-        out_f = out_f.index_select(0, rows)
-        return out_f.view(b, sq, query.shape[2], query.shape[3]).permute(1, 0, 2, 3)
-
-    @staticmethod
-    def _scatter_q_to_full(q, k, v, indices, rows):
-        """Place ``q``/``indices`` rows at ``rows`` inside a len(k)-row buffer.
-
-        index_copy keeps this differentiable: backward gathers the same rows, so the
-        padded positions contribute no gradient.
-        """
-        n = k.shape[0]
-        q_full = q.new_zeros((n, *q.shape[1:]))
-        q_full = q_full.index_copy(0, rows, q)
-        idx_full = indices.new_full((n, indices.shape[1]), -1)
-        idx_full = idx_full.index_copy(0, rows, indices)
-        return q_full, k, v, idx_full
+        if indices.shape[1] == sq:
+            local_idx = indices
+        elif indices.shape[1] == sk:
+            local_idx = indices[:, q_pos]
+        else:
+            raise ValueError(f'QSA sbhd CP indices seq len {indices.shape[1]} matches neither local q '
+                             f'({sq}) nor full k ({sk}).')
+        return qsa_sparse_attention(
+            query, key_full, value_full, local_idx, scale, self.block_size, query_positions=q_pos)
