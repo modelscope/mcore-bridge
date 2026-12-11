@@ -598,7 +598,7 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 loss_mask = torch.ones_like(mtp_labels)
             # Capture pre-roll token count so calculate_per_token_loss=True can
             # re-normalize MTP gradients against the main-loss token count.
-            original_num_tokens = (loss_mask & (mtp_labels != -100)).sum()
+            original_num_tokens = (loss_mask.bool() & (mtp_labels != -100)).sum()
             for mtp_layer_number in range(self.config.mtp_unroll_steps):
                 # output
                 mtp_logits = self._forward_output_layer(
@@ -622,7 +622,7 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                     packed_seq_params=packed_seq_params,
                 )
                 mtp_loss = self.compute_language_model_loss(mtp_labels, mtp_logits)
-                loss_mask_ = (loss_mask & (mtp_labels != -100))
+                loss_mask_ = (loss_mask.bool() & (mtp_labels != -100))
                 num_tokens = loss_mask_.sum()
                 mtp_loss = loss_mask_ * mtp_loss
                 if self.training:
