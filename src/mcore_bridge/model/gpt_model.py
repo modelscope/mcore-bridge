@@ -17,8 +17,7 @@ from megatron.core.tensor_parallel.mappings import (copy_to_tensor_model_paralle
                                                     gather_from_sequence_parallel_region,
                                                     reduce_from_tensor_model_parallel_region)
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_token_prediction import (MTPLossAutoScaler, MTPLossLoggingHelper,
-                                                              tie_word_embeddings_state_dict)
+from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import WrappedTensor, deprecate_inference_params
@@ -27,9 +26,38 @@ from typing import Optional, Tuple
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_logger, roll_tensor
 
+from .mtp import prepare_mtp_loss_mask, process_mtp_loss
 from .rope import dynamic_rope_update, get_rope_inv_freq
 
 logger = get_logger()
+
+
+class _MtpOutputLayerProxy:
+    """Output-layer callable handed to ``process_mtp_loss``.
+
+    Applies the model's own logits transform (``_forward_output_layer``: Gemma4 softcap,
+    MuseGlimmer output_multiplier, ...) so the MTP loss and the main loss share one contract,
+    while exposing the REAL output layer's attributes -- upstream reads ``output_layer.weight``
+    in the ``mtp_detach_heads`` branch and in acceptance counting.
+    """
+
+    def __init__(self, model: 'GPTModel'):
+        self._model = model
+
+    def __call__(self, hidden_states, *args, **kwargs):
+        model = self._model
+        if kwargs.get('output_cross_entropy_loss'):
+            # dev fused linear-CE path: no logits are materialized, so a subclass transform
+            # cannot be applied. Fail loud rather than silently train an untransformed loss.
+            if type(model)._forward_output_layer is not GPTModel._forward_output_layer:
+                raise NotImplementedError('fused linear cross-entropy MTP loss cannot apply a model-specific '
+                                          'logits transform (_forward_output_layer override); disable '
+                                          'cross_entropy_loss_fusion or remove the override')
+            return model.output_layer(hidden_states, *args, **kwargs)
+        return model._forward_output_layer(hidden_states, *args, **kwargs), None
+
+    def __getattr__(self, name):
+        return getattr(self._model.output_layer, name)
 
 
 class OutputLayerLinear(TELinear):
@@ -590,71 +618,22 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 **ebk,
             )
 
-            mtp_labels = mtp_targets.clone()
-            hidden_states_list = torch.chunk(hidden_states, 1 + self.config.mtp_unroll_steps, dim=0)
-            hidden_states = hidden_states_list[0]
-            if loss_mask is None:
-                # if loss_mask is not provided, use all ones as loss_mask
-                loss_mask = torch.ones_like(mtp_labels)
-            # Capture pre-roll token count so calculate_per_token_loss=True can
-            # re-normalize MTP gradients against the main-loss token count.
-            original_num_tokens = (loss_mask & (mtp_labels != -100)).sum()
-            for mtp_layer_number in range(self.config.mtp_unroll_steps):
-                # output
-                mtp_logits = self._forward_output_layer(
-                    hidden_states_list[mtp_layer_number + 1],
-                    weight=output_weight,
-                    runtime_gather_output=runtime_gather_output,
-                )
-                # Calc loss for the current Multi-Token Prediction (MTP) layers.
-                mtp_labels, _ = roll_tensor(
-                    mtp_labels,
-                    shifts=-1,
-                    dims=-1,
-                    cp_group=self.cp_group,
-                    packed_seq_params=packed_seq_params,
-                )
-                loss_mask, _ = roll_tensor(
-                    loss_mask,
-                    shifts=-1,
-                    dims=-1,
-                    cp_group=self.cp_group,
-                    packed_seq_params=packed_seq_params,
-                )
-                mtp_loss = self.compute_language_model_loss(mtp_labels, mtp_logits)
-                loss_mask_ = (loss_mask & (mtp_labels != -100))
-                num_tokens = loss_mask_.sum()
-                mtp_loss = loss_mask_ * mtp_loss
-                if self.training:
-                    mtp_loss_for_log = (
-                        torch.sum(mtp_loss) / num_tokens if num_tokens > 0 else mtp_loss.new_tensor(0.0))
-                    avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-                    if hasattr(MTPLossLoggingHelper, 'save_metrics_to_tracker'):
-                        # mcore >= 0.19 main branch: save_metrics_to_tracker with correct/total
-                        from megatron.core.transformer.multi_token_prediction import _compute_mtp_acceptance_counts
-                        correct, total = _compute_mtp_acceptance_counts(
-                            mtp_logits, mtp_labels, loss_mask_, output_layer=None, runtime_gather_output=True)
-                        MTPLossLoggingHelper.save_metrics_to_tracker(
-                            mtp_loss_for_log,
-                            correct,
-                            total,
-                            mtp_layer_number,
-                            self.config.mtp_unroll_steps,
-                            avg_group=avg_group)
-                    else:
-                        # mcore < 0.19: original signature
-                        MTPLossLoggingHelper.save_loss_to_tracker(
-                            mtp_loss_for_log, mtp_layer_number, self.config.mtp_unroll_steps, avg_group=avg_group)
-                mtp_loss_scale = self.config.mtp_loss_scaling_factor / self.config.mtp_unroll_steps
-                # Clamp to avoid 0/0=NaN when a CP rank's tokens are all rolled out of range.
-                safe_num_tokens = num_tokens.clamp(min=1)
-                if self.config.calculate_per_token_loss:
-                    # finalize_model_grads divides all grads by main-loss total_num_tokens;
-                    # MTP has fewer valid tokens after rolling, so rescale by original_num_tokens.
-                    hidden_states = MTPLossAutoScaler.apply(
-                        hidden_states, mtp_loss_scale * mtp_loss * (original_num_tokens / safe_num_tokens))
-                else:
-                    hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss / safe_num_tokens)
+            mtp_loss_mask = prepare_mtp_loss_mask(mtp_targets, loss_mask)
+            hidden_states = process_mtp_loss(
+                hidden_states=hidden_states,
+                labels=mtp_targets,
+                loss_mask=mtp_loss_mask,
+                output_layer=_MtpOutputLayerProxy(self),
+                output_weight=output_weight,
+                runtime_gather_output=runtime_gather_output,
+                is_training=self.training,
+                compute_language_model_loss=self.compute_language_model_loss,
+                config=self.config,
+                cp_group=self.cp_group,
+                packed_seq_params=packed_seq_params,
+                tp_group=self.pg_collection.tp,
+                input_ids=input_ids,
+            )
         sequence_parallel_override = False
         if in_inference_mode and inference_context.materialize_only_last_token_logits:
             if inference_context.is_static_batching():

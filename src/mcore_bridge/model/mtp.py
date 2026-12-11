@@ -648,13 +648,19 @@ class MultiTokenPredictionBlock(McoreMultiTokenPredictionBlock):
 
 def prepare_mtp_loss_mask(labels: Optional[torch.Tensor], loss_mask: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     """Merge ``labels == -100`` into *loss_mask* so upstream
-    ``process_mtp_loss`` sees a clean mask."""
+    ``process_mtp_loss`` sees a clean mask.
+
+    Callers hand in either a long mask (Megatron) or a float one (twinkle's
+    ``MtpTrainingState.loss_mask`` casts to float32 before the shift); normalize to bool so
+    ``&`` does not hit ``bitwise_and_cuda`` for floating dtypes. Upstream multiplies/sums the
+    mask, where bool promotes to the loss dtype as before.
+    """
     if labels is None:
-        return loss_mask
+        return None if loss_mask is None else loss_mask.to(torch.bool)
     valid = labels != -100
     if loss_mask is None:
         return valid
-    return loss_mask & valid
+    return loss_mask.to(torch.bool) & valid
 
 
 def process_mtp_loss(
