@@ -114,15 +114,12 @@ class MultimodalGPTModel(MegatronModule):
         labels: torch.Tensor = None,
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
-        mtp_labels: torch.Tensor = None,
         loss_mask: torch.Tensor = None,
         # Name runtime_gather_output explicitly: left to **kwargs it would be dropped into
         # extra_block_kwargs and a TP caller would get the local vocab shard back.
         runtime_gather_output: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # Name mtp_labels explicitly: unnamed kwargs go to extra_block_kwargs (decoder blocks),
-        # so the MTP target would reach attention instead of the MTP heads.
         inference_context = kwargs.pop('inference_context', None)
         extra_kwargs = {k: kwargs[k] for k in self.language_model.extra_forward_keys if k in kwargs}
         # Compatible with legacy mcore-bridge behavior.
@@ -158,7 +155,6 @@ class MultimodalGPTModel(MegatronModule):
             attention_mask=attention_mask,
             decoder_input=decoder_input,
             labels=labels,
-            mtp_labels=mtp_labels,
             inference_context=inference_context,
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
