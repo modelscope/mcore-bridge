@@ -56,6 +56,7 @@ class GPTBridge:
     additional_dim0_keys = set()
     additional_dim1_keys = set()
     _support_hf_grouped_lora = True
+    _only_master_rank = False
 
     def __deepcopy__(self, memo):
         # Bridges hold process groups; per-layer config copies must share, not copy, them.
@@ -540,7 +541,9 @@ class GPTBridge:
                 for k, v in hf_state_dict.items():
                     v, _ = self._get_weight(v, None)
                     hf_state_dict[k] = v
-            elif hf_state_dict is None:
+                if not self._keep_export():
+                    return {}
+            elif hf_state_dict is None or not self._keep_export():
                 return {}
             else:
                 if self._target_device is not None:
@@ -548,11 +551,28 @@ class GPTBridge:
                         hf_state_dict[k] = v.to(self._target_device)
             return self._add_prefix(hf_state_dict, hf_prefix)
 
+    def _keep_export(self) -> bool:
+        return not self._only_master_rank or is_master()
+
+    def _keep_tp_gather(self, is_expert: bool) -> bool:
+        """Whether this rank must retain TP/ETP-gathered tensors during CPU export.
+
+        Invariant across all members of a given `pp_group` / `ep_pp_group`: true on
+        export-keeping ranks and on the PP / EP-PP lane containing global rank 0.
+        """
+        if self._keep_export():
+            return True
+        pp_size = self.ep_pp_size if is_expert else self.pp_size
+        if pp_size <= 1 or not dist.is_initialized():
+            return False
+        pp_group = self.ep_pp_group if is_expert else self.pp_group
+        return pp_group is None or 0 in dist.get_process_group_ranks(pp_group)
+
     def _stream_to_cpu(self) -> bool:
         """Whether large gathers/broadcasts should be chunked straight into host memory (CPU export).
 
         The decision only depends on group-identical properties so every rank runs the same
-        collective sequence; each participating rank still assembles the full CPU result."""
+        collective sequence; ranks that do not keep the export skip host allocation and return `None`."""
         return self._target_device == 'cpu'
 
     def _chunk_rows(self, shape, elem_size: int) -> int:
@@ -563,36 +583,41 @@ class GPTBridge:
         rows = max(1, self.export_chunk_bytes // max(1, inner * elem_size))
         return max(1, min(rows, shape[0]))
 
-    def _chunked_all_gather_tp(self, tensor, tp_dim: int, tp_group, tp_size: int):
+    def _chunked_all_gather_tp(self, tensor, tp_dim: int, tp_group, tp_size: int, keep: bool = True):
         """All-gather `tensor` along tp_dim, assembling the result in host memory chunk by chunk.
-        The chunk count derives from the local shape (identical on every rank), keeping collectives in sync."""
+        The chunk count derives from the local shape (identical on every rank), keeping collectives in sync.
+        When `keep=False`, the rank still joins every collective and returns `None`."""
         dim_size = tensor.shape[tp_dim]
         chunk_bytes = max(1, self.export_chunk_bytes // tp_size)
         inner_rows = max(1, chunk_bytes // max(1, tensor.numel() // dim_size * tensor.element_size()))
         out_shape = list(tensor.shape)
         out_shape[tp_dim] = dim_size * tp_size
-        output = torch.empty(out_shape, dtype=tensor.dtype, device='cpu')
+        output = torch.empty(out_shape, dtype=tensor.dtype, device='cpu') if keep else None
+        gathered = None
         for start in range(0, dim_size, inner_rows):
             end = min(dim_size, start + inner_rows)
             local = tensor.narrow(tp_dim, start, end - start).contiguous()
-            gathered = [torch.empty_like(local) for _ in range(tp_size)]
+            if gathered is None or gathered[0].shape[tp_dim] != end - start:
+                gathered = [torch.empty_like(local) for _ in range(tp_size)]
             dist.all_gather(gathered, local, group=tp_group)
             del local
-            for j in range(tp_size):
-                dst = tuple(
-                    slice(j * dim_size + start, j * dim_size + end) if ax == tp_dim else slice(None)
-                    for ax in range(tensor.ndim))
-                output[dst] = gathered[j].cpu()
-            del gathered
+            if output is not None:
+                for j in range(tp_size):
+                    dst = tuple(
+                        slice(j * dim_size + start, j * dim_size + end) if ax == tp_dim else slice(None)
+                        for ax in range(tensor.ndim))
+                    output[dst] = gathered[j].cpu()
+        del gathered
         return output
 
     def _all_gather_tp(self, tensor, tp_dim, is_expert):
         tensor = None if tensor is None else tensor.to('cuda')
         tp_size = self.etp_size if is_expert else self.tp_size
         tp_group = self.etp_group if is_expert else self.tp_group
+        keep = not self._stream_to_cpu() or self._keep_tp_gather(is_expert)
         if tensor is not None and tp_dim is not None and tp_size > 1:
             if self._stream_to_cpu() and tensor.numel() * tensor.element_size() > self.export_chunk_bytes:
-                return self._chunked_all_gather_tp(tensor, tp_dim, tp_group, tp_size)
+                return self._chunked_all_gather_tp(tensor, tp_dim, tp_group, tp_size, keep=keep)
             if tp_dim == 0:
                 # save memory
                 tensor_shape = list(tensor.shape)
@@ -613,12 +638,14 @@ class GPTBridge:
                 )
                 tensor = torch.cat(output, dim=tp_dim)
             del output
+        if not keep:
+            return None
         return tensor
 
     def _chunked_broadcast_pp(self, tensor, shape, dtype, src_rank: int, pp_group):
         """Chunked pp/ep-pp broadcast streaming into host memory. The holder rank passes `tensor`;
-        receivers pass `shape`/`dtype` from the broadcast meta and still join every collective.
-        Both sides derive the same chunk count from the meta shape."""
+        receivers pass `shape`/`dtype` from the broadcast meta, join every collective, and return
+        `None` when not keeping the export. Both sides derive the same chunk count from the meta shape."""
         rows = self._chunk_rows(shape, torch.tensor([], dtype=dtype).element_size())
         if tensor is not None:
             for start in range(0, shape[0], rows):
@@ -628,20 +655,24 @@ class GPTBridge:
                     send = send.to(device='cuda', dtype=dtype).contiguous()
                 dist.broadcast(send, src=src_rank, group=pp_group)
             return tensor
-        output = torch.empty(shape, dtype=dtype, device='cpu')
+        output = torch.empty(shape, dtype=dtype, device='cpu') if self._keep_export() else None
         buf = None
         for start in range(0, shape[0], rows):
             end = min(shape[0], start + rows)
             if buf is None or buf.shape[0] != end - start:
                 buf = torch.empty([end - start] + list(shape[1:]), device='cuda', dtype=dtype)
             dist.broadcast(buf, src=src_rank, group=pp_group)
-            output[start:end] = buf.cpu()
+            if output is not None:
+                output[start:end] = buf.cpu()
         return output
 
-    def _broadcast_ep_pp(self, tensor, is_expert):
+    def _broadcast_ep_pp(self, tensor, is_expert, return_dtype: bool = False):
+        if self._stream_to_cpu() and not self._keep_tp_gather(is_expert):
+            return (None, None) if return_dtype else None
         pp_group = self.ep_pp_group if is_expert else self.pp_group
         pp_size = self.ep_pp_size if is_expert else self.pp_size
         pp_rank = self.ep_pp_rank if is_expert else self.pp_rank
+        dtype = None if tensor is None else tensor.dtype
         # pp/ep
         if pp_size > 1:
             src_rank = torch.tensor([0 if tensor is None else pp_rank], dtype=torch.int64, device='cuda')
@@ -661,9 +692,12 @@ class GPTBridge:
                 numel = math.prod(shape) if shape else 1
                 elem_size = torch.empty((), dtype=dtype).element_size()
                 if self._stream_to_cpu() and numel * elem_size > self.export_chunk_bytes and len(shape) > 0:
-                    return self._chunked_broadcast_pp(None, shape, dtype, src_rank, pp_group)
-                tensor = torch.empty(shape, device='cuda', dtype=dtype)
-                dist.broadcast(tensor, src=src_rank, group=pp_group)
+                    tensor = self._chunked_broadcast_pp(None, shape, dtype, src_rank, pp_group)
+                else:
+                    tensor = torch.empty(shape, device='cuda', dtype=dtype)
+                    dist.broadcast(tensor, src=src_rank, group=pp_group)
+                    if self._stream_to_cpu() and not self._keep_export():
+                        tensor = None
             else:
                 meta_data[0] = tensor.ndim
                 meta_data[1:1 + tensor.ndim] = torch.tensor(tensor.shape, dtype=torch.int64, device='cuda')
@@ -671,9 +705,12 @@ class GPTBridge:
                 dist.broadcast(meta_data, src=src_rank, group=pp_group)
                 if self._stream_to_cpu() and tensor.numel() * tensor.element_size() > (
                         self.export_chunk_bytes) and tensor.ndim > 0:
-                    return self._chunked_broadcast_pp(tensor, list(tensor.shape), tensor.dtype, src_rank, pp_group)
-                dist.broadcast(tensor, src=src_rank, group=pp_group)
-        return tensor
+                    tensor = self._chunked_broadcast_pp(tensor, list(tensor.shape), tensor.dtype, src_rank, pp_group)
+                else:
+                    dist.broadcast(tensor, src=src_rank, group=pp_group)
+                if self._stream_to_cpu() and not self._keep_export():
+                    tensor = None
+        return (tensor, dtype) if return_dtype else tensor
 
     @staticmethod
     def _whole(tensor: torch.Tensor) -> torch.Tensor:
@@ -733,11 +770,16 @@ class GPTBridge:
             if mg_scale_inv is not None:
                 mg_scale_inv = mg_scale_inv.view(num_local_experts * 2, -1, mg_scale_inv.shape[-1])
 
+        local_dtype = None if tensor is None else tensor.dtype
         tensor = self._all_gather_tp(tensor, tp_dim, is_expert)
-        tensor = self._broadcast_ep_pp(tensor, is_expert)
-        if tensor.dtype == torch.uint8:
+        tensor, tensor_dtype = self._broadcast_ep_pp(tensor, is_expert, return_dtype=True)
+        is_fp8 = mg_scale_inv is not None or local_dtype == torch.uint8 or tensor_dtype == torch.uint8
+        if is_fp8:
             mg_scale_inv = self._all_gather_tp(mg_scale_inv, tp_dim, is_expert)
             mg_scale_inv = self._broadcast_ep_pp(mg_scale_inv, is_expert)
+        if not self._keep_export():
+            return None, None
+        if is_fp8:
             if mg_scale_inv is not None and mg_scale_inv.device != tensor.device:
                 mg_scale_inv = mg_scale_inv.to(tensor.device)
             tensor = tensor.view(torch.float8_e4m3fn)
@@ -752,9 +794,6 @@ class GPTBridge:
             tensor = tensor.to(device=self._target_device)
             if mg_scale_inv is not None:
                 mg_scale_inv = mg_scale_inv.to(device=self._target_device)
-        if self._only_master_rank and not is_master():
-            tensor = None
-            mg_scale_inv = None
         if is_expert and tensor is not None:
             if mg_key.endswith('bias'):
                 tensor = tensor.view(num_local_experts, -1)

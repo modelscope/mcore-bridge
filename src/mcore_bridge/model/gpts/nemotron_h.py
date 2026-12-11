@@ -187,6 +187,8 @@ class NemotronHBridge(GPTBridge):
             merged = None if gathered is None else self._merge_packed_dim0(gathered, block_sizes)
             # Non-owning PP ranks receive the merged tensor here; owning ranks send it.
             merged = self._broadcast_ep_pp(merged, False)
+            if not self._keep_export():
+                return
             # `_all_gather_tp` leaves the result on cuda; the generic export path applies
             # `_target_device` when it writes into hf_state_dict, so do the same here.
             if self._target_device is not None:

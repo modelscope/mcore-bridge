@@ -481,7 +481,7 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             return tensor
         byte_count = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         out = self._chunked_broadcast_pp(None, [byte_count], torch.uint8, pp_src_rank, self.pp_group)
-        return out.view(dtype).view(shape)
+        return None if out is None else out.view(dtype).view(shape)
 
     def _iter_ple_table_export(self, ple, pp_src_rank, layer_prefix: str):
         """Lazily export the PLE table shards one by one: each shard is assembled on tp rank 0
@@ -499,7 +499,7 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             shard = next(table_iter, (None, None))[1] if ple is not None else None
             if self.pp_size > 1:
                 shard = self._broadcast_pp_weight(shard, pp_src_rank)
-            if shard is not None:
+            if shard is not None and self._keep_export():
                 yield f'{layer_prefix}{shard_prefix}.shard_{i}.weight', shard
         # The scale is a tiny scalar; a pickled broadcast is fine.
         scale = None
@@ -511,7 +511,7 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             obj = [scale]
             dist.broadcast_object_list(obj, src=pp_src_rank, group=self.pp_group)
             scale = obj[0]
-        if scale is not None:
+        if scale is not None and self._keep_export():
             yield f'{layer_prefix}{scale_key}', scale
 
     def _set_layer_ple(self, mg_layer, hf_state_dict, to_mcore: bool, layer_prefix: str = ''):
@@ -551,9 +551,10 @@ class Qwen4ExpBridge(Qwen3NextBridge):
                     tensor = obj[0]
                 # Written directly into the state dict (bypasses _get_weight,
                 # which normally applies _target_device).
-                if tensor is not None and self._target_device is not None:
-                    tensor = tensor.to(self._target_device)
-                hf_state_dict[f'ple.ple_embedding.{buf}'] = tensor
+                if self._keep_export():
+                    if tensor is not None and self._target_device is not None:
+                        tensor = tensor.to(self._target_device)
+                    hf_state_dict[f'ple.ple_embedding.{buf}'] = tensor
         if not skip_ngram_state and to_mcore:
             # The table's only ingestion path: fill from the HF checkpoint shards.
             ple.ple_embedding.fill_table_from_hf(hf_state_dict)
