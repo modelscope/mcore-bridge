@@ -421,6 +421,9 @@ class ModelConfig(TransformerConfig):
             # multi_latent_attention uses interleave (is_neox_style=False).
             # deepseek-v32 indexer: non-interleave; glm-5 indexer: interleave.
             self.rotary_interleaved = False
+        # Megatron asserts coeff is a per-layer list when load_balancing_type is a list; broadcast scalar.
+        if isinstance(self.moe_router_load_balancing_type, list) and not isinstance(self.moe_aux_loss_coeff, list):
+            self.moe_aux_loss_coeff = [self.moe_aux_loss_coeff] * len(self.moe_router_load_balancing_type)
         super().__post_init__()
 
         self._check_npu()
