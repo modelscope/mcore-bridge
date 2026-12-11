@@ -579,7 +579,7 @@ class Inkling2Router(TopKRouter):
     def gating(self, input):
         return F.linear(input.float(), self.weight.float())
 
-    def forward(self, input, padding_mask=None, **kwargs):
+    def forward(self, input, padding_mask=None, input_ids=None, packed_seq_params=None, **kwargs):
         return self.routing(self.gating(input), padding_mask)
 
 
