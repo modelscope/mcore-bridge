@@ -215,6 +215,7 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             get_logger().warning(f'`{self._NGRAM_SCALE_KEY}` not found in the checkpoint; assuming the PLE ngram '
                                  'embedding is already dequantized and loading it as-is.')
         self._ngram_weight_scale = scale
+        loaded_any = False
         for i in range(parts):
             key = f'ple.ple_embedding.ngram_embedding.shard_{i}.weight'
             if key not in hf_state_dict:
@@ -231,6 +232,9 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                     dtype=dtype, device=self.host_table.device)
             else:
                 emb.weight.data[s - tp_start:e - tp_start] = weight[s - cs:e - cs].to(dtype)
+            loaded_any = True
+        if self.cpu_offload and (loaded_any or self.host_table.shape[0] == 0):
+            self._host_table_loaded = True
 
     @torch.no_grad()
     def iter_export_table_to_hf(self, prefix=''):
@@ -246,6 +250,11 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             tp_group = parallel_state.get_tensor_model_parallel_group()
             tp_size = parallel_state.get_tensor_model_parallel_world_size()
             if self.cpu_offload:
+                if not getattr(self, '_host_table_loaded', True):
+                    raise RuntimeError(
+                        'PLE n-gram host_table is uninitialized (NGRAM_EMBEDDING_CPU_OFFLOAD=1 does not '
+                        'persist host_table in Megatron distcp checkpoints); refusing to export uninitialized '
+                        'weights. Populate it via bridge.load_offloaded_ple_tables(models, hf_model_dir).')
                 table = self.host_table
                 tp_start, tp_end = self.vocab_start, self.vocab_end
                 device = torch.cuda.current_device()
@@ -362,11 +371,18 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         self.vocab_start = tp_rank * per_partition
         self.vocab_end = min(padded_vocab_size, self.vocab_start + per_partition)
         n_local = max(0, self.vocab_end - self.vocab_start)
-        self.host_table = torch.empty(n_local, head_dim, dtype=config.params_dtype, pin_memory=True)
+        self.host_table = torch.empty(
+            n_local, head_dim, dtype=config.params_dtype, pin_memory=torch.cuda.is_available())
+        self._host_table_loaded = (n_local == 0)
         self._tp_size = tp_size
         self._tp_group = parallel_state.get_tensor_model_parallel_group()
 
     def _host_lookup(self, ngram_ids):
+        if not getattr(self, '_host_table_loaded', True):
+            raise RuntimeError('PLE n-gram host_table is uninitialized (NGRAM_EMBEDDING_CPU_OFFLOAD=1 does not '
+                               'persist host_table in Megatron distcp checkpoints). Populate it via '
+                               'bridge.load_offloaded_ple_tables(models, hf_model_dir) or resume from an HF '
+                               'safetensors checkpoint via --model.')
         # ngram_ids: [rows, L, nH] global ids; triton reads the pinned host table directly,
         # else torch gather; all-reduce across TP (disjoint partitions, so sum == full).
         rows = gather_ple_rows(self.host_table, ngram_ids.reshape(-1), self.vocab_start, self.vocab_end)
