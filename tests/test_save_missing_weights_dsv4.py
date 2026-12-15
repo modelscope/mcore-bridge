@@ -28,7 +28,7 @@ def _isolate_megatron_runtime(monkeypatch):
     if 'MASTER_PORT' not in os.environ:
         # Free port per test: parallel CI slots on the same host would otherwise collide on
         # the TCPStore listen (EADDRINUSE).
-        from twinkle.utils.network import find_free_port
+        from free_port import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     for variable in _TE_ATTN_ENV_VARS:
         monkeypatch.delenv(variable, raising=False)

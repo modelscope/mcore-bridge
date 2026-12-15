@@ -328,12 +328,6 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         # `hc_mult` maps to `num_residual_streams` via config_mapping; Megatron dev's hybrid
         # transformer block reads `hc_count` for the same thing.
         res['hc_count'] = res['num_residual_streams']
-        # dev splits mHC into two interfaces; the hybrid stack reads the new one.
-        from megatron.core.transformer.transformer_config import TransformerConfig
-        tc = TransformerConfig.__dataclass_fields__
-        if 'enable_mhc_connections' in tc:
-            res['enable_mhc_connections'] = True
-            res['mhc_num_residual_streams'] = res['num_residual_streams']
         pattern = ''.join(('K' if attn == 'linear_attention' else 'D') + ('E' if mlp == 'sparse' else '-')
                           for attn, mlp in zip(layer_types, mlp_layer_types))
         res['hybrid_layer_pattern'] = pattern
@@ -522,6 +516,14 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['moe_router_score_function'] = 'sigmoid'
         res['moe_router_enable_expert_bias'] = True
         res['moe_router_load_balancing_type'] = 'seq_aux_loss'
+
+    # megatron 0.20 gave mHC its own interface: the hybrid stack reads enable_mhc_connections /
+    # mhc_num_residual_streams, so every model asking for hyper-connections must set those too.
+    if res.get('enable_hyper_connections'):
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        if 'enable_mhc_connections' in TransformerConfig.__dataclass_fields__:
+            res['enable_mhc_connections'] = True
+            res['mhc_num_residual_streams'] = res['num_residual_streams']
 
     if 'partial_rotary_factor' not in res and 'partial_rotary_factor' in rope_scaling:
         res['partial_rotary_factor'] = rope_scaling['partial_rotary_factor']

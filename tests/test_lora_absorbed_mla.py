@@ -39,9 +39,11 @@ def _parallel_context(tp=1):
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     torch.cuda.set_device(local_rank)
+    created_group = False
     if not dist.is_initialized():
         dist.init_process_group(
             'nccl', init_method=f'file:///tmp/lora-absorbed-{uuid.uuid4().hex}', rank=0, world_size=1)
+        created_group = True
     already_initialized = parallel_state.model_parallel_is_initialized()
     if not already_initialized:
         parallel_state.initialize_model_parallel(tensor_model_parallel_size=tp)
@@ -51,6 +53,10 @@ def _parallel_context(tp=1):
     finally:
         if not already_initialized:
             parallel_state.destroy_model_parallel()
+        # The module fixture holds this context for the whole file; leaving the default group
+        # behind makes every later file's init_process_group raise "process group twice".
+        if created_group and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 @pytest.fixture(scope='module', autouse=True)

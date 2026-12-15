@@ -21,10 +21,11 @@ SCALE_KEY = Qwen4ExpTextNGramEmbedding._NGRAM_SCALE_KEY
 @pytest.fixture(scope='module', autouse=True)
 def _single_rank():
     """fill_table_from_hf reads the TP rank to find its slice of the table."""
+    created_group = False
     if not dist.is_initialized():
         # Pick the port right before the rendezvous (not at collection time) to shrink the
         # free-port TOCTOU window; an externally pinned MASTER_PORT is honoured.
-        from twinkle.utils.network import find_free_port
+        from free_port import find_free_port
         previous = os.environ.get('MASTER_PORT')
         if previous is None:
             os.environ['MASTER_PORT'] = str(find_free_port())
@@ -35,9 +36,17 @@ def _single_rank():
                 os.environ.pop('MASTER_PORT', None)
             else:
                 os.environ['MASTER_PORT'] = previous
-    if not mpu.model_parallel_is_initialized():
+        created_group = True
+    created_parallel = not mpu.model_parallel_is_initialized()
+    if created_parallel:
         mpu.initialize_model_parallel(1)
     yield
+    if created_parallel and mpu.model_parallel_is_initialized():
+        mpu.destroy_model_parallel()
+    # A default group left behind makes every later file's init_process_group raise
+    # "trying to initialize the default process group twice".
+    if created_group and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 class _LazyTensor:

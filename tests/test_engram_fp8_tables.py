@@ -63,6 +63,7 @@ def _install_stub_upstream(monkeypatch):
 def single_rank_group():
     import torch.distributed as dist
 
+    created = False
     if not dist.is_initialized():
         os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
         os.environ.setdefault('MASTER_PORT', '29591')
@@ -70,7 +71,12 @@ def single_rank_group():
             dist.init_process_group('gloo', world_size=1, rank=0)
         except Exception as exc:  # pragma: no cover - environment without a usable gloo backend
             pytest.skip(f'gloo is unavailable: {exc}')
+        created = True
     yield
+    # A default group left behind outlives this module and makes every later
+    # init_process_group raise "trying to initialize the default process group twice".
+    if created and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 @pytest.fixture()

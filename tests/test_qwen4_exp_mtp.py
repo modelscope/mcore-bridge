@@ -133,6 +133,19 @@ def _distributed_session():
         torch.distributed.destroy_process_group()
 
 
+@pytest.fixture(scope='module', autouse=True)
+def _gpu_ngram_table():
+    """The round-trip needs the GPU n-gram table: with the host-resident default, export_weights
+    omits the table and its hash buffers, so re-importing the export cannot restore them."""
+    previous = os.environ.get('NGRAM_EMBEDDING_CPU_OFFLOAD')
+    os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = '0'
+    yield
+    if previous is None:
+        os.environ.pop('NGRAM_EMBEDDING_CPU_OFFLOAD', None)
+    else:
+        os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = previous
+
+
 @contextmanager
 def _parallel_context(tp=1, pp=1, ep=1):
     if not torch.cuda.is_available():

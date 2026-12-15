@@ -33,7 +33,7 @@ def _free_master_port(monkeypatch):
     # Pick the port at execution time (not collection) to shrink the free-port TOCTOU window;
     # an externally pinned MASTER_PORT is honoured.
     if 'MASTER_PORT' not in os.environ:
-        from twinkle.utils.network import find_free_port
+        from free_port import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     yield
 

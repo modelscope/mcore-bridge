@@ -133,6 +133,9 @@ def _cp_grad_worker(rank, world_size, init_file):
     # TE runs fp32 GEMMs in TF32 by default (~3e-4 relative on the projection grads); pin true fp32
     # before the first cuBLAS handle so the cp=1 vs cp=N comparison can use tight tolerances.
     os.environ['NVIDIA_TF32_OVERRIDE'] = '0'
+    # The reference and the negative control both need the GPU n-gram table this test fills; the
+    # product default keeps it host-resident (and uninitialized here), which degenerates the control.
+    os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = '0'
     try:
         torch.cuda.set_device(rank)
         device = torch.device('cuda', rank)

@@ -37,10 +37,11 @@ def _world_size():
 
 
 _INITIALIZED = None
+_CREATED_GROUP = False
 
 
 def _init_parallel(tp=1, pp=1, ep=1, etp=1):
-    global _INITIALIZED
+    global _INITIALIZED, _CREATED_GROUP
     expected = tp * pp * ep
     if _world_size() != expected:
         pytest.skip(f'requires world size {expected}')
@@ -55,6 +56,7 @@ def _init_parallel(tp=1, pp=1, ep=1, etp=1):
                 'nccl', init_method=f'file:///tmp/moe-expert-export-{uuid.uuid4().hex}', rank=0, world_size=1)
         else:
             torch.distributed.init_process_group('nccl')
+        _CREATED_GROUP = True
     from megatron.core import parallel_state
     parallel_state.initialize_model_parallel(
         tensor_model_parallel_size=tp,
@@ -65,6 +67,19 @@ def _init_parallel(tp=1, pp=1, ep=1, etp=1):
     )
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     model_parallel_cuda_manual_seed(123)
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _release_parallel():
+    """This file owns the process-wide parallel state; hand it back clean for the next file."""
+    yield
+    from megatron.core import parallel_state
+    if parallel_state.model_parallel_is_initialized():
+        parallel_state.destroy_model_parallel()
+    # Leaving the default group behind makes every later file's init_process_group raise
+    # "trying to initialize the default process group twice".
+    if _CREATED_GROUP and torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
 
 
 def _build_tiny_moe(grouped=False, bias=True, tp=1, pp=1, ep=1, etp=1):
