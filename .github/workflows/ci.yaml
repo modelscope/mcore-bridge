@@ -41,7 +41,7 @@ jobs:
       # A fork PR cannot read repository variables, so `vars.CI_GPU_IMAGE` alone resolves to the
       # empty string: no container, and the job runs on the host's own python. The fallback keeps
       # every PR in the same image the trunk uses.
-      image: ${{ vars.CI_GPU_IMAGE || 'modelscope-registry.us-west-1.cr.aliyuncs.com/modelscope-repo/modelscope:ubuntu22.04-cuda13.0.3-py312-torch2.13.0-1.40.1' }}
+      image: ${{ vars.CI_GPU_IMAGE || 'modelscope-registry.us-west-1.cr.aliyuncs.com/modelscope-repo/modelscope:ubuntu22.04-cuda13.0.3-py312-torch2.14.0-vllm0.33.0-modelscope1.40.3-swift5.0.0' }}
       options: --gpus all --shm-size=16gb --volume=${{ vars.CI_MODELSCOPE_CACHE || '/data/modelscope/model_scope_cache' }}:/root/.cache/modelscope
     steps:
       - uses: actions/checkout@v4
