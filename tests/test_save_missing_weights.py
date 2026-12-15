@@ -1,25 +1,42 @@
-"""Verify that `save_weights(save_missing_weights=True)` restores tensors that
-Megatron never materializes.
-
-The scenario mirrors DeepSeek-V4-Flash-0731, whose `mtp.*` (DSpark) weights are
-not supported by Megatron: without the restore step they silently disappear from
-the exported checkpoint.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""``save_weights(save_missing_weights=True)`` must restore tensors Megatron never materializes
+(e.g. DSpark ``mtp.*``), which otherwise silently disappear from the export."""
 import os
 
-os.environ['CUDA_VISIBLE_DEVICES'] = '0'
 # The megatron entrypoint initializes torch.distributed via env:// rendezvous.
 os.environ.setdefault('RANK', '0')
 os.environ.setdefault('LOCAL_RANK', '0')
 os.environ.setdefault('WORLD_SIZE', '1')
 os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
-os.environ.setdefault('MASTER_PORT', '29513')
 
 import json  # noqa: E402
+import pytest  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import load_file, save_file  # noqa: E402
+
+_TE_ATTN_ENV_VARS = ('NVTE_FLASH_ATTN', 'NVTE_FUSED_ATTN', 'NVTE_UNFUSED_ATTN')
+
+
+@pytest.fixture(autouse=True)
+def _isolate_te_attention_env(monkeypatch):
+    """Clear the process-wide NVTE_* attention flags so an earlier suite's backend choice
+    does not poison this export's unfused build."""
+    for variable in _TE_ATTN_ENV_VARS:
+        monkeypatch.delenv(variable, raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _free_master_port(monkeypatch):
+    # Pick the port at execution time (not collection) to shrink the free-port TOCTOU window;
+    # an externally pinned MASTER_PORT is honoured.
+    if 'MASTER_PORT' not in os.environ:
+        from twinkle.utils.network import find_free_port
+        monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
+    yield
+
 
 MODEL_ID = 'Qwen/Qwen2-0.5B-Instruct'
 MODEL_TYPE = 'qwen2'  # a copied dir loses the model id, so type/template cannot be inferred

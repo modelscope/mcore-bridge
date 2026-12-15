@@ -193,6 +193,31 @@ def test_pipeline_pattern_keeps_hf_block_pairs(pp):
     assert max(map(len, segments)) - min(map(len, segments)) <= 2
 
 
+def test_mtp_pattern_uses_physical_depth_for_repeated():
+    from types import SimpleNamespace
+
+    from mcore_bridge.model.mm_gpts.glm5_next import Glm5NextHybridModel
+
+    config = SimpleNamespace(
+        num_layers=90,
+        hybrid_layer_pattern='K-' * 3 + 'DE' * 42,
+        pipeline_model_parallel_size=1,
+        virtual_pipeline_model_parallel_size=None,
+        pipeline_model_parallel_layout=None,
+        num_layers_in_first_pipeline_stage=None,
+        num_layers_in_last_pipeline_stage=None,
+        mtp_num_layers=3,
+        mtp_use_repeated_layer=True,
+        mtp_hybrid_override_pattern='DE',
+    )
+    pattern = Glm5NextHybridModel._resolve_hybrid_layer_pattern(config)
+    assert pattern.count('/DE') == 1
+
+    config.mtp_use_repeated_layer = False
+    pattern = Glm5NextHybridModel._resolve_hybrid_layer_pattern(config)
+    assert pattern.count('/DE') == 3
+
+
 def test_unpatched_dev_is_rejected_at_glm_boundary(monkeypatch):
     from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
 
@@ -335,10 +360,8 @@ def test_tp2_fp32_parameter_gradients_match_hf(monkeypatch):
         count = labels.numel()
         expected = _hf_logits(hf, head, tokens)
         actual = wrapped(tokens, positions, mask, runtime_gather_output=True)
-        # Forward sanity check ahead of the gradient comparison below. 3e-4 is what every other
-        # fp32 mcore-vs-HF logits assertion in these tests uses: the gap is cross-implementation
-        # (fla/TE kernels vs HF), not a TP=2 error -- test_glm5_tp2_sequence_parallel_forward_parity
-        # measures the same quantity at the same TP and passes at 3e-4.
+        # 3e-4 matches the other fp32 mcore-vs-HF logits assertions: the gap is cross-implementation
+        # (fla/TE kernels vs HF), not a TP=2 error.
         torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
         torch.nn.functional.cross_entropy(expected.flatten(0, 1), labels.flatten()).backward()
         torch.nn.functional.cross_entropy(actual.flatten(0, 1), labels.flatten(), reduction='sum').backward()
@@ -360,10 +383,8 @@ def test_tp2_fp32_parameter_gradients_match_hf(monkeypatch):
         for key, expected_grad in expected_grads.items():
             reference = expected_grad.float().cpu()
             observed = actual_grads[key].float().cpu()
-            # 3e-4, matching the fp32 mcore-vs-HF logits assertions elsewhere in these tests. The
-            # residual is cross-implementation (fla/TE kernels vs HF), not tensor-parallel: the same
-            # comparison run at tp=1 leaves 23 of 72 parameters outside 1e-5 with a worst max_abs of
-            # 1.2e-4 -- the same floor tp=2 shows -- so 1e-5 was unreachable at any TP.
+            # 3e-4 matches the fp32 mcore-vs-HF assertions elsewhere: the residual is
+            # cross-implementation (fla/TE kernels vs HF), not tensor-parallel.
             if not torch.allclose(observed, reference, rtol=3e-4, atol=3e-4):
                 difference = (observed - reference).norm().item()
                 failures.append({

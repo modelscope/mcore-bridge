@@ -1,16 +1,6 @@
-"""Verify `save_missing_weights` against a synthetic DeepSeek-V4 checkpoint.
-
-The real DeepSeek-V4-Flash-0731 is far too large to test with, so this builds a
-4-layer model from its config and fills every tensor with random values. The
-`mtp.*` (DSpark) weights follow the 3-stage layout of the real checkpoint,
-including the stage-specific extras (`main_proj`, `confidence_head`,
-`markov_head`) that Megatron has no module for.
-
-Two properties are checked:
-  * with the flag on, the unsupported `mtp.*` weights survive the round-trip;
-  * `mtp.*` keys never appear twice under two different naming schemes, which is
-    what would happen if Megatron also exported its own `model.mtp.*` weights.
-"""
+# Copyright (c) ModelScope Contributors. All rights reserved.
+"""With the flag on, unsupported ``mtp.*`` (DSpark) weights must survive the round-trip and never
+appear twice under both the native and Megatron ``model.mtp.*`` naming schemes."""
 import json
 import os
 import pytest
@@ -25,7 +15,6 @@ _DIST_ENV_DEFAULTS = {
     'LOCAL_RANK': '0',
     'WORLD_SIZE': '1',
     'MASTER_ADDR': '127.0.0.1',
-    'MASTER_PORT': '29901',
 }
 _TE_ATTN_ENV_VARS = ('NVTE_FLASH_ATTN', 'NVTE_FUSED_ATTN', 'NVTE_UNFUSED_ATTN')
 
@@ -36,6 +25,11 @@ def _isolate_megatron_runtime(monkeypatch):
     for variable, value in _DIST_ENV_DEFAULTS.items():
         if variable not in os.environ:
             monkeypatch.setenv(variable, value)
+    if 'MASTER_PORT' not in os.environ:
+        # Free port per test: parallel CI slots on the same host would otherwise collide on
+        # the TCPStore listen (EADDRINUSE).
+        from twinkle.utils.network import find_free_port
+        monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     for variable in _TE_ATTN_ENV_VARS:
         monkeypatch.delenv(variable, raising=False)
     yield
@@ -264,6 +258,7 @@ def _export(model_dir: str, output_dir: str, save_missing_weights: bool, mtp_num
     return output_dir
 
 
+@pytest.mark.accel(1)
 def test_dsv4_mtp_weights_restored():
     """Without Megatron MTP, every `mtp.*` tensor must come back byte-for-byte."""
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -282,8 +277,9 @@ def test_dsv4_mtp_weights_restored():
         assert _trunk_keys(exported), 'trunk weights missing from export'
 
 
+@pytest.mark.accel(1)
 def test_dsv4_mtp_weights_dropped_by_default():
-    """With the flag off the `mtp.*` weights are lost, as they are today."""
+    """With the flag off the `mtp.*` weights are dropped."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         model_dir = _build_fake_checkpoint(os.path.join(tmp_dir, 'src'))
         output_dir = _export(model_dir, os.path.join(tmp_dir, 'dropped'), save_missing_weights=False)

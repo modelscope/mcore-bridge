@@ -34,6 +34,8 @@ def _load_absorbed():
             'megatron.core.transformer.experimental_attention_variant',
     ):
         module(name)
+    absorbed = module('megatron.core.transformer.experimental_attention_variant.absorbed_mla')
+    absorbed.AbsorbedMLASelfAttention = torch.nn.Module
     mappings = module('megatron.core.tensor_parallel.mappings')
     mappings.gather_from_sequence_parallel_region = lambda *args, **kwargs: None
     mappings.gather_from_tensor_model_parallel_region = lambda *args, **kwargs: None

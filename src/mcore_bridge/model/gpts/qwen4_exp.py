@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from contextlib import contextmanager
 from copy import deepcopy
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec, get_gpt_mtp_block_spec
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.gated_delta_net import GatedDeltaNetSubmodules
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
@@ -16,20 +16,20 @@ from megatron.core.tensor_parallel.mappings import (gather_from_tensor_model_par
                                                     scatter_to_sequence_parallel_region)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.utils import make_viewless_tensor
 from torch import nn
 from transformers.utils import is_torch_npu_available
 from typing import List, Optional
 
-from mcore_bridge.utils import get_env_args, get_local_layer_specs, get_logger
+from mcore_bridge.utils import get_env_args, get_logger
 from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
 
-from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, MultiTokenPredictionLayer, QSAIndexer,
-                       QSASparseCoreAttention, Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock,
-                       TransformerLayer, qsa_sparse_supported, use_qsa_sparse_kernel)
+from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
+                       Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
+                       qsa_sparse_supported, use_qsa_sparse_kernel)
 from ..modules.ple import Qwen4ExpTextNGramEmbedding
+from ..mtp import MultiTokenPredictionLayer, get_mtp_capabilities
 from ..register import ModelLoader
 from .qwen3_next import Qwen3NextBridge, Qwen3NextRMSNorm, Qwen3NextSelfAttention
 
@@ -44,9 +44,8 @@ _HC_WEIGHT_KEYS = (
 
 
 class Qwen4ExpGDN(GatedDeltaNet):
-    # upstream uses config.activation_func as the act_fn for both the gated output
-    # norm and the conv1d; but the conv1d path asserts act_fn in ['silu', 'swish'],
-    # so setting it to sigmoid would be rejected. Override only the output gate here.
+    # Upstream uses config.activation_func for both the gate norm and conv1d, which asserts
+    # silu/swish; override only the output gate here.
     def _apply_gated_norm(self, x, gate):
         x_dtype = x.dtype
         x = x.reshape(-1, x.shape[-1])
@@ -123,12 +122,8 @@ class Qwen4ExpLayer(TransformerLayer):
 
     @contextmanager
     def _qsa_arbitrary_mask(self, enabled: bool):
-        """Temporarily switch the attention to `arbitrary` mask type.
-
-        `Attention.forward` takes no `attn_mask_type` argument -- it reads
-        `self.attn_mask_type` (and core_attention's) -- so a custom mask is
-        silently ignored unless the type is flipped. Restored in `finally` so a
-        raising forward cannot leave the layer stuck in the slower unfused mode.
+        """Temporarily switch the attention to `arbitrary` mask type: `Attention.forward` reads
+        `self.attn_mask_type`, so a custom mask is silently ignored otherwise. Restored in `finally`.
         """
         if not enabled:
             yield
@@ -148,14 +143,10 @@ class Qwen4ExpLayer(TransformerLayer):
                 t.attn_mask_type = old
 
     def _qsa_select(self, hidden_states, attn_kwargs, position_ids=None):
-        """Choose the QSA selection representation for this forward.
+        """Choose the QSA selection representation: returns ``(selection, is_sparse)``.
 
-        Returns ``(selection, is_sparse)``. ``is_sparse`` means ``selection`` is the
-        int64 index tensor consumed by ``QSASparseCoreAttention`` (sbhd and thd,
-        with or without SP/CP); otherwise it is the bool TE mask from the legacy
-        path, or ``None`` for full attention. CP needs the all_gather comm type
-        (the selection has to see every key before attention runs; ring/p2p
-        cannot provide that), mirroring mcore DSA's restriction.
+        Sparse = int64 indices for ``QSASparseCoreAttention``; else a bool TE mask or ``None``
+        (full attention). CP requires the all_gather comm type: selection must see every key.
         """
         indexer = getattr(self.self_attention, 'indexer', None)
         sparse_ok = isinstance(getattr(self.self_attention, 'core_attention', None), QSASparseCoreAttention)
@@ -170,10 +161,8 @@ class Qwen4ExpLayer(TransformerLayer):
         if not needs_kernel:
             return self._qsa_select_mask(hidden_states, attn_kwargs), False
 
-        # From here the mask path is not an option, so by default a failure raises instead
-        # of silently degrading to dense attention (which would diverge from the sparse
-        # rollout without telling anyone). An explicit opt-out via the env var is the one
-        # sanctioned fallback: full attention, warned about once.
+        # Failures raise rather than silently degrading to dense attention (which would diverge
+        # from sparse rollout); the env var is the only sanctioned full-attention fallback.
         if not sparse_ok:
             if not use_qsa_sparse_kernel():
                 logger.warning_once(f'QSA sparse kernel is disabled via {QSA_SPARSE_KERNEL_ENV}=0; '
@@ -211,8 +200,7 @@ class Qwen4ExpLayer(TransformerLayer):
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         psp_for_cp = None
         if self.config.context_parallel_size > 1:
-            # TE's packed CP partition (thd_get_partitioned_indices) requires
-            # int32 cu; the training pipeline produces int32, but normalize callers
+            # TE's packed CP partition requires int32 cu_seqlens; normalize callers
             # that hand us int64.
             if packed_seq_params.cu_seqlens_q is not None \
                     and packed_seq_params.cu_seqlens_q.dtype != torch.int32:
@@ -224,10 +212,8 @@ class Qwen4ExpLayer(TransformerLayer):
                 psp_for_cp = packed_seq_params
             local_len = hidden_states.shape[0]
             hidden_states = reconstruct_tensor_cp(hidden_states, psp_for_cp, dim=0)
-        # Per-token rotary angles. Without rope fusion gpt_model already indexes
-        # the freq table by position_ids, so what arrives is per-token (zigzag-
-        # sharded under CP -- undo it like hidden). With fusion the raw table
-        # arrives and must be indexed by the (CP-reconstructed) per-doc ids.
+        # Without rope fusion the freq table arrives pre-indexed per token (zigzag-sharded under
+        # CP); with fusion, index the raw table by the CP-reconstructed per-doc ids.
         freqs = rotary_pos_emb
         if self.config.context_parallel_size > 1:
             fused_table = (
@@ -262,12 +248,8 @@ class Qwen4ExpLayer(TransformerLayer):
             hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1)
 
     def _qsa_select_mask(self, hidden_states, attn_kwargs):
-        # Bool-mask QSA on TE's `arbitrary` mask. Only reached for sbhd with CP==1 --
-        # _qsa_selection() routes thd and CP>1 to the kernel, because TE rejects an
-        # arbitrary mask under thd and this path never gathers keys across CP ranks.
-        # Returning None means full attention, which here only happens when the
-        # sequence is short enough that selection is a no-op anyway (selection_as_mask
-        # short-circuits at max_blocks <= block_topk).
+        # Bool-mask QSA on TE's `arbitrary` mask, only for sbhd with CP==1; None means full
+        # attention, which here only happens when selection is a no-op anyway.
         indexer = self.self_attention.indexer
         if indexer is None:
             return None
@@ -302,10 +284,8 @@ class Qwen4ExpMTPInnerLayer(Qwen4ExpLayer):
 class Qwen4ExpMTPStreamNorm(nn.Module):
     """Zero-centered RMSNorm over the full multi-stream (``hc_count * hidden_size``).
 
-    Qwen3.8-Flash-Next's MTP ``pre_fc_norm_hidden`` normalizes the concatenated ``hc_count`` streams
-    jointly (a single GemmaRMSNorm over n*H with a per-element affine), unlike Megatron's mHC MTP which
-    normalizes each H-sized stream independently. The MTP spec builds norms with ``hidden_size=H``, so
-    scale by ``hc_count`` here.
+    The MTP ``pre_fc_norm_hidden`` normalizes the concatenated streams jointly; the MTP spec
+    builds norms with ``hidden_size=H``, so scale by ``hc_count`` here.
     """
 
     def __init__(self, config, hidden_size, eps):
@@ -325,26 +305,53 @@ class Qwen4ExpMTPStreamNorm(nn.Module):
 class Qwen4ExpMultiTokenPredictionLayer(MultiTokenPredictionLayer):
     """Qwen3.8-Flash-Next MTP head: the ``residual_linear_shared`` fusion over the gated-HC backbone.
 
-    The backbone runs Qwen4Exp's own gated hyper-connections (``hc_count`` streams) but NOT Megatron's
-    ``enable_hyper_connections`` mHC. The MTP head still needs Megatron's mHC *projection* form
-    (separate ``e_proj``/``h_proj`` rather than a fused ``eh_proj``), because the checkpoint stores
-    ``fc_embedding``/``fc_hidden`` (H->H each) and adds the embedding residual to every stream. So the
-    subtree is built with hyper-connections enabled via a config copy -- which selects e_proj/h_proj --
-    then Megatron's mHC-only contraction params (``hc_head_*``) and ``final_layernorm`` are dropped in
-    favour of Qwen4Exp's own ``hyper_connection_mixer``, matching the checkpoint and the vLLM draft
-    model. ``_concat_embeddings`` normalizes the multi-stream jointly (``Qwen4ExpMTPStreamNorm``) and
-    ``_postprocess`` contracts with the mixer, so the layer returns the multi-stream and the MTP block
-    applies ``_postprocess`` for the loss head.
+    Built with hyper-connections enabled via a config copy to select separate e_proj/h_proj
+    (the checkpoint stores fc_embedding/fc_hidden); Megatron's ``hc_head_*`` contraction and
+    ``final_layernorm`` are dropped in favour of Qwen4Exp's ``hyper_connection_mixer``. The layer
+    returns the multi-stream; the MTP block applies ``_postprocess`` for the loss head.
     """
 
     def __init__(self, config, submodules, *args, **kwargs):
         mtp_config = copy.copy(config)
         mtp_config.enable_hyper_connections = True
+        # 0.20 only builds e_proj/h_proj under `enable_mhc_connections`, which also demands the
+        # HybridStack MTP contract this non-mHC backbone cannot satisfy. Build the pair here;
+        # the placeholder only keeps the fused branch from calling build_module(None).
+        split_from_hyper = get_mtp_capabilities().split_projection_from_hyper_connections
+        if not split_from_hyper:
+            submodules = copy.copy(submodules)
+            submodules.eh_proj = IdentityOp
         super().__init__(mtp_config, submodules, *args, **kwargs)
+        if not split_from_hyper:
+            self.eh_proj = None
+            self.e_proj = self._build_split_projection('e_proj', 'mtp_e_proj', kwargs)
+            self.h_proj = self._build_split_projection('h_proj', 'mtp_h_proj', kwargs)
+            # 0.20 postprocesses in the layer and again in the block; dev only does the latter.
+            self.mhc_enabled = True
         for name in ('hc_head_fn', 'hc_head_base', 'hc_head_scale', 'final_layernorm'):
             if hasattr(self, name):
                 delattr(self, name)
         self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(config, use_combine=False)
+
+    def _build_split_projection(self, suffix, buffer_name, init_kwargs):
+        """Build one H->H column-parallel projection the way upstream's mHC branch does."""
+        pg_collection = init_kwargs.get('pg_collection')
+        name = init_kwargs.get('name')
+        return build_module(
+            TEColumnParallelLinear,
+            self.config.hidden_size,
+            self.config.hidden_size,
+            tp_comm_buffer_name=buffer_name,
+            name=(name + '.' + suffix) if name is not None else None,
+            config=self.config,
+            init_method=self.config.init_method,
+            gather_output=False,
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+            tp_group=pg_collection.tp if pg_collection is not None else None,
+            pg_collection=pg_collection,
+        )
 
     def _concat_embeddings(self, hidden_states, decoder_input):
         # hidden_states: pre-mixer multi-stream [s, b, n*H]; decoder_input: rolled-token embedding [s, b, H].
@@ -456,16 +463,11 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         return int(holder.item())
 
     def _broadcast_pp_weight(self, tensor, pp_src_rank: int):
-        """Cross-pp transfer of one exported weight through the tp-aligned pp
-        group. `tensor` is non-None only on the exporting rank (tp rank 0 of the
-        stage owning the PLE layer, i.e. the src of its pp group); the other pp
-        members receive it. The payload is streamed through
-        `_chunked_broadcast_pp` so no full-size GPU buffer is materialized, and
-        it always rides as raw bytes (flattened uint8): any current or future
-        low-width dtype (fp8 e4m3/e5m2, int8, packed fp4, ...) is transported
-        without NCCL dtype concerns; the meta carries the original shape/dtype
-        for the receiver to view back. Groups whose src has nothing to transfer
-        (tp != 0 coords) exchange only the empty meta.
+        """Cross-pp transfer of one exported weight through the tp-aligned pp group.
+
+        `tensor` is non-None only on the exporting rank (tp rank 0 of the owning stage). The
+        payload streams via `_chunked_broadcast_pp` as raw uint8 bytes (any dtype), with meta
+        carrying shape/dtype; groups with nothing to transfer exchange only the empty meta.
         """
         meta = [None if tensor is None else [list(tensor.shape), str(tensor.dtype).replace('torch.', '')]]
         dist.broadcast_object_list(meta, src=pp_src_rank, group=self.pp_group)
@@ -482,15 +484,10 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         return out.view(dtype).view(shape)
 
     def _iter_ple_table_export(self, ple, pp_src_rank, layer_prefix: str):
-        """Lazily export the PLE table shards one by one. On the exporting rank
-        (tp rank 0 of the owning stage) each shard is assembled by the chunked
-        all_reduce inside ``iter_export_table_to_hf`` and immediately streamed
-        to the other pp members; on the other stages it is received as it
-        arrives. Nothing accumulates: only the consumer (the safetensors
-        writer) drives the pace, so no rank ever holds more than a single shard
-        of the 100GB-scale table in host memory. The per-shard collectives keep
-        every rank of the tp-aligned pp groups in lockstep, exactly like the
-        synchronous version this generator replaces.
+        """Lazily export the PLE table shards one by one: each shard is assembled on tp rank 0
+        of the owning stage and streamed to the other pp members. Only the consumer drives the
+        pace, so no rank holds more than one shard; the per-shard collectives keep every rank
+        of the tp-aligned pp groups in lockstep.
         """
         parts = self.config.split_ngram_parts
         scale_key = Qwen4ExpTextNGramEmbedding._NGRAM_SCALE_KEY
@@ -532,18 +529,16 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             has_ple = self._reduce_tensor_pp_group(ple is not None, to_mcore)
             if not has_ple:
                 return
-        # `ple` is only non-None on the pp stage owning the PLE layer, so the offload
-        # flag has to be reduced across pp before it can gate the loop below -- that
-        # loop runs pp collectives (broadcast_object_list) and export_table_to_hf runs
-        # tp ones, and stages disagreeing on whether to enter would deadlock.
+        # The offload flag must be reduced across pp before gating the loop below: stages
+        # disagreeing on whether to enter the pp/tp collectives would deadlock.
         ple_offloaded = self._reduce_tensor_pp_group(ple is not None and ple.ple_embedding.cpu_offload, to_mcore)
         if to_mcore:
-            # A PEFT/adapter checkpoint carries no PLE n-gram buffers -- those come from the base
-            # checkpoint that the adapter is applied on top of -- so a peft-format load must skip
-            # them instead of KeyError-ing on `ple.ple_embedding.layer_multipliers`.
+            # PEFT/adapter checkpoints carry no PLE n-gram buffers (they come from the base
+            # checkpoint); a peft-format load must skip them instead of KeyError-ing.
             skip_ngram_state = self._peft_format
         else:
-            skip_ngram_state = not self._is_saving and (self._peft_format or ple_offloaded)
+            # Adapter saves must also omit the base n-gram buffers and table.
+            skip_ngram_state = self._peft_format or (not self._is_saving and ple_offloaded)
         for buf in () if skip_ngram_state else self._PLE_NGRAM_BUFFERS:
             if to_mcore:
                 buffer = getattr(ple.ple_embedding, buf)
@@ -563,11 +558,8 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             # The table's only ingestion path: fill from the HF checkpoint shards.
             ple.ple_embedding.fill_table_from_hf(hf_state_dict)
         if not to_mcore and not skip_ngram_state:
-            # Stream the table shards one at a time instead of accumulating the
-            # 100GB-scale table in host memory: the generator below is only
-            # consumed at _convert's yield point (the safetensors writer drives
-            # the pace), and each shard is broadcast to the other pp members as
-            # it is produced, then released once written.
+            # Stream table shards one at a time: the safetensors writer drives the pace and each
+            # shard is broadcast then released, so the 100GB-scale table never accumulates.
             self._pending_export_iter = self._iter_ple_table_export(ple, pp_src_rank, layer_prefix)
         else:
             self._pending_export_iter = None
@@ -582,6 +574,41 @@ class Qwen4ExpBridge(Qwen3NextBridge):
                 self._set_state_dict(ple, mg_key, hf_state_dict, hf_key, to_mcore)
         finally:
             self._converting_ple = False
+
+    def load_offloaded_ple_tables(self, mg_models, hf_model_dir: str) -> int:
+        """Populate CPU-offloaded PLE n-gram host tables from an HF checkpoint directory.
+
+        When ``NGRAM_EMBEDDING_CPU_OFFLOAD=1``, ``Qwen4ExpTextNGramEmbedding.host_table`` is a
+        non-registered host tensor and is intentionally excluded from Megatron ``distcp``
+        checkpoints. Resuming from a Megatron ``distcp`` checkpoint (``--mcore_model``) skips
+        ``bridge.load_weights()`` and would otherwise leave ``host_table`` uninitialized.
+        Call this helper after loading a Megatron checkpoint so each owning pipeline stage
+        reloads its local TP slice of the frozen n-gram table from ``hf_model_dir``.
+        """
+        from mcore_bridge.utils import SafetensorLazyLoader
+
+        models = mg_models if isinstance(mg_models, (list, tuple)) else [mg_models]
+        targets = []
+        for mg_model in models:
+            for module in mg_model.modules():
+                ple = getattr(module, 'ple', None)
+                ple_emb = getattr(ple, 'ple_embedding', None) if ple is not None else None
+                if (ple_emb is not None and ple_emb.cpu_offload and not getattr(ple_emb, '_host_table_loaded', True)):
+                    layer_num = getattr(module, 'layer_number', None)
+                    if layer_num is not None:
+                        targets.append((layer_num - 1, ple_emb))
+        if not targets:
+            return 0
+        loaded = 0
+        with SafetensorLazyLoader(hf_model_dir) as loader:
+            hf_sd = loader.get_state_dict()
+            for layer_idx, ple_emb in targets:
+                layer_prefix = f'{self.hf_layers_prefix}.{layer_idx}.'
+                layer_sd = self._remove_prefix(hf_sd, layer_prefix)
+                ple_emb.fill_table_from_hf(layer_sd)
+                if getattr(ple_emb, '_host_table_loaded', False):
+                    loaded += 1
+        return loaded
 
     def _set_layer_state(self, mg_layer, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         hf_prefix = f'{hf_prefix}{layer_idx}.'
@@ -601,9 +628,8 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         return hf_state_dict
 
     def _set_final_layernorm(self, lm_model, hf_state_dict, to_mcore):
-        # This architecture has no final layernorm: the HC norms and the
-        # hyper_connection_mixer contraction replace it, and the checkpoint
-        # carries no `norm` weight.
+        # No final layernorm in this architecture: the HC norms and the
+        # hyper_connection_mixer contraction replace it.
         pass
 
     def _convert_post_process(self, mg_model, hf_state_dict, hf_prefix: str, to_mcore):
@@ -622,10 +648,8 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         return res
 
     def _convert_mtp_extra(self, mtp_layer, hf_state_dict, to_mcore, origin_hf_state_dict):
-        # Qwen3.8-Flash-Next's MTP head lives at the `mtp.` level (not under `mtp.layers.i`):
-        # pre_fc_norm_embedding/pre_fc_norm_hidden -> enorm/hnorm, fc_embedding/fc_hidden -> e_proj/h_proj
-        # (the residual_linear_shared fusion), plus its own hyper_connection_mixer for the contraction.
-        # There is no fused eh_proj and no final norm (the mixer is the contraction).
+        # MTP head lives at the `mtp.` level: pre_fc_norm_* -> enorm/hnorm, fc_embedding/fc_hidden
+        # -> e_proj/h_proj, plus its own hyper_connection_mixer; no fused eh_proj or final norm.
         sd = self._remove_prefix(origin_hf_state_dict, 'mtp.')
         for mg_key, key in [('enorm.weight', 'pre_fc_norm_embedding.weight'),
                             ('hnorm.weight', 'pre_fc_norm_hidden.weight'), ('e_proj.weight', 'fc_embedding.weight'),
@@ -647,9 +671,8 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)
             if not mtp_present:
                 if self._peft_format:
-                    # A PEFT/adapter checkpoint carries no base MTP weights -- those were already
-                    # loaded from the base checkpoint the adapter sits on top of. Re-initializing
-                    # here would wipe the (frozen) base MTP head + inner block.
+                    # PEFT checkpoints carry no base MTP weights; re-initializing here would
+                    # wipe the (frozen) base MTP head + inner block.
                     return {}
                 logger.info(f'MTP layer {layer_idx} safetensors weights not found, '
                             'this part will be randomly initialized.')
@@ -661,10 +684,9 @@ class Qwen4ExpBridge(Qwen3NextBridge):
             origin_hf_state_dict = {}
             hf_state_dict = {}
         self._convert_mtp_extra(mtp_layer, hf_state_dict, to_mcore, origin_hf_state_dict)
-        # Inner block: a full-attention + MoE Qwen4ExpLayer with its own gated hyper-connections.
-        # layer_idx=-1 routes _set_layer_attn through linear_attention_freq[-1] (the backbone's last
-        # layer, full_attention), matching the MTP head, which is always full-attention.
-        inner = None if mtp_layer is None else mtp_layer.transformer_layer
+        # Inner block: full-attention + MoE Qwen4ExpLayer; layer_idx=-1 routes through
+        # linear_attention_freq[-1] (full_attention), matching the MTP head.
+        inner = None if mtp_layer is None else mtp_layer.mtp_model_layer
         hf_state_dict.update(self._set_layer_attn(inner, hf_state_dict, -1, to_mcore))
         hf_state_dict.update(self._set_layer_mlp(inner, hf_state_dict, -1, to_mcore, is_mtp=True))
         self._set_layer_hc(inner, hf_state_dict, to_mcore)
@@ -678,6 +700,9 @@ class Qwen4ExpBridge(Qwen3NextBridge):
 
 class Qwen4ExpLoader(ModelLoader):
     transformer_block = Qwen4ExpTransformerBlock
+    # No final layernorm in this model; keep the slot so the HC mixer stage logic
+    # (has_final_layernorm_in_this_stage) still triggers.
+    final_layer_norm_cls = IdentityOp
 
     def _get_moe_layer_pattern(self) -> List[bool]:
         config = self.config
@@ -687,7 +712,7 @@ class Qwen4ExpLoader(ModelLoader):
         # int N: one MoE every N layers (mcore convention: i % N == N - 1).
         return [i % freq == freq - 1 for i in range(config.num_layers)]
 
-    def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
+    def _build_decoder_layer_specs(self):
         config = self.config
         config.hetereogenous_dist_checkpoint = True
         if config.context_parallel_size > 1 and getattr(config, 'cp_comm_type', None) in (None, 'p2p'):
@@ -739,17 +764,13 @@ class Qwen4ExpLoader(ModelLoader):
                 layer_spec.submodules.pre_mlp_layernorm = IdentityOp
             layer_specs.append(layer_spec)
 
-        local_layer_specs = get_local_layer_specs(config, layer_specs, vp_stage=vp_stage)
-        # No final layernorm in this model; keep the slot so the HC mixer
-        # stage logic (has_final_layernorm_in_this_stage) still triggers.
-        block_spec = TransformerBlockSubmodules(layer_specs=local_layer_specs, layer_norm=IdentityOp)
-        return block_spec
+        return layer_specs
 
     def _set_transformer_layer(self, transformer_layer_spec):
         for layer_spec in transformer_layer_spec.layer_specs:
             layer_spec.module = Qwen4ExpLayer
 
-    def get_mtp_block_spec(self, transformer_layer_spec, vp_stage: Optional[int] = None):
+    def _patch_mtp_block_spec(self, mtp_block_spec):
         if (self.config.mtp_num_layers or 0) > 1 and not self.config.mtp_shared_weights:
             # HF exposes a single top-level `mtp.*` head; multiple independent heads would all map
             # to the same `mtp.*` keys on export and overwrite each other (no lossless round-trip).
@@ -758,24 +779,15 @@ class Qwen4ExpLoader(ModelLoader):
                 'MTP heads (mtp_num_layers>1 without mtp_shared_weights) cannot round-trip through HF. '
                 'Use mtp_shared_weights=True to reuse one head across prediction depths, or '
                 'mtp_num_layers=1.')
-        mtp_block_spec = get_gpt_mtp_block_spec(
-            self.config, transformer_layer_spec, use_transformer_engine=True, vp_stage=vp_stage)
         if mtp_block_spec is not None:
             for layer_spec in mtp_block_spec.layer_specs:
                 sub = layer_spec.submodules
-                # The residual_linear_shared head needs Megatron's mHC *projection* form (separate
-                # e_proj/h_proj slots). megatron-core <= 0.18 only has the fused eh_proj slot, and
-                # assigning e_proj/h_proj there would silently no-op and surface later as an
-                # AttributeError on self.e_proj -- so reject early and name the fix.
                 if not (hasattr(sub, 'e_proj') and hasattr(sub, 'h_proj')):
-                    raise NotImplementedError(
-                        'Qwen3.8-Flash-Next MTP requires a Megatron whose MultiTokenPredictionLayerSubmodules '
-                        'exposes e_proj/h_proj (megatron-core >= 0.19 / dev); got '
-                        f'{megatron.core.__version__}.')
+                    raise NotImplementedError('Qwen3.8-Flash-Next MTP requires megatron-core >= 0.20, '
+                                              f'got {megatron.core.__version__}.')
                 layer_spec.module = Qwen4ExpMultiTokenPredictionLayer
-                # residual_linear_shared head: separate e_proj/h_proj (fc_embedding/fc_hidden), a joint
-                # multi-stream hnorm (pre_fc_norm_hidden over n*H), and no fused eh_proj. layer_norm
-                # (final_layernorm) is built then dropped by the layer -- the mixer is the contraction.
+                # residual_linear_shared head: separate e_proj/h_proj, joint multi-stream hnorm,
+                # no fused eh_proj; the mixer is the contraction (final_layernorm dropped).
                 sub.enorm = TENorm
                 sub.hnorm = Qwen4ExpMTPStreamNorm
                 sub.eh_proj = None

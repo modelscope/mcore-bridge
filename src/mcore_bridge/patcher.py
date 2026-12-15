@@ -1,7 +1,10 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import inspect
 import peft
 import sys
 import torch
+from dataclasses import replace
 from megatron.core import mpu
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEGroupedLinear, TELinear
@@ -9,9 +12,8 @@ from megatron.core.models.common.embeddings import rope_utils
 from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.moe.router import TopKRouter
-from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock, get_mtp_layer_offset
 from packaging import version
-from peft.tuners.tuners_utils import BaseTuner
+from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
 from torch import nn
 from transformers.utils import is_torch_npu_available
 from typing import List, Optional, Tuple
@@ -105,9 +107,12 @@ def _patch_peft_ModulesToSaveWrapper():
                         assert not (output_extra_state and output_extra_state.data
                                     ), f'Expected output layer extra state to be empty, got: {output_extra_state}'
                 # fix error
-                if f'{prefix}modules_to_save.default.weight' in sharded_state_dict:
-                    sharded_state_dict[f'{prefix}weight'] = sharded_state_dict[
-                        f'{prefix}modules_to_save.default.weight']
+                peft_weight_key = f'{prefix}modules_to_save.default.weight'
+                if peft_weight_key in sharded_state_dict:
+                    # The trained copy needs its own key: the same ShardedTensor under two dict
+                    # keys is counted twice by validate_sharding_integrity and fails the save.
+                    sharded_state_dict[f'{prefix}weight'] = replace(
+                        sharded_state_dict[peft_weight_key], key=f'{prefix}weight')
             return sharded_state_dict
 
     peft_module.ModulesToSaveWrapper = ModulesToSaveWrapper
@@ -118,10 +123,8 @@ def _patch_TELinear():
 
     def __repr__(self):
         if is_torch_npu_available():
-            # MindSpeed 0.15.x changes some TE debug fields to
-            # input_size/output_size. Keep this compatibility on the NPU path
-            # only so GPU and older versions retain their original field
-            # semantics.
+            # MindSpeed 0.15.x renames some TE debug fields to input_size/output_size;
+            # keep this compat on the NPU path only.
             in_features = getattr(self, 'in_features', getattr(self, 'input_size', None))
             out_features = getattr(self, 'out_features', getattr(self, 'output_size', None))
             use_bias = getattr(self, 'use_bias', getattr(self, 'bias', None) is not None)
@@ -200,13 +203,8 @@ def _patch_mrope():
         cp_group = kwargs.pop('cp_group', None)
         if cp_group is None:
             cp_group = mpu.get_context_parallel_group()
-        # The fast path below reinterprets the thd tensor as bshd and multiplies it by `freqs`
-        # directly, which is only valid when `freqs` is already expanded per token. Compare against
-        # the token count of `t` itself rather than deriving one from `cu_seqlens`: callers that
-        # change the sequence length -- e.g. deepseek_v4's CSA compressor, which shortens kv and
-        # passes the compressed cu_seqlens -- must fall back to the upstream thd kernel, which
-        # aligns freqs per segment. For an ordinary packed batch both are equal, so the fast path
-        # is preserved.
+        # The fast path requires freqs already expanded per token: compare against t's token
+        # count so callers that shorten the sequence (CSA compressor) fall back to the thd kernel.
         use_batched_rope = freqs.dim() >= 1 and freqs.shape[0] == t.shape[0]
         if not use_batched_rope:
             logger.warning_once('Using non-batched RoPE, which may affect performance.')
@@ -238,79 +236,12 @@ def _patch_mrope():
     rope_utils.apply_rotary_pos_emb = apply_rotary_pos_emb
 
 
-def _patch_mtp():
-    """Unroll the MTP block over `mtp_unroll_steps` for the GPTModel build.
-
-    This rewrite drives the layer with `decoder_input` / `layer_number`, which only the
-    GPTModel-path MTP layer accepts. `HybridStack`-based MTP layers take neither, and
-    upstream's own `MultiTokenPredictionBlock.forward` already unrolls them, so hybrid
-    models must keep the upstream implementation.
-    """
-    origin_forward = MultiTokenPredictionBlock.forward
-
-    def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor, hidden_states: torch.Tensor,
-                attention_mask: torch.Tensor, **kwargs) -> torch.Tensor:
-        if getattr(self.config, 'is_hybrid_model', False):
-            return origin_forward(
-                self,
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                **kwargs)
-        # get hidden states from previous mtp stages
-        get_offset_kwargs = {} if self.vp_stage is None else {'vp_stage': self.vp_stage}
-        mtp_decoder_input = decoder_input = kwargs.pop('decoder_input', None)
-        mhc_multistream = kwargs.pop('mhc_multistream', None)
-
-        offset = get_mtp_layer_offset(self.config, **get_offset_kwargs)
-        assert offset == 0, 'not support offset'
-        hidden_states_list = list(torch.chunk(hidden_states, 1 + offset, dim=0))
-        if mhc_multistream is not None:
-            # mHC mode: use multi-stream for MTP depth input, contracted for loss list.
-            mhc_chunks = list(torch.chunk(mhc_multistream, 1 + offset, dim=0))
-            hidden_states = mhc_chunks[offset]
-        else:
-            hidden_states = hidden_states_list[offset]
-        for layer_number in range(self.config.mtp_unroll_steps):
-            layer = self.layers[layer_number % len(self.layers)]
-            (hidden_states, input_ids, position_ids, decoder_input) = layer(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                decoder_input=decoder_input,
-                layer_number=layer_number + 1,
-                **kwargs,
-            )
-            if mtp_decoder_input is None:
-                decoder_input = None
-
-            if mhc_multistream is not None:
-                mhc_chunks.append(hidden_states)
-                hidden_states_list.append(layer._postprocess(hidden_states))
-            else:
-                # append the output hidden states of the current mtp layer
-                # to the hidden_states_list
-                hidden_states_list.append(hidden_states)
-
-        # concat the hidden states of all mtp layers
-        hidden_states = torch.cat(hidden_states_list, dim=0)
-        return hidden_states
-
-    MultiTokenPredictionBlock.forward = forward
-
-
 def _patch_moe_expert_bias_padding_mask():
-    """Align the padding mask with `routing_map` in `TopKRouter._apply_expert_bias`.
+    """Align the padding mask with `routing_map` in `TopKRouter._apply_expert_bias`: restore the
+    trailing dim so the 1-D mask broadcasts over experts instead of raising a size mismatch.
 
-    `TopKRouter.routing` flattens `padding_mask` to `[num_tokens]`, but
-    `_apply_expert_bias` then computes `routing_map & (~padding_mask)` against a
-    `[num_tokens, num_experts]` map, so the 1-D mask broadcasts over the expert dim and
-    raises a size mismatch. Restore the trailing dim so it broadcasts over experts instead.
-
-    Only reachable with `moe_router_enable_expert_bias` and a non-None `padding_mask`,
-    i.e. non-packed batches -- packed runs pass `padding_mask=None` and never hit it.
+    Only reachable with `moe_router_enable_expert_bias` and a non-None `padding_mask`
+    (non-packed batches).
     """
     origin_apply_expert_bias = TopKRouter._apply_expert_bias
 
@@ -320,6 +251,92 @@ def _patch_moe_expert_bias_padding_mask():
         return origin_apply_expert_bias(self, routing_map, padding_mask=padding_mask)
 
     TopKRouter._apply_expert_bias = _apply_expert_bias
+
+
+def _absorbed_projection_weight(projection) -> torch.Tensor:
+    """Effective weight of an absorbed K/V up projection, adapter-aware."""
+    accessor = getattr(projection, 'get_weight_for_absorption', None)
+    if accessor is not None:
+        return accessor()
+    if isinstance(projection, BaseTunerLayer):
+        # An adapter without the accessor would silently keep the frozen base.
+        raise TypeError(f'{type(projection).__name__} must define get_weight_for_absorption() to serve as an '
+                        'absorbed MLA projection')
+    return projection.weight
+
+
+def _guard_absorbed_mla_without_hook(cls):
+    """Reject adapter-wrapped KV-up projections when the revision exposes no ``_get_kv_up_weights``.
+
+    Without that hook there is nowhere to substitute the effective weight, so the combination must fail
+    on first use instead of silently training the frozen base. Plain models are unaffected.
+    """
+    if getattr(cls, '_mcore_lora_guard', False):
+        return
+    origin_forward = cls.forward
+
+    def forward(self, *args, **kwargs):
+        # Old revisions predate `_uses_combined_kv_up_projection` and split the projection in two.
+        for name in ('linear_kv_up_proj', 'linear_k_up_proj', 'linear_v_up_proj'):
+            if isinstance(getattr(self, name, None), BaseTunerLayer):
+                raise NotImplementedError(
+                    'this Megatron revision has no `_get_kv_up_weights`; LoRA on an absorbed MLA projection '
+                    f'({name}) cannot be applied -- remove it from target_modules or upgrade megatron-core')
+        return origin_forward(self, *args, **kwargs)
+
+    cls.forward = forward
+    cls._mcore_lora_guard = True
+
+
+def _patch_absorbed_mla_lora():
+    """Route MLA matrix absorption through the adapter-aware weight.
+
+    ``AbsorbedMLASelfAttention`` reshapes ``.weight`` instead of calling ``forward()``; with a LoRA
+    wrapper that is the frozen base. ``_get_kv_up_weights`` feeds both the K absorption and
+    ``_get_v_up_weight()``, so the patch mirrors its two layouts (combined / split) and only takes
+    over when a projection actually carries an accessor.
+    """
+    try:
+        from megatron.core.transformer.experimental_attention_variant.absorbed_mla import AbsorbedMLASelfAttention
+    except ImportError:  # Megatron without absorbed MLA: nothing to route.
+        return
+    if getattr(AbsorbedMLASelfAttention, '_mcore_lora_patched', False):
+        return
+    origin = getattr(AbsorbedMLASelfAttention, '_get_kv_up_weights', None)
+    if origin is None:
+        # Never break the package import on a revision without this hook; reject the combination at use.
+        _guard_absorbed_mla_without_hook(AbsorbedMLASelfAttention)
+        return
+
+    def _get_kv_up_weights(self):
+        # Versions before the split layout carry no flag and only `linear_kv_up_proj`.
+        combined = getattr(self, '_uses_combined_kv_up_projection', True)
+        projections = ((self.linear_kv_up_proj, ) if combined else (self.linear_k_up_proj, self.linear_v_up_proj))
+        if not any(hasattr(projection, 'get_weight_for_absorption') for projection in projections):
+            # Plain projections keep the upstream path; a bare adapter must fail instead of keeping
+            # the frozen base.
+            if any(isinstance(projection, BaseTunerLayer) for projection in projections):
+                raise TypeError('an adapter-wrapped absorbed MLA projection must define '
+                                'get_weight_for_absorption()')
+            return origin(self)
+        heads, config = self.num_attention_heads_per_partition, self.config
+        rank = config.kv_lora_rank
+        if combined:
+            up = _absorbed_projection_weight(self.linear_kv_up_proj)
+            # Same orientation checks as the upstream getter; `.view` alone would accept a transposed
+            # layout with the same element count.
+            assert up.size(0) == heads * (config.qk_head_dim + config.v_head_dim)
+            assert up.size(1) == rank
+            up = up.view(heads, config.qk_head_dim + config.v_head_dim, rank)
+            return up[:, :config.qk_head_dim, :], up[:, config.qk_head_dim:, :]
+        k_up = _absorbed_projection_weight(self.linear_k_up_proj)
+        v_up = _absorbed_projection_weight(self.linear_v_up_proj)
+        assert k_up.size(0) == heads * config.qk_head_dim and k_up.size(1) == rank
+        assert v_up.size(0) == heads * config.v_head_dim and v_up.size(1) == rank
+        return (k_up.view(heads, config.qk_head_dim, rank), v_up.view(heads, config.v_head_dim, rank))
+
+    AbsorbedMLASelfAttention._get_kv_up_weights = _get_kv_up_weights
+    AbsorbedMLASelfAttention._mcore_lora_patched = True
 
 
 def apply_patch():
@@ -335,6 +352,6 @@ def apply_patch():
     _patch_TEGroupedLinear()
     _patch_TELinear()
     _patch_mrope()
-    _patch_mtp()
     _patch_moe_expert_bias_padding_mask()
+    _patch_absorbed_mla_lora()
     from mcore_bridge import tuners  # apply patch
