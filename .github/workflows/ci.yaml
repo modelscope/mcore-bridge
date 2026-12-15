@@ -38,8 +38,8 @@ jobs:
     runs-on: [self-hosted, gpu]
     timeout-minutes: 240
     container:
-      image: ${{ vars.CI_GPU_IMAGE }}
-      options: --gpus all --shm-size=16gb --volume=${{ vars.CI_MODELSCOPE_CACHE }}:/root/.cache/modelscope
+      image: ${{ vars.CI_GPU_IMAGE || 'modelscope-registry.us-west-1.cr.aliyuncs.com/modelscope-repo/modelscope:ubuntu22.04-cuda13.0.3-py312-torch2.14.0-vllm0.33.0-modelscope1.40.3-swift4.6.0' }}
+      options: --gpus all --shm-size=16gb --volume=${{ vars.CI_MODELSCOPE_CACHE || '/data/modelscope/model_scope_cache' }}:/root/.cache/modelscope
     steps:
       - uses: actions/checkout@v4
       - name: Claim this slot's GPUs
@@ -51,7 +51,7 @@ jobs:
           pip install -r requirements/tests.txt
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
-      - run: pytest ${{ github.event_name == 'schedule' && '' || '-m "not slow"' }}
+      - run: pytest ${{ github.event_name == 'schedule' && '' || '--tb=short --maxfail=8 -m "not slow"' }}
       # The container is root, the runner is not: leave the workspace deletable or the next run
       # fails in checkout.
       - if: always()
