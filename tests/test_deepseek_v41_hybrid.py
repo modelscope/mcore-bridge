@@ -484,12 +484,15 @@ def test_hybrid_loader_model_cls_is_multimodal_wrapper():
 def _pre_process_bridge(monkeypatch):
     # Stub the base implementation (word embeddings + config-guarded vision/aligner block) and the
     # marker writes so we observe delegation + ordering without a real model.
+    from types import SimpleNamespace
+
     from mcore_bridge.bridge.gpt_bridge import GPTBridge
 
     called, markers = [], []
     monkeypatch.setattr(GPTBridge, '_convert_pre_process', lambda self, mg, sd, pfx, tm: called.append(
         (mg, pfx, tm)) or {'SUPER': True})
     bridge = object.__new__(DeepseekV41Bridge)
+    bridge.config = SimpleNamespace(language_model_only=False)
     bridge._set_state_dict = (lambda mod, mkey, sd, hkey, tm: markers.append((mod, mkey, sd, hkey, tm)))
     return bridge, called, markers
 

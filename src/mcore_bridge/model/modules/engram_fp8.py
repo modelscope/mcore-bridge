@@ -51,7 +51,7 @@ def decode_fp8_rows(rows: Tensor, scales: Tensor, block_size: int, dtype) -> Ten
 
 
 def is_fp8_table(module) -> bool:
-    return isinstance(module, Fp8EngramTable)
+    return Fp8EngramTable is not None and isinstance(module, Fp8EngramTable)
 
 
 def reinterpret_u8(tensor: Tensor) -> Tensor:

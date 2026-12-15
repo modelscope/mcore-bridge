@@ -100,6 +100,11 @@ def _bits(rows, width, block, seed=0):
     return payload, scales
 
 
+def test_regular_table_without_upstream_engram(monkeypatch):
+    monkeypatch.setattr(engram_fp8, 'Fp8EngramTable', None)
+    assert not engram_fp8.is_fp8_table(torch.nn.Embedding(2, 4))
+
+
 def test_decode_fp8_rows_matches_manual_reference(fp8_module):
     payload, scales = _bits(6, 64, 32)
     decoded = fp8_module.decode_fp8_rows(payload.view(torch.uint8), scales, 32, torch.bfloat16)

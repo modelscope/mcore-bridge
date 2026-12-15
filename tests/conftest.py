@@ -5,6 +5,7 @@ import ctypes
 import importlib.util
 import os
 import pytest
+import sys
 
 
 def _preload_pip_cudnn():
@@ -94,3 +95,18 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason=f'needs {needed} accelerator(s), found {available}'))
         if item.path.stem in SLOW_FILES:
             item.add_marker(pytest.mark.slow)
+
+
+@pytest.fixture(scope='module', autouse=True)
+def isolated_distributed_state():
+    import torch.distributed as dist
+
+    if not dist.is_available() or dist.is_initialized():
+        yield
+        return
+    yield
+    if dist.is_initialized():
+        parallel_state = sys.modules.get('megatron.core.parallel_state')
+        if parallel_state is not None and parallel_state.model_parallel_is_initialized():
+            parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
