@@ -631,9 +631,14 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                     avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
                     if hasattr(MTPLossLoggingHelper, 'save_metrics_to_tracker'):
                         # mcore >= 0.19 main branch: save_metrics_to_tracker with correct/total
+                        # 0.19 took output_layer/runtime_gather_output; 0.20 replaced them with tp_group.
+                        # Forward only the kwargs the installed signature actually accepts.
+                        import inspect
                         from megatron.core.transformer.multi_token_prediction import _compute_mtp_acceptance_counts
-                        correct, total = _compute_mtp_acceptance_counts(
-                            mtp_logits, mtp_labels, loss_mask_, output_layer=None, runtime_gather_output=True)
+                        extra = {'output_layer': None, 'runtime_gather_output': True}
+                        params = inspect.signature(_compute_mtp_acceptance_counts).parameters
+                        extra = {k: v for k, v in extra.items() if k in params}
+                        correct, total = _compute_mtp_acceptance_counts(mtp_logits, mtp_labels, loss_mask_, **extra)
                         MTPLossLoggingHelper.save_metrics_to_tracker(
                             mtp_loss_for_log,
                             correct,
