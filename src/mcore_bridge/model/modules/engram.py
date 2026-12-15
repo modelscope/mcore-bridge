@@ -1,11 +1,18 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""DeepSeek-V4.1 adapters for NVIDIA Megatron-Core's optional Engram modules."""
 
+import copy
 import dataclasses
 import torch
 from torch import Tensor
 
+from ...utils import gc_collect, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.megatron_utils import split_cp_inputs
+from .engram_fp8 import Fp8EngramEmbedding, fp8_quant_declared
+
+# Per-row scale block of the released V4.1 tables (32x32 quantize_config, row-scaled table).
+DEEPSEEK_V41_ENGRAM_BLOCK_SIZE = 32
+
+logger = get_logger()
 
 try:
     from megatron.core import mpu
@@ -28,18 +35,11 @@ def has_native_engram() -> bool:
 
 
 class _RelaxedParallelismView:
-    """Read-only view of a transformer config that hides the CP and VPP guards.
+    """Read-only config view hiding the CP and VPP guards from Engram's validators.
 
-    Lets the Engram validators reuse every upstream parallelism check except the two
-    DeepSeek-V4.1 has shown safe to drop, without mutating the shared transformer config:
-
-    * ``context_parallel_size``: V4.1 hashes the full sequence locally and then slices its own
-      CP interval, so no n-gram window ever crosses a CP rank boundary.
-    * ``virtual_pipeline_model_parallel_size``: ``Engram.forward`` is self-contained (it never
-      exchanges state across pipeline/VP stages), and its layer placement keys off the
-      vp_stage-aware global ``layer_number`` that ``select_pipeline_segment`` assigns to each
-      chunk. The hybrid stack's ``__init__`` block-alignment guard rejects any partial-block
-      stage at build time, so an Engram-carrying ``D`` layer can never be split across stages.
+    CP is safe because V4.1 hashes the full sequence locally then slices its own interval; VPP
+    is safe because Engram.forward is self-contained and block-aligned stages never split a
+    layer. The shared transformer config is never mutated.
     """
 
     context_parallel_size = 1
@@ -53,17 +53,10 @@ class _RelaxedParallelismView:
 
 
 class _RecomputeDeferredView:
-    """Read-only view that hides ``recompute_granularity`` from Engram's blanket reject.
+    """Read-only view hiding ``recompute_granularity`` from Engram's blanket reject.
 
-    Engram's own ``_validate_unsupported_features`` refuses any activation recomputation, a
-    guard that predates the V4.1 hybrid backbone. That backbone now owns the recompute policy
-    in ``TransformerConfig._validate_dsv41_config`` (full-layer replay through the HybridModel
-    state adapter, or the selective set ``{mhc, layernorm, mla_up_proj, moe_act, moe,
-    shared_experts}`` with ``mhc`` gated on single-pass Hybrid, and core-attn replay rejected)
-    and threads ``input_ids`` through ``_checkpointed_forward`` so the replayed Engram forward
-    still receives its tokens. Masking only the granularity lets the Engram validator keep every
-    other unsupported-feature check while deferring the recompute decision to that single source
-    of truth, without mutating the shared transformer config.
+    The V4.1 hybrid backbone owns the recompute policy and threads ``input_ids`` through the
+    replayed Engram forward; every other unsupported-feature check stays live.
     """
 
     recompute_granularity = None
@@ -104,10 +97,8 @@ if EngramConfig is not None:
                 self.layer_ids = placement_layer_ids
 
         def _validate_parallelism(self, transformer_config, sequence_length):
-            # Drop only the upstream CP and VPP rejections (see _RelaxedParallelismView for why
-            # both are safe on the V4.1 hybrid path) and keep every other check -- etp==tp, the
-            # SP rank-local history length, etc. CP shortens the rank-local slice the SP check
-            # compares against, so apply it here before delegating.
+            # Drop only the CP and VPP rejections (safe on the V4.1 hybrid path); apply CP to the
+            # rank-local slice before delegating the remaining checks.
             context_parallel_size = transformer_config.context_parallel_size
             if sequence_length is not None:
                 # The SP checks compare against a rank-local slice, which CP shortens first.
@@ -115,10 +106,8 @@ if EngramConfig is not None:
             super()._validate_parallelism(_RelaxedParallelismView(transformer_config), sequence_length)
 
         def _validate_packed_sequences(self, transformer_config, packed_sequences):
-            # DeepseekV41Engram restarts its n-gram windows at every cu_seqlens document
-            # boundary, so packed (THD) rows are safe even though the upstream DeepSeek
-            # variant advertises resets_windows_at_boundary_token=False. Keep the remaining
-            # packed checks (pipeline stages, padding alignment) from super().
+            # V4.1 restarts n-gram windows at cu_seqlens document boundaries, so packed THD rows
+            # are safe; keep the remaining packed checks from super().
             variant_spec = self.variant_spec
             self.variant_spec = dataclasses.replace(variant_spec, resets_windows_at_boundary_token=True)
             try:
@@ -195,6 +184,20 @@ def _positions_in_segment(cu_seqlens: Tensor | None, sequence_length: int, devic
     return positions - boundaries[segment_index]
 
 
+def to_sequence_major(embedded: Tensor) -> Tensor:
+    """Reorder ``[B, S, D]`` embedding output to ``[S, B, D]`` with canonical strides.
+
+    ``embedded.transpose(0, 1).contiguous()`` looks equivalent, but for ``B == 1`` the size-1
+    dimension is ignored by the contiguity check, so ``.contiguous()`` (and a same-shape
+    ``.reshape``) is a no-op and the stale ``(D, S * D, 1)`` stride survives. Feeding that into
+    ``nn.Linear`` makes some backends take a broadcasting path and allocate ``S x out_features x
+    in_features`` per call (observed 53-217 GiB on MUSA for DeepSeek-V4.1 Engram). Going through
+    the 2-D view forces a real copy whenever the layout is not canonical.
+    """
+    batch, seq, dim = embedded.shape
+    return embedded.movedim(0, 1).reshape(-1, dim).view(seq, batch, dim)
+
+
 def _build_ngram_hashes(
     input_ids: Tensor,
     tokenizer_remap: Tensor | None,
@@ -212,9 +215,8 @@ def _build_ngram_hashes(
     if reset_at_boundary:
         suffixes = [shift_right_reset_at_eos(compressed, shift, boundary_token_id) for shift in range(max_ngram_order)]
     else:
-        # The DeepSeek variant carries no boundary token in the stream, so packed (THD) rows
-        # need the document starts from cu_seqlens to keep n-grams inside one document. With
-        # cu_seqlens=None this reduces exactly to padding the window at the row start.
+        # Packed rows need document starts from cu_seqlens to keep n-grams inside one document;
+        # with cu_seqlens=None this reduces to padding the window at the row start.
         if cu_seqlens is not None and compressed.shape[0] != 1:
             raise ValueError('Engram cu_seqlens-based window reset expects a single packed row, got '
                              f'batch size {compressed.shape[0]}.')
@@ -238,16 +240,54 @@ def _build_ngram_hashes(
 class DeepseekV41Engram(Engram):
     """DeepSeek V4.1 Engram without projection bias or the Qwen short-conv branch."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, config, *args, **kwargs):
         if EngramConfig is None:
             raise RuntimeError('The installed Megatron-Core does not provide Engram.')
-        super().__init__(*args, **kwargs)
+        cpu_offload = use_ngram_embedding_cpu_offload()
+        init_config = copy.copy(config) if cpu_offload else config
+        if cpu_offload:
+            init_config.use_cpu_initialization = True
+        super().__init__(init_config, *args, **kwargs)
+        if cpu_offload:
+            from .engram_cpu import retain_tables_on_cpu
+            retain_tables_on_cpu(self.embedding)
+            get_logger().warning_once('DeepSeek-V4.1 Engram embedding tables are frozen on CPU; '
+                                      'only requested rows are transferred to the accelerator.')
+            self.config = self.embedding.config = config
+            for table in self.embedding.tables:
+                table.config = config
+            if not config.use_cpu_initialization:
+                self.to(device=torch.cuda.current_device())
         # PR #7231's DeepSeek variant predates the released V4.1 checkpoint layout.
         # Keep its initialized weights but remove parameters absent from that checkpoint.
         self.value_projection.register_parameter('bias', None)
         self.key_projection.register_parameter('bias', None)
         self.conv_norm = None
         self.short_conv = None
+        self._maybe_use_fp8_tables()
+
+    def _maybe_use_fp8_tables(self) -> None:
+        """Swap the bf16 row shards for the fp8-resident store when the checkpoint declares them."""
+        if use_ngram_embedding_cpu_offload():
+            return
+        if Fp8EngramEmbedding is None or isinstance(self.embedding, Fp8EngramEmbedding):
+            return
+        if not fp8_quant_declared(getattr(self, 'config', None)):
+            return
+        source = self.embedding
+        first = source.tables[0]
+        spec = dict(
+            table_sizes=source.table_sizes,
+            embedding_dim=source.embedding_dim,
+            ep_group=source.ep_group,
+            tp_group=first.tp_group,
+            expt_dp_group=first.expt_dp_group)
+        # Free the bf16 shards first; holding both peaks at 3x the checkpoint bytes.
+        self.embedding = None
+        del source, first
+        gc_collect()
+        self.embedding = Fp8EngramEmbedding(config=self.config, block_size=DEEPSEEK_V41_ENGRAM_BLOCK_SIZE, **spec)
+        logger.info('DeepSeek-V4.1 Engram tables are fp8-resident and not trained.')
 
     def _mask_excluded_tokens(self, input_ids: Tensor) -> tuple[Tensor, Tensor]:
         live = torch.ones_like(input_ids, dtype=torch.bool)
@@ -280,11 +320,8 @@ class DeepseekV41Engram(Engram):
     def _gather_input_ids_for_context_parallel(self, input_ids: Tensor, local_sequence_length: int) -> Tensor:
         """Restore the full token sequence so every rank hashes identical n-gram windows.
 
-        The data pipeline hands us either a CP-sharded copy of ``input_ids`` (swift
-        ``get_batch_on_this_cp_rank`` splits it for text models) or the full sequence
-        (multimodal models keep it whole and split the embeddings instead), so re-align
-        only when the lengths disagree. Gathering int64 token IDs is far cheaper than the
-        hidden states the surrounding attention already exchanges.
+        input_ids may arrive CP-sharded (text models) or full (multimodal models); re-align
+        only when the lengths disagree.
         """
         cp_size = self.config.context_parallel_size
         present = input_ids.shape[1]
@@ -330,11 +367,8 @@ class DeepseekV41Engram(Engram):
             # packed_seq_params (see mm_gpt_model's CP data path).
             cp_partition_mode = getattr(self.config, 'cp_partition_mode', 'zigzag')
         if context_parallel and cp_partition_mode != 'contiguous':
-            # Both _gather_input_ids_for_context_parallel (rank-order concat) and
-            # _slice_for_context_parallel (contiguous slice) assume contiguous CP blocks, so a
-            # zigzag layout would silently mis-align the hashes with the local hidden states.
-            # Fail loud on every CP path -- packed (THD) and non-packed alike -- matching the
-            # DSv4 THD CP forward.
+            # Gather/slice assume contiguous CP blocks; a zigzag layout would mis-align the
+            # hashes with the local hidden states, so fail loud on every CP path.
             raise ValueError("Engram with context parallelism requires cp_partition_mode='contiguous', "
                              'matching the DSv4 THD CP forward.')
 
@@ -356,7 +390,7 @@ class DeepseekV41Engram(Engram):
 
         nvtx_range_push('engram.lookup')
         try:
-            memory = self.embedding(hash_ids).flatten(start_dim=-2).transpose(0, 1).contiguous()
+            memory = to_sequence_major(self.embedding(hash_ids).flatten(start_dim=-2))
         finally:
             nvtx_range_pop('engram.lookup')
         streams = hidden_states.view(hidden_states.shape[0], hidden_states.shape[1], self.num_streams, self.hidden_size)
@@ -376,9 +410,8 @@ class _DeepseekV41EngramLayerMixin:
         engram = getattr(self, 'engram', None)
         if engram is None:
             return super()._forward_attention(*args, **kwargs)
-        # `_maybe_apply_engram` only forwards hidden_states and input_ids, so stash the
-        # per-microbatch context the Engram needs (inference context, THD cu_seqlens) on the
-        # module itself for the duration of this attention call.
+        # _maybe_apply_engram only forwards hidden_states/input_ids; stash the inference context
+        # and THD cu_seqlens on the module for the duration of this attention call.
         previous = getattr(engram, '_bridge_inference_context', None)
         previous_packed = getattr(engram, '_bridge_packed_seq_params', None)
         engram._bridge_inference_context = kwargs.get('inference_context')

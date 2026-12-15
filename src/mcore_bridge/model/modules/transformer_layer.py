@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import enum
 import inspect
 import torch
 from contextlib import contextmanager
@@ -9,6 +8,7 @@ from megatron.core.models.common.embeddings import rope_utils
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (gather_from_sequence_parallel_region,
                                                     scatter_to_sequence_parallel_region)
+from megatron.core.transformer.enums import CudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
@@ -17,28 +17,27 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules, get_transformer_layer_offset
-from megatron.core.utils import get_pg_rank
+from megatron.core.utils import get_pg_rank, make_viewless_tensor
 from typing import Optional
 
-from mcore_bridge.utils import get_logger, split_cp_inputs
-
-try:
-    from megatron.core.transformer.enums import CudaGraphScope
-except ImportError:
-
-    class CudaGraphScope(enum.Enum):
-        """Cuda Graph Scope - defines which parts of the model to capture."""
-
-        full_iteration = 1  # Captures the entire training/inference iteration
-        attn = 2  # Captures attention layers
-        mlp = 3  # Captures MLP layers (dense layers only)
-        moe = 4  # Captures MoE layers (drop-and-pad MoE layers only)
-        moe_router = 5  # Captures MoE router part
-        moe_preprocess = 6  # Captures MoE preprocessing part (requires moe_router)
-        mamba = 7  # Captures Mamba layers
-
+from mcore_bridge.utils import get_logger
 
 logger = get_logger()
+
+
+def _mlp_needs_custom_build(mlp_spec):
+    """Whether the MLP spec is a mcore-bridge-specific class that upstream's TransformerLayer
+    __init__ cannot build. Upstream constructs the MLP by exact-type matching MLP/MoELayer/
+    TEGroupedMLP/... and passing pg_collection/is_mtp_layer, whereas these subclasses take
+    tp_group/layer_number; only glm4 / gemma4 use them, so everything else is delegated upstream.
+    """
+    if mlp_spec is None:
+        return False
+    from mcore_bridge.model.gpts.glm4 import Glm4MLP
+    from mcore_bridge.model.mm_gpts.gemma4 import Gemma4MLP, Gemma4MoELayer
+    module = mlp_spec.module if isinstance(mlp_spec, ModuleSpec) else getattr(mlp_spec, 'func', None)
+    module = getattr(module, '__self__', module)  # unwrap a bound classmethod (as_mlp_submodule)
+    return isinstance(module, type) and issubclass(module, (Glm4MLP, Gemma4MLP, Gemma4MoELayer))
 
 
 class TransformerLayer(McoreTransformerLayer):
@@ -56,7 +55,28 @@ class TransformerLayer(McoreTransformerLayer):
         pp_layer_offset: Optional[int] = None,
         **kwargs,
     ):
+        # Upstream accepts is_mtp_layer/add_layer_offset/pp_layer_offset since 0.17, so every
+        # supported release delegates; only the bridge-specific MLPs need the forked body.
+        if not _mlp_needs_custom_build(getattr(submodules, 'mlp', None)):
+            init_kwargs = dict(
+                layer_number=layer_number,
+                hidden_dropout=hidden_dropout,
+                pg_collection=pg_collection,
+                vp_stage=vp_stage,
+                is_mtp_layer=is_mtp_layer,
+                add_layer_offset=add_layer_offset,
+                pp_layer_offset=pp_layer_offset,
+                **kwargs)
+            params = inspect.signature(McoreTransformerLayer.__init__).parameters
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                init_kwargs = {k: v for k, v in init_kwargs.items() if k in params}
+            super().__init__(config, submodules, **init_kwargs)
+            return
+        # Forked body for bridge-specific MLP subclasses.
         self.submodules_config = submodules
+        # GraphableMegatronModule.__init__ may read is_moe_layer, so dense layers need the
+        # default before super().__init__ runs; a no-op on mcore dev.
+        self.is_moe_layer = getattr(self, 'is_moe_layer', False)
         super(McoreTransformerLayer, self).__init__(config=config, vp_stage=vp_stage)
 
         if pg_collection is None:
@@ -64,13 +84,8 @@ class TransformerLayer(McoreTransformerLayer):
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
 
-        # MTP inner layers use their own layer numbering (starting from 1 within each MTP depth),
-        # so they should NOT add the decoder layer offset. The router.py handles MTP layer
-        # numbering separately by adding config.num_layers to distinguish MTP layers from decoder
-        # layers in the aux loss tracker.
-        #
-        # When add_layer_offset is False, the caller has already included the correct offset
-        # in layer_number (e.g. when using --hybrid-layer-pattern with fVPP).
+        # MTP inner layers use their own 1-based numbering and must not add the decoder offset;
+        # with add_layer_offset=False the caller already included the correct offset.
         if is_mtp_layer or not add_layer_offset:
             self.layer_number = layer_number
         else:
@@ -79,11 +94,8 @@ class TransformerLayer(McoreTransformerLayer):
         self.hidden_dropout = config.hidden_dropout if hidden_dropout is None else hidden_dropout
         self.is_mtp_layer = is_mtp_layer
 
-        # This mirrors the upstream composition point. It has to be built here, and unconditionally
-        # set to None otherwise, because the inherited `_forward_attention` reads `self.engram` on
-        # every layer -- this `__init__` replaces upstream's rather than extending it, so anything
-        # the inherited forward relies on has to be set up here too. `getattr` keeps this working
-        # against a Megatron-Core whose submodules predate the Engram composition point.
+        # Build engram here (None otherwise): this __init__ replaces upstream's and the inherited
+        # _forward_attention reads self.engram on every layer.
         self.engram = None
         engram_submodule = getattr(submodules, 'engram', IdentityOp)
         if engram_submodule is not IdentityOp and not is_mtp_layer:
@@ -109,6 +121,9 @@ class TransformerLayer(McoreTransformerLayer):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
+        # mcore main's _run_input_layernorm / _run_pre_*_layernorm read these residual flags;
+        # mirror upstream so the forked __init__ stays compatible. All are no-ops on mcore dev.
+        self._input_layernorm_returns_residual = getattr(self.input_layernorm, 'returns_residual', False)
 
         attention_optional_kwargs = {}
         if config.context_parallel_size > 1 and config.cp_comm_type is not None:
@@ -139,6 +154,8 @@ class TransformerLayer(McoreTransformerLayer):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
+        self._pre_cross_attn_layernorm_returns_residual = getattr(self.pre_cross_attn_layernorm, 'returns_residual',
+                                                                  False)
 
         # [Module 5: CrossAttention]
         self.cross_attention = build_module(
@@ -157,12 +174,20 @@ class TransformerLayer(McoreTransformerLayer):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
+        self._pre_mlp_layernorm_returns_residual = getattr(self.pre_mlp_layernorm, 'returns_residual', False)
 
         # [Module 8: MLP block]
         self.mlp = self._build_mlp(submodules.mlp)
         # [Module 9: BiasDropoutFusion]
         self.mlp_bda = build_module(submodules.mlp_bda)
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
+
+        # mcore 0.20's forward reads these; the forked __init__ replaces upstream's, so it must set them
+        # too. 0.18/0.19 never read them, so no version guard is needed.
+        self.mhc_checkpoint_input_layernorm = not isinstance(self.input_layernorm, IdentityOp)
+        self.mhc_checkpoint_pre_mlp_layernorm = not isinstance(self.pre_mlp_layernorm, IdentityOp)
+        self._padding_mask_shape_seen = None
+        self._cuda_graph_padding_mask_shape = None
 
         self.recompute_input_layernorm = False
         self.recompute_pre_mlp_layernorm = False
@@ -182,9 +207,8 @@ class TransformerLayer(McoreTransformerLayer):
                         return True
                     if (self.config.moe_shared_expert_intermediate_size is not None
                             and self.config.moe_shared_expert_overlap):
-                        # If shared expert overlap is used, we cannot make the pre-mlp layernorm
-                        # recomputation, because the shared expert takes the layernorm output as
-                        # input, and it is outside of the CUDA graph scope.
+                        # With shared-expert overlap the pre-mlp layernorm cannot be recomputed:
+                        # the shared expert consumes its output outside the CUDA graph scope.
                         logger.warning(
                             'pre_mlp_layernorm recompute is not supported with moe router '
                             'cudagraph + shared expert overlap. Disabling pre_mlp_layernorm '
@@ -192,11 +216,8 @@ class TransformerLayer(McoreTransformerLayer):
                         return False
                     if CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope and (
                             self.config.moe_token_dispatcher_type == 'alltoall' or self.config.moe_latent_size):
-                        # Only when capturing the preprocess part and using alltoall token
-                        # dispatcher or latent MoE can we make the pre-mlp layernorm recomputation.
-                        # Because in other cases the layernorm output returns directly as one of the
-                        # outputs of the cudagraph, which will be allocated a static buffer, thus
-                        # not able to be released.
+                        # Pre-mlp layernorm recompute only with preprocess capture + alltoall/latent
+                        # MoE; otherwise the output gets a static cudagraph buffer, not releasable.
                         return True
                     logger.warning(
                         'pre_mlp_layernorm recompute is only supported with moe router + '
@@ -231,13 +252,10 @@ class TransformerLayer(McoreTransformerLayer):
                     self.config.fine_grained_activation_offloading and 'mlp_norm' in self.config.offload_modules
                     and not isinstance(self.pre_mlp_layernorm, IdentityOp))
 
-        # @jcasper how should we handle nvfuser?
-        # Set bias+dropout+add fusion grad_enable execution handler.
-        # TORCH_MAJOR = int(torch.__version__.split('.')[0])
-        # TORCH_MINOR = int(torch.__version__.split('.')[1])
-        # use_nvfuser = TORCH_MAJOR > 1 or (TORCH_MAJOR == 1 and TORCH_MINOR >= 10)
-        # self.bias_dropout_add_exec_handler = nullcontext if use_nvfuser else torch.enable_grad
         self.bias_dropout_add_exec_handler = torch.enable_grad
+        # mcore main's _apply_mlp_bda_step consults this to honor legacy _forward_post_mlp
+        # overrides; mcore-bridge defines none, so None is correct. No-op on mcore dev.
+        self._legacy_forward_post_mlp = None
 
     @contextmanager
     def _patch_apply_rotary_pos_emb(self):
@@ -291,9 +309,8 @@ class TransformerLayer(McoreTransformerLayer):
                 sin_ = -sin_
 
             t = (t * cos_) + (rope_utils._rotate_half(t, rotary_interleaved) * sin_)
-            # Fallback to original permutation
-            # DSv4 applies rope on V and O, so we need to uninterleave the tensor.
-            # The existing MLA code is safe because the dot product is permutation-invariant.
+            # Fallback permutation: DSv4 applies rope on V and O, so uninterleave; the MLA
+            # dot product is permutation-invariant, so existing MLA code is safe.
             if mla_rotary_interleaved and mla_output_remove_interleaving:
                 x1, x2 = torch.chunk(t, 2, dim=-1)
                 t = torch.stack((x1, x2), dim=-1).flatten(start_dim=-2)
@@ -322,10 +339,8 @@ class TransformerLayer(McoreTransformerLayer):
             from mcore_bridge.model.gpts.glm4 import Glm4MLP
             from mcore_bridge.model.mm_gpts.gemma4 import Gemma4MLP, Gemma4MoELayer
 
-            # MLP expects tp_group but MoELayer expects pg_collection to be passed in.
-            # We can change MLP to accept pg_collection but it makes the logic implicit
-            # The conditional below is to make the logic explicit
-            # if smlp_spec is not a ModuleSpec,we dont have to handle passing additional kwargs
+            # MLP expects tp_group but MoELayer expects pg_collection; branch explicitly
+            # (a non-ModuleSpec smlp_spec needs no extra kwargs).
             if isinstance(mlp_spec, ModuleSpec):
                 if mlp_spec.module in (MoELayer, Gemma4MoELayer, TEGroupedMLP, SequentialMLP):
                     additional_mlp_kwargs['pg_collection'] = pg_collection
@@ -355,7 +370,7 @@ class TransformerLayer(McoreTransformerLayer):
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
         """
-        # Compatible with megatron-core 0.15
+        # The padding-free MLP gather path needs the same mask attention consumes.
         padding_mask = kwargs.pop('padding_mask', None)
         mlp_kwargs = {}
         if padding_mask is not None:
@@ -372,9 +387,9 @@ class TransformerLayer(McoreTransformerLayer):
             if enable_sp:
                 hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
             mlp_kwargs.pop('padding_mask', None)
+            # The dense attention_mask is already CP-local (the pipeline cut both axes with the
+            # hidden states' zigzag); splitting it again would double-split.
             mask = ((~kwargs['attention_mask']).sum(dim=(1, 2)) > 0).t()
-            if self.config.context_parallel_size > 1:
-                mask = split_cp_inputs(mask, None, 0)
             hidden_states = hidden_states[mask][:, None]
             if enable_sp:
                 tp_size = self.config.tensor_model_parallel_size
@@ -396,3 +411,29 @@ class TransformerLayer(McoreTransformerLayer):
             if enable_sp:
                 output = scatter_to_sequence_parallel_region(output)
         return output, context
+
+    def _mlp_post_step(self, mlp_output_with_bias, residual, mlp_raw_output=None):
+        """Upstream's post-MLP step: recompute discard, bda, mlp-norm offload commit, viewless wrap.
+
+        Lives here so that subclasses forking ``_forward_mlp`` (gemma4) cannot drop it. mcore 0.18 has no
+        ``mlp_norm_manager`` and commits through the static interface instead.
+        """
+        if mlp_raw_output is None:
+            mlp_raw_output = mlp_output_with_bias[0]
+        if self.recompute_pre_mlp_layernorm:
+            self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(mlp_raw_output)
+
+        # A fork never sets the fc2 residual, so the bda always runs (upstream skips it only for fused tp inference).
+        hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(mlp_output_with_bias, residual,
+                                                                                     self.hidden_dropout)
+
+        manager = getattr(self, 'mlp_norm_manager', None)
+        if manager is not None:
+            hidden_states = manager.group_offload(hidden_states, forced_released_tensors=[residual])
+            self.mlp_norm_manager = None
+        elif self.offload_mlp_norm:
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import \
+                FineGrainedActivationOffloadingInterface
+            hidden_states = FineGrainedActivationOffloadingInterface.group_commit(
+                hidden_states, name='mlp_norm', forced_released_tensors=[residual])
+        return make_viewless_tensor(inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True)

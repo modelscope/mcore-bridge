@@ -1,14 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""MTP (multi-token prediction) tests for Qwen3.8-Flash-Next (mcore type `qwen4_exp`).
-
-The MTP head is the `residual_linear_shared` fusion: separate fc_embedding/fc_hidden (e_proj/h_proj),
-a joint multi-stream pre_fc_norm_hidden, and a hyper_connection_mixer contraction -- built on the
-gated-HC backbone but NOT Megatron's enable_hyper_connections mHC. Fixtures are tiny synthetic
-configs (last backbone layer is full-attention so the MTP inner block, which is always
-full-attention, matches). The QSA indexer's hard top-k selection is non-differentiable in the
-sbhd/bool-mask path, so its params legitimately carry no gradient there -- exactly as the backbone's
-full-attention indexer does -- and are excluded from the grad-flow assertion.
-"""
+"""The QSA indexer's hard top-k is non-differentiable in the sbhd/bool-mask path, so its params
+legitimately carry no gradient and are excluded from grad-flow assertions."""
 import os
 import pytest
 import torch
@@ -225,7 +217,7 @@ def test_qwen4exp_mtp_builds_residual_linear_shared_head():
         # joint multi-stream norm: hc_count * hidden_size
         assert ml.hnorm.weight.shape[0] == config.hc_count * config.hidden_size
         assert type(ml.hyper_connection_mixer).__name__ == 'Qwen4ExpTextGatedResidual'
-        inner = ml.transformer_layer
+        inner = ml.mtp_model_layer
         assert type(inner).__name__ == 'Qwen4ExpMTPInnerLayer'
         assert getattr(inner.self_attention, 'indexer', None) is not None  # full-attention + QSA
         assert inner.ple is None  # no PLE in the MTP block
@@ -287,7 +279,7 @@ def test_qwen4exp_mtp_forward_backward_flows_grads_to_head():
 
 
 def test_mtp_inner_layer_kwargs_are_model_opt_in():
-    from mcore_bridge.model.modules.mtp_layer import MultiTokenPredictionLayer
+    from mcore_bridge.model.mtp import MultiTokenPredictionLayer
     layer = object.__new__(MultiTokenPredictionLayer)
     assert layer._get_inner_layer_kwargs(None, None) == {}
 
@@ -299,7 +291,7 @@ def test_qwen4exp_shared_mtp_recompute_restores_each_depth_ids(monkeypatch):
     with _parallel_context():
         model, config = _build(mtp=2, recompute=True, shared=True)
         lm = _lm(model).train()
-        assert config.mtp_num_layers == 1 and config.mtp_unroll_steps == 2
+        assert config.mtp_num_layers == 2 and config.mtp_unroll_steps == 2
         assert len(lm.mtp.layers) == 1
 
         calls = []
@@ -307,7 +299,10 @@ def test_qwen4exp_shared_mtp_recompute_restores_each_depth_ids(monkeypatch):
         original = layer._proj_and_transformer_layer
 
         def record_ids(*args, **kwargs):
-            calls.append((kwargs['input_ids'].detach().clone(), kwargs['position_ids'].detach().clone()))
+            # MultiTokenPredictionLayer routes model-specific per-depth inputs through the staged
+            # extras channel, so read them from _pending_extras at the inner-layer entry.
+            extras = layer._pending_extras or {}
+            calls.append((extras['input_ids'].detach().clone(), extras['position_ids'].detach().clone()))
             return original(*args, **kwargs)
 
         layer._proj_and_transformer_layer = record_ids

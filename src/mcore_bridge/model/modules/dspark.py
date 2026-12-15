@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Tensor-parallel building blocks for DeepSeek-V4.1 DSpark."""
 import copy
 import torch
 import torch.nn.functional as F

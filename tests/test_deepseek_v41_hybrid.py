@@ -1,13 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Unit tests for the DeepSeek-V4.1 GPT-space -> HybridStack config derivation (B1a).
-
-Pure logic, no GPU / distributed init required.
-"""
 import pytest  # noqa: E402
 
-from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41HyperConnectionHybridLayer  # noqa: E402
-from mcore_bridge.model.gpts.deepseek_v41 import (HybridLayerConfig, HyperConnectionHybridLayer,
-                                                  derive_hybrid_layer_config)
+from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41HyperConnectionHybridLayer  # noqa: E402
+from mcore_bridge.model.mm_gpts.deepseek_v41 import (HybridLayerConfig, HyperConnectionHybridLayer,
+                                                     derive_hybrid_layer_config)
 
 
 def test_tiny_all_moe_zero_ratio():
@@ -23,10 +19,8 @@ def test_tiny_all_moe_zero_ratio():
 
 
 def test_matches_csa2_pipeline_reference_layout():
-    # The upstream test_csa2_pipeline._config bakes the *hybrid* ratios directly as
-    # [0,0,2,0,2,0,1,0,1,0,1,0] (even slots = real per-attention ratio). Deriving from the
-    # GPT-space 6-layer config must reproduce that exact 2x layout, and re-map the source
-    # layers from GPT index j to hybrid attention index 2*j.
+    # Deriving from the GPT-space 6-layer config must reproduce the upstream hybrid ratio layout
+    # [0,0,2,0,2,0,1,0,1,0,1,0] and re-map source layers from GPT index j to hybrid index 2*j.
     r = derive_hybrid_layer_config(
         6,
         [0, 2, 2, 1, 1, 1],
@@ -72,7 +66,7 @@ def test_loader_build_hybrid_config_does_not_mutate_original():
     # The loader derives its own config copy so the caller's config is never mutated.
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Loader
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Loader
 
     loader = object.__new__(DeepseekV41Loader)
     loader.config = SimpleNamespace(
@@ -106,7 +100,7 @@ def test_loader_build_hybrid_config_does_not_mutate_original():
 def _make_bridge(engram_layer_ids, enable_hyper_connections):
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Bridge
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Bridge
 
     bridge = object.__new__(DeepseekV41Bridge)
     bridge.config = SimpleNamespace(
@@ -115,9 +109,8 @@ def _make_bridge(engram_layer_ids, enable_hyper_connections):
 
 
 def test_hybrid_layer_state_fans_out_attn_and_mlp():
-    # A single HF layer i must fan out to hybrid layer 2*i (attention half) and 2*i+1 (MLP half),
-    # each unwrapping ``inner_layer`` and routing the wrapper's single hyper-connection to the
-    # matching hc channel. Engram fires only on the attention half of an engram layer.
+    # HF layer i fans out to hybrid layers 2*i (attention) and 2*i+1 (MLP), each unwrapping
+    # ``inner_layer``; engram fires only on the attention half of an engram layer.
     from types import SimpleNamespace
 
     bridge = _make_bridge(engram_layer_ids=[1], enable_hyper_connections=True)
@@ -176,7 +169,7 @@ def test_engram_placement_and_hf_layer_id_round_trip():
     # engram_num_embeddings validation (keyed by 0-based HF ids) still resolves.
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Bridge, DeepseekV41Loader
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Bridge, DeepseekV41Loader
 
     loader = object.__new__(DeepseekV41Loader)
     assert loader._engram_placement_layer_ids([1, 3]) == (3, 7)
@@ -189,14 +182,11 @@ def test_engram_placement_and_hf_layer_id_round_trip():
 
 
 def test_num_hybrid_layers_normalizes_both_layer_spaces():
-    # ``_convert`` sees ``self.config`` in two layer spaces. On load it is the GPT-space config
-    # (num_layers == N, no pattern) whose built decoder holds 2*N layers; on export it is the
-    # doubled hybrid config (num_layers == 2*N, pattern populated). Both must yield 2*N so the
-    # loop matches the decoder's real layer count -- a regression guard for the export bug where
-    # ``2 * num_layers`` on the doubled config over-counted and dereferenced None layers.
+    # Both layer spaces must yield 2*N: the GPT-space config (num_layers == N, no pattern) on
+    # load, and the doubled hybrid config (num_layers == 2*N, pattern set) on export.
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Bridge
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Bridge
 
     load_cfg = SimpleNamespace(num_layers=4, hybrid_layer_pattern=None)
     export_cfg = SimpleNamespace(num_layers=8, hybrid_layer_pattern='DEDEDEDE')
@@ -212,10 +202,8 @@ requires_hybrid = pytest.mark.skipif(
 
 @requires_hybrid
 def test_hc_wrapper_applies_engram_on_nstream_before_delegating():
-    # The V4.1 wrapper subclass overrides ``forward``: for an Engram-carrying inner layer it adds
-    # the n-stream Engram delta to ``hidden_states`` BEFORE delegating to the base wrapper forward
-    # (aggregation + fast-path attention), so the delta lands on the pre-aggregation streams.
-    # A plain inner layer delegates unchanged with no Engram add.
+    # For an Engram-carrying inner layer the n-stream delta is added to ``hidden_states`` BEFORE
+    # delegating to the base wrapper forward; a plain inner layer delegates unchanged.
     import torch
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -262,7 +250,7 @@ def test_rewrap_swaps_class_only_on_engram_wrappers():
     # subclass; every other wrapper keeps the base class (and its fast path).
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Loader
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Loader
 
     engram_wrapper = object.__new__(HyperConnectionHybridLayer)
     engram_wrapper.inner_layer = SimpleNamespace(engram=object())
@@ -283,7 +271,7 @@ def test_rewrap_noop_without_hyper_connections():
     # No wrapping happens at all when hyper-connections are off, so nothing to retrofit.
     from types import SimpleNamespace
 
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Loader
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Loader
 
     engram_wrapper = object.__new__(HyperConnectionHybridLayer)
     engram_wrapper.inner_layer = SimpleNamespace(engram=object())
@@ -296,7 +284,7 @@ def test_rewrap_noop_without_hyper_connections():
     assert type(engram_wrapper) is HyperConnectionHybridLayer
 
 
-from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41HybridStackModel  # noqa: E402
+from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41HybridStackModel  # noqa: E402
 
 
 def _seg_config(pattern, **overrides):
@@ -379,15 +367,14 @@ def test_resolve_hybrid_layer_pattern_segments_then_defers_to_base():
         _seg_config('DEDEDEDE', pipeline_model_parallel_size=1)) == 'DEDEDEDE'
 
 
-from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41Bridge, DeepseekV41Loader  # noqa: E402
+from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41Bridge, DeepseekV41Loader  # noqa: E402
 
 # --- DSpark (``mtp.*``) draft stack -------------------------------------------------------------
 
 
 def _dspark_bridge(dspark_num_layers=1):
-    # object.__new__ so no distributed init; only the DSpark dispatch fields are needed. Record
-    # calls into the shared ``_convert_dspark_stack`` so we assert dispatch + stage guards without
-    # building a real stack (that is the GPU acceptance step).
+    # object.__new__ avoids distributed init; record calls into the shared ``_convert_dspark_stack``
+    # to assert dispatch and stage guards without building a real stack.
     from types import SimpleNamespace
 
     bridge = object.__new__(DeepseekV41Bridge)
@@ -448,9 +435,8 @@ def test_hybrid_convert_additional_layers_load_skips_non_last_stage():
 
 
 def test_hybrid_convert_additional_layers_export_uses_proxy_on_non_last_stage():
-    # On export a non-last PP stage has no draft stack, but it must still issue the same collective
-    # sequence as the final stage, so an empty structural proxy with the configured layer count
-    # stands in (skipping quietly would desynchronize the pp group).
+    # A non-last export stage must issue the same collectives as the final stage, so an empty
+    # structural proxy stands in; skipping quietly would desynchronize the pp group.
     from types import SimpleNamespace
 
     bridge, calls = _dspark_bridge()
@@ -478,8 +464,8 @@ def test_hybrid_convert_additional_layers_raises_on_last_stage_without_stack():
 def test_multimodal_wrapper_hosts_hybrid_backbone():
     # The wrapper is the stock multimodal model with the language-model class swapped for the
     # PP-capable hybrid backbone; everything else (vision tower, image-embed injection) is inherited.
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41HybridStackModel, DeepseekV41MultimodalModel
     from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41HybridStackModel, DeepseekV41MultimodalModel
     assert issubclass(DeepseekV41MultimodalModel, MultimodalGPTModel)
     assert DeepseekV41MultimodalModel.language_model_cls is DeepseekV41HybridStackModel
 
@@ -491,7 +477,7 @@ def test_hybrid_stack_exposes_extra_forward_keys():
 
 
 def test_hybrid_loader_model_cls_is_multimodal_wrapper():
-    from mcore_bridge.model.gpts.deepseek_v41 import DeepseekV41MultimodalModel
+    from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41MultimodalModel
     assert DeepseekV41Loader.model_cls is DeepseekV41MultimodalModel
 
 
@@ -525,9 +511,8 @@ def test_pre_process_delegates_to_base_and_maps_image_markers(monkeypatch):
 
 
 def test_pre_process_runs_vision_block_even_without_visual(monkeypatch):
-    # A non-first PP stage builds ``visual=None``, but the vision block must still run: every rank
-    # has to issue the same pp-group collectives, otherwise the last stage's per-layer ``has_model``
-    # all-reduce reads a stale value and ``_convert`` raises ``StopIteration``.
+    # The vision block must run even with ``visual=None``: every rank has to issue the same
+    # pp-group collectives or the last stage's ``has_model`` all-reduce desynchronizes.
     from types import SimpleNamespace
 
     bridge, called, markers = _pre_process_bridge(monkeypatch)
@@ -562,12 +547,9 @@ def test_hybrid_set_word_embeddings_resolves_via_lm():
 
 @requires_hybrid
 def test_hybrid_forward_unpacks_extra_block_kwargs(monkeypatch):
-    # ``MultimodalGPTModel.forward`` funnels the decoder's extra kwargs through ``extra_block_kwargs``
-    # (the GPTModel calling convention), but upstream ``HybridModel.forward`` has no such parameter --
-    # it threads ``input_ids`` itself. The hybrid stack must unpack that container before delegating,
-    # strip visual keys, and forward anything else, otherwise a text-only wrapper run raises
-    # ``HybridModel.forward() got an unexpected keyword argument 'extra_block_kwargs'``.
-    from mcore_bridge.model.gpts import deepseek_v41 as hyb
+    # Upstream ``HybridModel.forward`` has no ``extra_block_kwargs`` parameter, so the stack must
+    # unpack that container, strip visual keys, and forward the rest before delegating.
+    from mcore_bridge.model.mm_gpts import deepseek_v41 as hyb
 
     received = {}
     monkeypatch.setattr(hyb.HybridModel, 'forward', lambda self, *a, **k: received.update(args=a, kwargs=k) or 'OUT')
@@ -587,10 +569,9 @@ def test_hybrid_forward_unpacks_extra_block_kwargs(monkeypatch):
 
 @requires_hybrid
 def test_hybrid_forward_rejects_pixel_values_from_extra_block_kwargs(monkeypatch):
-    # Defense in depth: a multimodal batch that smuggles ``pixel_values`` via ``extra_block_kwargs``
-    # must still hit the text-only guard (the wrapper injects image embeds and clears them, so the
-    # backbone never legitimately sees pixels).
-    from mcore_bridge.model.gpts import deepseek_v41 as hyb
+    # A multimodal batch smuggling ``pixel_values`` via ``extra_block_kwargs`` must still hit the
+    # text-only guard; the backbone never legitimately sees pixels.
+    from mcore_bridge.model.mm_gpts import deepseek_v41 as hyb
 
     monkeypatch.setattr(hyb.HybridModel, 'forward', lambda self, *a, **k: 'OUT')
     stack = object.__new__(DeepseekV41HybridStackModel)

@@ -5,11 +5,11 @@ import re
 import torch.nn.functional as F
 from dataclasses import dataclass
 from megatron.core import mpu
+from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from transformers import PretrainedConfig
 from transformers.utils import is_torch_npu_available
-from transformers.utils.versions import require_version
 from typing import List, Literal, Optional, Union
 
 from mcore_bridge.utils import get_logger, json_parse_to_dict
@@ -233,6 +233,11 @@ class ModelConfig(TransformerConfig):
     # nemotron_h (hybrid mamba2 + attention + moe)
     hybrid_layer_pattern: Optional[str] = None
 
+    # mimo_v2 (hybrid full/SWA attention, asymmetric QK/V head dims, per-layer KV heads)
+    attention_value_scale: Optional[float] = None
+    swa_rope_theta: Optional[float] = None
+    swa_num_key_value_heads: Optional[int] = None
+
     # dsa
     experimental_attention_variant: Optional[Literal['gated_delta_net', 'dsa', 'dsv4_hybrid']] = None
     dsa_indexer_n_heads: Optional[int] = None
@@ -250,15 +255,19 @@ class ModelConfig(TransformerConfig):
     csa_compress_rotary_base: float = 40000.0
     o_groups: int = 8
     o_lora_rank: int = 1024
+
+    # Canonical names consumed by TransformerConfig.__post_init__ since the main->dev sync (0.20+);
+    # `o_groups` / `o_lora_rank` remain the dev-era aliases and are reconciled against these.
+    output_projection_groups: int = 8
+    output_projection_lora_rank: int = 1024
     enable_hyper_connections: bool = False
     num_residual_streams: int = 4
     mhc_sinkhorn_iterations: int = 20
     mhc_init_gating_factor: float = 0.01
     moe_n_hash_layers: int = 0
 
-    # deepseek-v4.1 engram (HF layer IDs are 0-based)
-    # Declared here as well so the bridge remains importable on the PR #7224 baseline,
-    # where NVIDIA's optional Engram extension is not installed.
+    # deepseek-v4.1 engram (HF layer IDs are 0-based); declared here so the bridge
+    # stays importable without NVIDIA's optional Engram extension.
     engram_enabled: bool = False
     engram_layer_ids: Optional[List[int]] = None
     engram_num_embeddings: Optional[List[int]] = None
@@ -270,9 +279,8 @@ class ModelConfig(TransformerConfig):
     engram_compressed_vocab_size: Optional[int] = None
     engram_tokenizer_map: Optional[str] = None
 
-    # DeepSeek-V4.1 DSpark. This is intentionally separate from mtp_num_layers:
-    # DSpark drafts a block in parallel and adds Markov/confidence heads, whereas
-    # Megatron MTP predicts successive tokens autoregressively.
+    # DeepSeek-V4.1 DSpark, intentionally separate from mtp_num_layers: it drafts a block in
+    # parallel with Markov/confidence heads, unlike Megatron's autoregressive MTP.
     dspark_num_layers: Optional[int] = None
     dspark_block_size: int = 0
     dspark_noise_token_id: Optional[int] = None
@@ -283,7 +291,16 @@ class ModelConfig(TransformerConfig):
 
     # mtp
     mtp_decoder_input_detach: bool = False
+    # Allow a full-finetune checkpoint that carries no MTP weights to random-init them.
+    # Off by default: a missing MTP key set is usually a wrong path/name, not intent.
+    mtp_allow_random_init: bool = False
     mtp_shared_weights: bool = False
+    #: Keep MTP layers out of the optimizer (still built/loaded/exported); otherwise the DDP
+    #: buffer zero-fills missing grads and weight decay silently decays the MTP weights.
+    mtp_freeze: bool = False
+    #: Whether the MTP loss should train: the branch runs when a forward passes labels/mtp_labels,
+    #: and RL passes labels=None, so the intent must be declared explicitly.
+    enable_mtp_training: bool = False
 
     # visual
     language_model_only: bool = False
@@ -308,53 +325,12 @@ class ModelConfig(TransformerConfig):
     num_labels: Optional[int] = None
     mlp_padding_free: bool = False
 
-    _mindspeed_defaults_cache = None
-
-    def _augment_mindspeed_defaults(self):
-        if not is_torch_npu_available():
-            return
-
-        if ModelConfig._mindspeed_defaults_cache is None:
-            defaults = {}
-            try:
-                import mindspeed.features_manager as mfm
-                from argparse import ArgumentParser
-                from mindspeed.arguments import process_args
-
-                original_features = list(mfm.FEATURES_LIST)
-                full_features = mfm.create_features_list()
-                mfm.FEATURES_LIST.clear()
-                mfm.FEATURES_LIST.extend(full_features)
-                try:
-                    parser = ArgumentParser()
-                    process_args(parser)
-                    # Parse args from sys.argv
-                    args, _ = parser.parse_known_args([])
-                    defaults = vars(args)
-                finally:
-                    mfm.FEATURES_LIST.clear()
-                    mfm.FEATURES_LIST.extend(original_features)
-            except Exception as e:
-                logger.warning(f'Failed to get MindSpeed defaults, which may cause issues on NPU: {e}')
-                defaults = {}
-            ModelConfig._mindspeed_defaults_cache = defaults
-
-        for name, value in ModelConfig._mindspeed_defaults_cache.items():
-            if not hasattr(self, name):
-                setattr(self, name, value)
-            elif hasattr(self, name) and getattr(self, name) is None and value is not None:
-                setattr(self, name, value)
-
     def __post_init__(self):
         from mcore_bridge.model import get_mcore_model_type, get_model_meta
-        self._augment_mindspeed_defaults()
         self._format_config()
         if self.hf_model_type == 'glm5_next':
             from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
             require_glm5_hybrid()
-        if self.experimental_attention_variant is not None:
-            require_version('megatron-core>=0.16.0.dev',
-                            'experimental attention variant requires megatron-core>=0.16.0')
         if isinstance(self.moe_router_dtype, str) and self.moe_router_dtype.lower() == 'none':
             self.moe_router_dtype = None
         if self.moe_shared_expert_intermediate_size == 0:
@@ -381,11 +357,6 @@ class ModelConfig(TransformerConfig):
             self.activation_func = F.silu
             self.gated_linear_unit = True
         if self.quick_geglu:
-            # megatron-core>=0.14.0
-            try:
-                from megatron.core.fusions.fused_bias_geglu import quick_gelu
-            except ImportError:
-                from megatron.core.activations import quick_gelu
             assert not self.swiglu
             self.gated_linear_unit = True
             self.activation_func = quick_gelu
@@ -395,16 +366,25 @@ class ModelConfig(TransformerConfig):
             self.apply_query_key_layer_scaling = self.fp16
         if self.apply_query_key_layer_scaling:
             os.environ['NVTE_APPLY_QK_LAYER_SCALING'] = '1'
+        # mtp_num_layers is the logical depth; mtp_shared_weights maps to mtp_use_repeated_layer.
+        # Never collapse mtp_num_layers to 1: the upstream loop and forward chunking read it.
+        if isinstance(self.mtp_num_layers, str):
+            raise TypeError('mtp_num_layers must be an int or None; '
+                            'use resolve_mtp_config() to resolve "auto".')
         if self.mtp_shared_weights:
-            assert self.mtp_num_layers is not None
-            self.mtp_unroll_steps = self.mtp_num_layers
-            self.mtp_num_layers = 1
-        else:
-            self.mtp_unroll_steps = self.mtp_num_layers
-        # ``num_nextn_predict_layers`` counts the draft layers for both DeepSeek's standard MTP and
-        # V4.1's DSpark, so it alone cannot tell them apart: on a plain V3/V4 checkpoint it means MTP
-        # and there is no DSpark at all. ``dspark_block_size`` is what actually marks a DSpark
-        # checkpoint (V4.1-Flash and the V4 Vision experiment carry it; plain V4-Flash does not).
+            assert self.mtp_num_layers is not None and self.mtp_num_layers > 0
+            self.mtp_use_repeated_layer = True
+        self.mtp_unroll_steps = self.mtp_num_layers
+        if self.mtp_num_layers is None:
+            # Reject rather than ignore: silently dropping these knobs leaves a run with no MTP
+            # loss or export while the command line says otherwise.
+            assert not self.mtp_freeze, 'mtp_freeze requires mtp_num_layers'
+            assert not self.enable_mtp_training, 'enable_mtp_training requires mtp_num_layers'
+        assert not (self.mtp_freeze and self.enable_mtp_training), \
+            'mtp_freeze and enable_mtp_training are contradictory: the first drops the MTP gradient, ' \
+            'the second asks for it. Pick one.'
+        # num_nextn_predict_layers covers both standard MTP and DSpark; dspark_block_size
+        # is what actually marks a DSpark checkpoint.
         if not self.dspark_block_size:
             self.dspark_num_layers = None
         if self.dspark_block_size:
@@ -428,9 +408,8 @@ class ModelConfig(TransformerConfig):
                 raise ValueError('DSpark target layer IDs must refer to decoder layers.')
             if self.dspark_noise_token_id < 0 or self.dspark_noise_token_id >= self.padded_vocab_size:
                 raise ValueError('DSpark noise token ID must be inside the padded vocabulary.')
-            # The draft stack's own expert counts are optional -- a checkpoint that omits them (as the
-            # V4 Vision experiment does) means its draft layers reuse the backbone's MoE shape, which
-            # is where the builder falls back to.
+            # The draft stack's expert counts are optional; when omitted its draft layers
+            # reuse the backbone's MoE shape.
             if self.dspark_num_experts is not None and self.dspark_router_topk is not None:
                 if self.dspark_num_experts <= 0 or not 0 < self.dspark_router_topk <= self.dspark_num_experts:
                     raise ValueError('DSpark router top-k must be positive and no larger than its expert count.')
@@ -439,13 +418,13 @@ class ModelConfig(TransformerConfig):
         if self.multi_latent_attention:
             if self.attention_latent_norm_epsilon is None:
                 self.attention_latent_norm_epsilon = self.layernorm_epsilon
-            # multi_latent_attention always uses interleave, which corresponds to is_neox_style=False.
-            # deepseek-v32: interleave + non-interleave (indexer)
-            # glm-5: interleave + interleave (indexer)
+            # multi_latent_attention uses interleave (is_neox_style=False).
+            # deepseek-v32 indexer: non-interleave; glm-5 indexer: interleave.
             self.rotary_interleaved = False
         super().__post_init__()
 
         self._check_npu()
+        self._check_fp4()
         if self.mcore_model_type is None:
             self.mcore_model_type = get_mcore_model_type(self.hf_model_type)
         self.model_meta = get_model_meta(self.mcore_model_type)
@@ -475,6 +454,30 @@ class ModelConfig(TransformerConfig):
                     0 if ((i + 1) % self.linear_attention_freq == 0) else 1 for i in range(self.num_layers)
                 ]
 
+    def _check_fp4(self):
+        """Surface FP4 environment preconditions megatron checks late or not at all.
+
+        The TE version is otherwise only checked on the first microbatch; NVFP4 GEMMs need
+        Blackwell (compute capability 10.0+), warned here rather than raised since TE owns
+        kernel support.
+        """
+        if not self.fp4:
+            return
+        from megatron.core.utils import is_te_min_version
+
+        # Same predicate megatron itself uses in fp4_utils, so the two cannot disagree about which
+        # TE versions carry NVFP4BlockScaling.
+        assert is_te_min_version('2.7.0.dev0'), (
+            'fp4 training requires transformer-engine >= 2.7.0.dev0 for the NVFP4BlockScaling recipe.')
+        import torch
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() < (10, 0):
+            name = torch.cuda.get_device_name()
+            logger.warning(f'{">" * 20} WARNING {"<" * 20}\n'
+                           f'fp4={self.fp4!r} was requested, but {name} reports compute capability '
+                           f'{".".join(map(str, torch.cuda.get_device_capability()))}. NVFP4 GEMMs require '
+                           'Blackwell (10.0+); on an older architecture this run is expected to fail inside '
+                           'Transformer Engine.')
+
     def _check_npu(self):
         MAX_NPU_EXPERTS_PER_EP = 128
         num_experts = self.num_moe_experts
@@ -483,7 +486,7 @@ class ModelConfig(TransformerConfig):
             required_ep = (num_experts + MAX_NPU_EXPERTS_PER_EP - 1) // MAX_NPU_EXPERTS_PER_EP
             if expert_model_parallel_size < required_ep:
                 logger.warning(f'{">" * 20} WARNING {"<" * 20}\n'
-                               f'MindSpeed on NPU supports up to {MAX_NPU_EXPERTS_PER_EP} experts per EP group. '
+                               f'NPU grouped matmul supports up to {MAX_NPU_EXPERTS_PER_EP} experts per EP group. '
                                f'num_experts={num_experts}, '
                                f'expert_model_parallel_size={expert_model_parallel_size}. '
                                f'Please set expert_model_parallel_size (EP) to {required_ep} '

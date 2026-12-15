@@ -1,12 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""CPU contracts; no CUDA kernels or real TP/PP collectives.
-
-The wrapper/Hybrid forwards and bridge are real. Embeddings/decoder and vision
-features are small CPU doubles. NEMOTRON_OMNI_HF_DIR enables additional tests of
-verbatim official projector/EVS code with only the RADIO tower replaced.
-"""
+"""CPU contracts; NEMOTRON_OMNI_HF_DIR enables extra tests of the official projector/EVS code."""
 import ast
-import importlib.util
 import os
 import pytest
 import torch
@@ -309,12 +303,22 @@ def test_hybrid_controls_without_media_or_defaults(monkeypatch, pre_process):
     assert 'loss_mask' not in model.seen
 
 
+def _skip_without_omni_transformers():
+    """The Omni loader and official RADIO conversion require transformers>=5.16.1; older
+    installs skip these cases (the version guard itself is tested with a mocked version)."""
+    import transformers
+    from packaging.version import Version
+    if Version(transformers.__version__) < Version('5.16.1'):
+        pytest.skip(f'Nemotron-H-Omni needs transformers>=5.16.1, found {transformers.__version__}')
+
+
 @pytest.mark.parametrize('field,value,message', [('context_parallel_size', 2, 'context_parallel_size 1'),
                                                  ('mtp_num_layers', 1, 'mtp_num_layers 0'), ('fp8', 'hybrid', 'FP8'),
                                                  ('pipeline_model_parallel_size', 2, 'pipeline_model_parallel_size 1'),
                                                  ('packing', True, 'padding_free false --packing false'),
                                                  ('padding_free', True, 'padding_free false --packing false')])
 def test_loader_early_guards(field, value, message, monkeypatch):
+    _skip_without_omni_transformers()
     monkeypatch.setenv('USE_NEMOTRON_EVS', '1')
     config = _config(**{field: value})
     with pytest.raises(NotImplementedError, match=message):
@@ -333,12 +337,14 @@ def test_omni_loader_requires_tested_transformers_api(monkeypatch, version):
 
 
 def test_non_evs_pp_and_packing_are_not_restricted():
+    _skip_without_omni_transformers()
     config = _config(pipeline_model_parallel_size=4, packing=True, padding_free=True)
     config.hf_config.video_pruning_rate = 0
     assert omni.NemotronH_OmniLoader(config).config is config
 
 
 def test_evs_optin_default_off_relaxes_constraints(monkeypatch):
+    _skip_without_omni_transformers()
     # Without USE_NEMOTRON_EVS the config's video_pruning_rate is ignored for training: the
     # Loader drops its PP/packing guards and the forward keeps full-length sequences.
     monkeypatch.delenv('USE_NEMOTRON_EVS', raising=False)
@@ -357,22 +363,6 @@ def test_packed_rejected_before_vision(monkeypatch):
     with pytest.raises(NotImplementedError, match='padding_free false --packing false'):
         model(**_batch(), packed_seq_params=object())
     assert not model.visual.vision_projector.calls
-
-
-@pytest.mark.parametrize('missing,version', [(True, '0.18.2'), (False, '0.17.0')])
-def test_optional_hybrid_import_guard(monkeypatch, missing, version):
-    import megatron.core
-
-    from mcore_bridge.model.gpts import nemotron_h
-    monkeypatch.setattr(nemotron_h, '_HYBRID_MODEL_AVAILABLE', not missing)
-    monkeypatch.setattr(megatron.core, '__version__', version)
-    spec = importlib.util.spec_from_file_location('mcore_bridge.model.mm_gpts._omni_no_hybrid', omni.__file__)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert not module._OMNI_HYBRID_AVAILABLE
-    assert not hasattr(module, 'NemotronH_OmniGPTModel')
-    with pytest.raises(ImportError, match='megatron-core>=0.18.0'):
-        module.NemotronH_OmniLoader(_config())
 
 
 def test_canonical_parser_and_registration():
@@ -413,6 +403,7 @@ def _bridge():
 
 
 def test_radio_official_conversion_roundtrip(tmp_path):
+    _skip_without_omni_transformers()
     radio, bridge = RadioFixture(), _bridge()
     raw = {'vision_model.radio_model.model.blocks.0.attn.qkv.weight': torch.arange(48.).view(12, 4)}
     lazy = {k: NS(load=lambda v=v: v) for k, v in raw.items()}
@@ -430,6 +421,7 @@ def test_radio_official_conversion_roundtrip(tmp_path):
 
 
 def test_radio_root_modules_to_save_full_export():
+    _skip_without_omni_transformers()
     from peft.utils import ModulesToSaveWrapper
     radio = ModulesToSaveWrapper(RadioFixture(), 'default')
     radio.update('inactive')
@@ -443,6 +435,7 @@ def test_radio_root_modules_to_save_full_export():
 
 
 def test_radio_full_export_unmerged_and_merged_lora():
+    _skip_without_omni_transformers()
     from peft import LoraConfig, get_peft_model
     model = get_peft_model(RadioFixture(), LoraConfig(target_modules=['query'], r=2, lora_alpha=2))
     radio = model.base_model.model

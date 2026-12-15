@@ -3,6 +3,7 @@ import copy
 import math
 import torch
 from contextlib import contextmanager
+from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import (SplitAlongDim, TEColumnParallelLinear, TENorm,
                                                          TERowParallelLinear)
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
@@ -20,15 +21,15 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import build_module
-from megatron.core.utils import make_viewless_tensor, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 from torch import Tensor, nn
 from transformers import AutoModel, PretrainedConfig
-from transformers.utils.versions import require_version
 from typing import Optional, Tuple
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import get_logger
+from mcore_bridge.config.parser import get_gemma4_attention_dims, get_gemma4_rope_head_dim_key
+from mcore_bridge.utils import get_env_args, get_logger
 
 from ..constant import ModelType
 from ..gpt_model import GPTModel
@@ -64,6 +65,9 @@ class Gemma4Vit(HuggingFaceVit):
     }
     _vision_tower = ['vision_tower', 'audio_tower']
     _aligner = ['embed_vision', 'embed_audio']
+    media_input_keys = ('pixel_values', 'pixel_values_videos', 'input_features', 'input_features_mask')
+    # get_inputs_embeds scales the word embeddings by embed_scale and returns llm_input_ids.
+    text_only_embedding_is_identity = False
 
     def prepare_model(self, hf_config: PretrainedConfig):
         from transformers.models.gemma4.modeling_gemma4 import Gemma4Model, Gemma4MultimodalEmbedder
@@ -136,6 +140,36 @@ class Gemma4Vit(HuggingFaceVit):
         return res
 
 
+def get_ffpa_softmax_scale(config, head_dim: int) -> float:
+    # Same scale as TE: Gemma 4 uses 1.0 (q/k norms), not the kernel default 1/sqrt(head_dim).
+    softmax_scale = getattr(config, 'softmax_scale', None)
+    return head_dim**-0.5 if softmax_scale is None else float(softmax_scale)
+
+
+def ffpa_varlen_attention(query, key, value, packed_seq_params: PackedSeqParams, softmax_scale: float):
+    # THD: query [t, np, hn], key/value [t, ng, hn]; cu_seqlens keep documents apart.
+    from ffpa_attn import ffpa_attn_varlen_func
+    cu_seqlens_q = packed_seq_params.cu_seqlens_q
+    cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
+    for padded, cu_seqlens in ((packed_seq_params.cu_seqlens_q_padded, cu_seqlens_q),
+                               (packed_seq_params.cu_seqlens_kv_padded, cu_seqlens_kv)):
+        if padded is not None and not torch.equal(padded, cu_seqlens):
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support padded packed sequences '
+                                      '(cu_seqlens_*_padded != cu_seqlens_*).')
+    return ffpa_attn_varlen_func(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        cu_seqlens_q.to(torch.int32),
+        cu_seqlens_kv.to(torch.int32),
+        int(packed_seq_params.max_seqlen_q),
+        int(packed_seq_params.max_seqlen_kv),
+        softmax_scale=softmax_scale,
+        causal=True,
+        enable_gqa=query.shape[1] != key.shape[1],
+    )
+
+
 class Gemma4SelfAttention(SelfAttention):
 
     def __init__(
@@ -153,15 +187,10 @@ class Gemma4SelfAttention(SelfAttention):
         self.layer_type = text_config.layer_types[layer_idx]
         self.is_sliding = self.layer_type == 'sliding_attention'
 
-        # Head dim: global layers may use a different head dim than sliding ones
-        self.head_dim = (
-            text_config.global_head_dim
-            if not self.is_sliding and text_config.global_head_dim else text_config.head_dim)
+        # Head dim / KV heads: global layers may differ from sliding ones
+        self.head_dim, self.num_key_value_heads = get_gemma4_attention_dims(text_config, self.layer_type)
 
         self.use_alternative_attention = (text_config.attention_k_eq_v and not self.is_sliding)
-        self.num_key_value_heads = (
-            text_config.num_global_key_value_heads
-            if self.use_alternative_attention else text_config.num_key_value_heads)
         # Shared KV across the trailing layers
         self.num_kv_shared_layers = getattr(text_config, 'num_kv_shared_layers', 0)
         if self.num_kv_shared_layers:
@@ -209,6 +238,43 @@ class Gemma4SelfAttention(SelfAttention):
         if not self.is_kv_shared_layer:
             self.v_norm = Gemma4RMSNormNoScale(self.head_dim, eps=self.config.layernorm_epsilon)
 
+        # On Hopper, TE uses unfused attention for the head_dim 512 full-attention layers in training.
+        # GEMMA4_FFPA_ATTN=1 runs these layers with ffpa-attn when inputs are packed (THD).
+        self._init_ffpa_attn()
+
+    def _init_ffpa_attn(self):
+        self.use_ffpa_attn = (not self.is_sliding and self.head_dim == 512
+                              and get_env_args('GEMMA4_FFPA_ATTN', bool, False))
+        if not self.use_ffpa_attn:
+            return
+        # `import ffpa_attn` succeeds even when its CuTeDSL backend fails to load; the varlen kernel is then None.
+        try:
+            from ffpa_attn.cute import _ffpa_attn_varlen_cute  # noqa
+        except Exception as e:
+            raise ImportError('GEMMA4_FFPA_ATTN=1 requires ffpa-attn with its CuTeDSL backend: '
+                              '`pip install ffpa-attn`.') from e
+        if torch.cuda.get_device_capability()[0] != 9:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN is only supported on Hopper (SM90).')
+        if self.pg_collection.cp.size() > 1:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support context parallelism.')
+        if self.config.attention_dropout > 0:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support attention dropout.')
+        self.ffpa_softmax_scale = get_ffpa_softmax_scale(self.config, self.head_dim)
+
+    def _forward_ffpa_attention(self, query, key, value, attention_bias, packed_seq_params):
+        mask_type = self.attn_mask_type
+        if mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
+            raise NotImplementedError(f'GEMMA4_FFPA_ATTN supports causal masks only, got {mask_type}.')
+        if attention_bias is not None:
+            raise NotImplementedError('GEMMA4_FFPA_ATTN does not support attention_bias.')
+
+        def custom_forward(query, key, value):
+            return ffpa_varlen_attention(query, key, value, packed_seq_params, self.ffpa_softmax_scale)
+
+        if self.checkpoint_core_attention and self.training:
+            return tensor_parallel.checkpoint(custom_forward, False, query, key, value)
+        return custom_forward(query, key, value)
+
     def _forward_core_attention(
         self,
         query,
@@ -220,7 +286,9 @@ class Gemma4SelfAttention(SelfAttention):
     ):
         nvtx_range_push(suffix='core_attention')
         attn_mask_type = self.attn_mask_type
-        if self.checkpoint_core_attention and self.training:
+        if self.use_ffpa_attn and packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            core_attn_out = self._forward_ffpa_attention(query, key, value, attention_bias, packed_seq_params)
+        elif self.checkpoint_core_attention and self.training:
             core_attn_out = self._checkpointed_attention_forward(
                 query,
                 key,
@@ -241,10 +309,8 @@ class Gemma4SelfAttention(SelfAttention):
                 packed_seq_params=packed_seq_params,
             )
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
+            # reshape to unpacked output shape: (t, np, hn) -> (t, b=1, h=np*hn);
+            # t = sum(sq_i), batch is a dummy dimension in the packed case
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
         nvtx_range_pop(suffix='core_attention')
         return core_attn_out
@@ -395,7 +461,6 @@ class Gemma4MLP(MLP):
 class Gemma4MoELayer(MoELayer):
 
     def __init__(self, config, *args, **kwargs):
-        require_version('megatron-core>=0.16.0.dev', 'Gemma4MoELayer requires megatron-core>=0.16.0')
         super().__init__(config, *args, **kwargs)
         self.pre_feedforward_layernorm_2 = build_module(
             TENorm, hidden_size=config.hidden_size, config=config, eps=config.layernorm_epsilon)
@@ -444,9 +509,9 @@ class Gemma4Bridge(MultimodalGPTBridge):
     def _set_qkv(self, mg_attn, hf_state_dict, to_mcore: bool, **kwargs):
         text_config = self.text_config
         layer_idx = kwargs['layer_idx']
-        is_sliding = text_config.layer_types[layer_idx] == 'sliding_attention'
-        head_dim = (
-            text_config.global_head_dim if not is_sliding and text_config.global_head_dim else text_config.head_dim)
+        layer_type = text_config.layer_types[layer_idx]
+        is_sliding = layer_type == 'sliding_attention'
+        head_dim, num_key_value_heads = get_gemma4_attention_dims(text_config, layer_type)
         is_kv_shared_layer = self._get_is_kv_shared_layer(layer_idx)
         if is_kv_shared_layer:
             self._set_state_dict(mg_attn, 'linear_qkv.weight', hf_state_dict, 'q_proj.weight', to_mcore)
@@ -455,9 +520,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
             kwargs['kv_channels'] = head_dim
             use_alternative_attention = text_config.attention_k_eq_v and not is_sliding
             kwargs['attention_k_eq_v'] = use_alternative_attention
-            kwargs['num_query_groups'] = (
-                text_config.num_global_key_value_heads
-                if use_alternative_attention else text_config.num_key_value_heads)
+            kwargs['num_query_groups'] = num_key_value_heads
             return super()._set_qkv(mg_attn, hf_state_dict, to_mcore, **kwargs)
 
     def _set_router(self, mg_mlp, hf_state_dict, to_mcore, **kwargs):
@@ -501,7 +564,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
         return hf_state_dict
 
     def _set_word_embeddings(self, mg_model, hf_state_dict, to_mcore):
-        lm_model = getattr(mg_model, 'language_model') if self.is_multimodal else mg_model
+        lm_model = mg_model.language_model if self.is_multimodal else mg_model
         self._set_state_dict(lm_model, 'embedding.word_embeddings.weight', hf_state_dict, self.hf_embed_key, to_mcore)
         if self.hidden_size_per_layer_input:
             for key in ['embed_tokens_per_layer', 'per_layer_model_projection', 'per_layer_projection_norm']:
@@ -584,7 +647,7 @@ class Gemma4TextGPTModel(GPTModel):
         self.config.rope_scaling = rope_scaling['full_attention']
         kwargs = {'layer_type': 'full_attention'}
         if self.config.rope_scaling['rope_type'] == 'proportional':
-            kwargs['head_dim_key'] = 'global_head_dim'
+            kwargs['head_dim_key'] = get_gemma4_rope_head_dim_key(self.config.hf_config.text_config)
         new_inv_freq, attention_scaling = get_rope_inv_freq(
             self.config, text_config=self.config.hf_config.text_config, **kwargs)
         self.full_rotary_pos_emb.inv_freq = new_inv_freq
@@ -680,7 +743,7 @@ class Gemma4TextGPTModel(GPTModel):
         per_layer_inputs_shape = [
             sequence_len, input_tensor.shape[1], self.config.num_layers, self.hidden_size_per_layer_input // tp_size
         ]
-        full_head_dim = self.text_config.global_head_dim
+        full_head_dim, _ = get_gemma4_attention_dims(self.text_config, 'full_attention')
         full_states_shape = per_layer_inputs_shape[:2] + [self.num_query_groups_per_partition, full_head_dim * 2]
         sliding_states_shape = full_states_shape[:3] + [self.config.kv_channels * 2]
         per_layer_inputs_dim = math.prod(per_layer_inputs_shape) // math.prod(input_tensor.shape[:2])
@@ -789,6 +852,8 @@ class Gemma4TransformerLayer(TransformerLayer):
         # Optional Layer norm post the cross-attention.
         pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(hidden_states)
         mlp_output, bias = self.mlp(pre_mlp_layernorm_output, padding_mask=padding_mask)
+        # Recompute hook tensor; the MoE branch below overwrites `mlp_output`.
+        mlp_raw_output = mlp_output
         if self.enable_moe_block:
             mlp_output_1 = self.post_feedforward_layernorm_1(mlp_output)
             mlp_output_2, bias = self.experts_mlp(residual, padding_mask=padding_mask)
@@ -798,10 +863,7 @@ class Gemma4TransformerLayer(TransformerLayer):
             mlp_output = mlp_output_1 + mlp_output_2
 
         mlp_output = self.post_feedforward_layernorm(mlp_output)
-        hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)((mlp_output, bias), residual,
-                                                                                     self.hidden_dropout)
-        output = make_viewless_tensor(inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True)
-        return output
+        return self._mlp_post_step((mlp_output, bias), residual, mlp_raw_output=mlp_raw_output)
 
     def forward(self, hidden_states, *args, **kwargs):
         per_layer_input = kwargs.pop('per_layer_input', None)
@@ -851,6 +913,7 @@ class Gemma4Loader(ModelLoader):
             for layer_spec, moe_layer_spec in zip(layer_specs.layer_specs, moe_layer_specs.layer_specs):
                 layer_spec.submodules.experts_mlp = moe_layer_spec.submodules.mlp
                 self._set_mlp_spec(layer_spec.submodules, Gemma4MoELayer, mlp_key='experts_mlp')
+        layer_specs.layer_specs = self._patch_layer_specs(layer_specs.layer_specs)
         return layer_specs
 
     def _set_transformer_layer(self, transformer_layer_spec):
