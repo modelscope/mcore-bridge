@@ -23,9 +23,12 @@ except ImportError:
     _Qwen3_5MoeGatedDeltaNet = object
 
 try:
-    from fla.modules.conv.causal_conv1d import causal_conv1d as _fla_causal_conv1d
+    from fla.modules.causal_conv1d import causal_conv1d as _fla_causal_conv1d
 except ImportError:
-    _fla_causal_conv1d = None
+    try:
+        from fla.modules.conv.causal_conv1d import causal_conv1d as _fla_causal_conv1d
+    except ImportError:
+        _fla_causal_conv1d = None
 
 _TRANSFORMERS_SUPPORTS_CU_SEQ_LENS_Q = version.parse(transformers.__version__) >= version.parse('5.9.0')
 _TRANSFORMERS_HAS_CONV1D_FN = version.parse(transformers.__version__) < version.parse('5.15.0')
@@ -129,4 +132,6 @@ if not use_mcore_gdn:
             bridge_cls=Qwen3_5Bridge,
             visual_cls=Qwen3_5Vit,
             loader=Qwen3_5Loader,
+            mtp_prefix='mtp',
+            mtp_depth_field='mtp_num_hidden_layers',
         ))

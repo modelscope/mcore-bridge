@@ -1,3 +1,5 @@
+# Copyright (c) ModelScope Contributors. All rights reserved.
+
 import copy
 import json
 import os
@@ -49,6 +51,12 @@ def get_env_args(args_name: str, type_func: Callable[[str], _T], default_value: 
         log_info = f'Using environment variable `{args_name_upper}`, Setting {args_name}: {value}.'
     logger.info_once(log_info)
     return value
+
+
+def use_ngram_embedding_cpu_offload() -> bool:
+    if 'NGRAM_EMBEDDING_CPU_OFFLOAD' in os.environ:
+        return get_env_args('NGRAM_EMBEDDING_CPU_OFFLOAD', bool, True)
+    return get_env_args('PLE_CPU_OFFLOAD', bool, True)
 
 
 def deep_getattr(obj, attr: str, default=None):

@@ -45,9 +45,8 @@ class OLMoESelfAttention(SelfAttention):
             config=self.config,
             eps=self.config.layernorm_epsilon,
         )
-        # These norms operate on the gathered (TP-replicated) tensor, so they must
-        # NOT participate in the cross-TP SP/QK-layernorm grad AllReduce,
-        # otherwise the gradients will be amplified by tp_size.
+        # These norms run on the gathered (TP-replicated) tensor: exclude them from the cross-TP
+        # SP/QK-layernorm grad AllReduce or gradients are amplified by tp_size.
         for norm in (self.q_norm, self.k_norm):
             for p in norm.parameters():
                 p.sequence_parallel = False
@@ -80,11 +79,11 @@ class OLMoEBridge(GPTBridge):
 
 class OLMoELoader(ModelLoader):
 
-    def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
-        transformer_layer_spec = super().get_transformer_layer_spec(vp_stage)
-        for layer_spec in transformer_layer_spec.layer_specs:
+    def _build_decoder_layer_specs(self):
+        layer_specs = super()._build_decoder_layer_specs()
+        for layer_spec in layer_specs:
             layer_spec.submodules.self_attention.module = OLMoESelfAttention
-        return transformer_layer_spec
+        return layer_specs
 
 
 register_model(ModelMeta(

@@ -70,6 +70,7 @@ class Qwen2_5OmniBridge(GPTBridge):
 
 
 class Qwen2_5Omni_Vit(HuggingFaceVit):
+    media_input_keys = ('pixel_values', 'pixel_values_videos', 'input_features')
     module_mapping = {'thinker.audio_tower': 'audio_tower', 'thinker.visual': 'visual'}
     _vision_tower = ['audio_tower', 'visual']
     _aligner = ['audio_tower.proj', 'visual.merger']
@@ -135,6 +136,8 @@ class Ovis2_5Bridge(GPTBridge):
 
 class Ovis2_5Vit(HuggingFaceVit):
     module_mapping = {'visual_tokenizer': 'visual_tokenizer', 'vte': 'vte'}
+    # get_inputs_embeds writes the vte indicator embeddings even without an image.
+    text_only_embedding_is_identity = False
     _vision_tower = ['visual_tokenizer.vit', 'vte']
     _aligner = ['visual_tokenizer.head']
 

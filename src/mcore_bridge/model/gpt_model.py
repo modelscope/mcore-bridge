@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
 import math
-import megatron.core
 import os
 import torch
 import torch.nn.functional as F
@@ -12,28 +11,25 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.gpt import GPTModel as McoreGPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import (copy_to_tensor_model_parallel_region,
                                                     gather_from_sequence_parallel_region,
                                                     reduce_from_tensor_model_parallel_region)
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import (MTPLossAutoScaler, MTPLossLoggingHelper,
                                                               tie_word_embeddings_state_dict)
 from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import WrappedTensor, deprecate_inference_params
-from packaging import version
 from typing import Optional, Tuple
 
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import get_logger, roll_tensor, split_cp_inputs
+from mcore_bridge.utils import get_logger, roll_tensor
 
 from .rope import dynamic_rope_update, get_rope_inv_freq
 
 logger = get_logger()
-
-mcore_016 = version.parse(megatron.core.__version__) >= version.parse('0.16.0rc0')
-mcore_019 = version.parse(megatron.core.__version__) >= version.parse('0.19.0rc0')
 
 
 class OutputLayerLinear(TELinear):
@@ -55,7 +51,52 @@ class OutputLayerLinear(TELinear):
         return res
 
 
-class GPTModel(McoreGPTModel):
+class PeftHeadShardedStateDictMixin:
+    """``sharded_state_dict`` for a language model whose head may not be a bare ``output_layer.weight``.
+
+    For ``task_type == 'embedding'`` or a peft-wrapped head the bare key is absent; call
+    ``MegatronModule`` directly while preserving ``LanguageModule``'s MTP embedding tying.
+    Shared by ``GPTModel`` and ``HybridModel``.
+    """
+
+    def sharded_state_dict(
+            self,
+            prefix: str = '',
+            sharded_offsets: tuple = (),
+            metadata: Optional[dict] = None,
+    ) -> ShardedStateDict:
+        output_layer = getattr(self, 'output_layer', None)
+        has_bare_weight = output_layer is not None and 'weight' in dict(output_layer.named_parameters(recurse=False))
+        if has_bare_weight:
+            return super().sharded_state_dict(prefix, sharded_offsets, metadata)
+
+        assert not sharded_offsets, 'Unexpected sharded offsets'
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        kwargs = {'tp_group': self.tp_group, 'dp_cp_group': metadata['dp_cp_group']}
+        # Skip LanguageModule.sharded_state_dict to avoid KeyError on output_layer.weight.
+        sharded_state_dict = MegatronModule.sharded_state_dict(self, prefix, sharded_offsets, metadata)
+
+        # LanguageModule sets this on the bare weight/bias keys it indexes; a peft-wrapped head keeps
+        # the same padding-vs-checkpoint shape rule under its own subkeys (base_layer / modules_to_save).
+        output_layer_prefix = f'{prefix}output_layer.'
+        for key, tensor in sharded_state_dict.items():
+            if key.startswith(output_layer_prefix) and hasattr(tensor, 'allow_shape_mismatch'):
+                tensor.allow_shape_mismatch = True
+
+        # Preserve MTP embedding tying behavior from LanguageModule.
+        if getattr(self, 'mtp_process', False) and not self.pre_process:
+            first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
+            emb_weight = self.embedding.word_embeddings.weight
+            tie_word_embeddings_state_dict(
+                sharded_state_dict,
+                emb_weight,
+                first_stage_word_emb_key,
+                **kwargs,
+            )
+        return sharded_state_dict
+
+
+class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
     config: ModelConfig
     extra_forward_keys = []
 
@@ -78,6 +119,9 @@ class GPTModel(McoreGPTModel):
             config.cache_mla_latents = False
             config.rotary_scaling_factor = 40
             self._init_mla_softmax_scale(config)
+        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
+        # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
+        _share_embed_output = not config.untie_embeddings_and_output_weights and config.task_type != 'seq_cls'
         super().__init__(
             config,
             transformer_layer_spec,
@@ -85,7 +129,7 @@ class GPTModel(McoreGPTModel):
             config.max_position_embeddings,
             pre_process=pre_process,
             post_process=post_process,
-            share_embeddings_and_output_weights=not config.untie_embeddings_and_output_weights,
+            share_embeddings_and_output_weights=_share_embed_output,
             position_embedding_type=config.position_embedding_type,
             rotary_base=config.rotary_base,
             mtp_block_spec=mtp_block_spec,
@@ -115,6 +159,11 @@ class GPTModel(McoreGPTModel):
                 parallel_mode='duplicated',
                 skip_weight_param_allocation=False,
             )
+            # Built with perform_initialization=False, so initialize the fresh score head here
+            # (config.init_method); the bridge load overwrites this when score.weight is present.
+            if config.init_method is not None and self.output_layer.weight is not None:
+                with torch.no_grad():
+                    config.init_method(self.output_layer.weight)
         elif self.config.task_type == 'embedding' and self.post_process:
             self.output_layer = None
 
@@ -128,12 +177,27 @@ class GPTModel(McoreGPTModel):
                 if not hasattr(layer, 'transformer_layer'):
 
                     def _value(self):
-                        return getattr(self, 'mtp_model_layer')
+                        return self.mtp_model_layer
 
-                    setattr(layer.__class__, 'transformer_layer', property(_value))
+                    layer.__class__.transformer_layer = property(_value)
                 attention = layer.transformer_layer.self_attention
                 attention.config = copy.copy(attention.config)
                 attention.config.apply_rope_fusion = False
+            if config.mtp_freeze:
+                self._freeze_mtp()
+
+    def _freeze_mtp(self):
+        """Drop the MTP layers out of the optimizer while keeping them loadable and exportable.
+
+        Only MTP-specific parameters are frozen; the embedding and output layer belong to the
+        main model and are not touched.
+        """
+        frozen = 0
+        for param in self.mtp.parameters():
+            if param.requires_grad:
+                param.requires_grad = False
+                frozen += 1
+        logger.info(f'mtp_freeze: {frozen} MTP parameters excluded from the optimizer.')
 
     def _init_mla_softmax_scale(self, config):
         if self.hf_rope_scaling and self.hf_rope_scaling['rope_type'] == 'yarn':
@@ -177,9 +241,8 @@ class GPTModel(McoreGPTModel):
         if self.config.is_multimodal and self.config.mtp_num_layers and decoder_input is None:
             input_tensor = self.get_input_tensor()
             input_tensor, mtp_decoder_input = input_tensor.chunk(2, dim=0)
-            # Pipeline communication carries a single tensor, so models whose backbone keeps
-            # multiple hidden streams pad the H-wide embedding to the n*H transport width.
-            # The padding is transport-only and must not enter the MTP projection.
+            # Pipeline transport carries one tensor: pad the H-wide embedding to n*H. The padding
+            # is transport-only and must not enter the MTP projection.
             if mtp_decoder_input.shape[-1] != self.config.hidden_size:
                 mtp_decoder_input = mtp_decoder_input[..., :self.config.hidden_size].contiguous()
             self.set_input_tensor(input_tensor)
@@ -199,9 +262,8 @@ class GPTModel(McoreGPTModel):
         else:
             sequence_len_offset = None
 
-        # Wrap decoder_input to allow the decoder (TransformerBlock) to delete the
-        # reference held by this caller function, enabling early garbage collection for
-        # inference. Skip wrapping if decoder_input is logged after decoder completion.
+        # Wrap decoder_input so the decoder can drop this caller's reference for early GC;
+        # skip wrapping when decoder_input is logged after decoder completion.
         if in_inference_mode and not has_config_logger_enabled(self.config):
             decoder_input = WrappedTensor(decoder_input)
 
@@ -266,6 +328,7 @@ class GPTModel(McoreGPTModel):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[torch.Tensor] = None,
+        mtp_labels: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoeder and finally into the post
@@ -276,6 +339,9 @@ class GPTModel(McoreGPTModel):
         Args:
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
+            mtp_labels: Targets for the MTP heads only, same already-shifted layout as ``labels``.
+                Lets callers that compute the main loss outside the model (RL, ``labels=None``)
+                train the MTP heads. Ignored when ``labels`` is given.
         """
         if self.config.position_embedding_type == 'mrope' and position_ids.ndim == 2:  # qwen3_asr
             position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
@@ -304,11 +370,11 @@ class GPTModel(McoreGPTModel):
         full_attention_mask = attention_mask
         if isinstance(full_attention_mask, dict):
             full_attention_mask = full_attention_mask['full_attention']
-        if mcore_016 and full_attention_mask is not None:
+        if full_attention_mask is not None:
             assert packed_seq_params is None
             padding_mask = full_attention_mask.all(dim=(1, 2))
-            if self.config.context_parallel_size > 1:
-                padding_mask = split_cp_inputs(padding_mask, None, 1)
+            # The dense mask arrives already CP-sharded by the data pipeline (same zigzag as
+            # input_ids); splitting it again here would double-split the local sequence and crash.
             tp_size = self.config.tensor_model_parallel_size
             if self.config.sequence_parallel and tp_size > 1:
                 assert padding_mask.shape[1] % tp_size == 0, f'padding_mask.shape: {padding_mask.shape}'
@@ -351,6 +417,7 @@ class GPTModel(McoreGPTModel):
             input_ids=input_ids,
             position_ids=position_ids,
             labels=labels,
+            mtp_labels=mtp_labels,
             rotary_pos_emb=rotary_pos_emb,
             rotary_pos_cos=rotary_pos_cos,
             rotary_pos_sin=rotary_pos_sin,
@@ -417,9 +484,8 @@ class GPTModel(McoreGPTModel):
                 # fwd: identity; bwd: all-reduce (sums grad across TP ranks)
                 hidden_states_parallel = copy_to_tensor_model_parallel_region(hidden_states)
 
-            # Select weight rows for target tokens; mask zeros out remote tokens.
-            # weight[indices] maintains autograd to weight; mask keeps hidden_states_parallel
-            # in the graph even when both tokens are remote (prevents backward deadlock).
+            # weight[indices] keeps autograd to weight; the mask keeps hidden_states_parallel in
+            # the graph even for all-remote tokens (prevents backward deadlock).
             selected_weight = weight[self._reranker_local_indices] * self._reranker_mask  # [2, h]
             logits = F.linear(hidden_states_parallel, selected_weight)  # [s, b, 2]
 
@@ -447,17 +513,20 @@ class GPTModel(McoreGPTModel):
                      runtime_gather_output=None,
                      extra_block_kwargs=None,
                      inference_context=None,
+                     mtp_labels=None,
                      **kwargs):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
         Applies Multi-Token Prediction if enabled, generates output logits through
         the output layer, and computes language model loss when labels are provided.
+
+        ``mtp_labels`` drives the MTP heads when the main loss is *not* computed here. See
+        :meth:`forward` for the layout; it is ignored once ``labels`` is available.
         """
         if not self.post_process:
             if self.config.is_multimodal and self.config.mtp_num_layers:
-                # Pipeline P2P sends one tensor. Hyper-connection backbones can expose n*H
-                # hidden states while the embedding retained for MTP is only H wide, so pad
-                # the embedding for transport and slice it back in _preprocess on the next stage.
+                # Pipeline P2P sends one tensor: pad the H-wide MTP embedding to the n*H transport
+                # width; _preprocess slices it back on the next stage.
                 hidden_width = hidden_states.shape[-1]
                 decoder_width = decoder_input.shape[-1]
                 assert decoder_width <= hidden_width, (
@@ -468,7 +537,11 @@ class GPTModel(McoreGPTModel):
                 return torch.concat([hidden_states, decoder_input], dim=0)
             else:
                 return hidden_states
-        labels = labels if self.config.task_type == 'causal_lm' else None
+        if self.config.task_type != 'causal_lm':
+            # A classification / embedding head has no next-token target, so neither the main loss
+            # nor the MTP heads have anything to train against.
+            labels = None
+            mtp_labels = None
         in_inference_mode = inference_context is not None and not self.training
         if in_inference_mode:
             assert runtime_gather_output, 'Inference must always gather TP logits'
@@ -478,7 +551,27 @@ class GPTModel(McoreGPTModel):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        if self.mtp_process and labels is not None:
+        # MTP targets come from ``labels`` when the main loss is computed here (SFT), else from
+        # ``mtp_labels`` (RL computes the policy loss outside and passes ``labels=None``).
+        mtp_targets = labels if labels is not None else mtp_labels
+        if mtp_targets is None and loss_mask is not None:
+            # A loss_mask-only pass (the caller computes the main loss outside): derive the targets from
+            # ``input_ids`` the way upstream ``process_mtp_loss`` does, label[i] = input_ids[i + 1], and roll
+            # the mask with them so the label rolled in at the sequence boundary is masked.
+            if input_ids is None:
+                loss_mask = None
+            else:
+                mtp_targets, _ = roll_tensor(
+                    input_ids, shifts=-1, dims=-1, cp_group=self.cp_group, packed_seq_params=packed_seq_params)
+                loss_mask, _ = roll_tensor(
+                    loss_mask, shifts=-1, dims=-1, cp_group=self.cp_group, packed_seq_params=packed_seq_params)
+        if self.mtp_process and mtp_targets is not None and not in_inference_mode:
+            # Extract bridge-specific params from extra_block_kwargs before
+            # forwarding to the MTP block.
+            ebk = dict(extra_block_kwargs or {})
+            mhc_multistream = ebk.pop('mhc_multistream', None)
+            padding_mask = ebk.pop('padding_mask', None)
+
             hidden_states = self.mtp(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -492,9 +585,12 @@ class GPTModel(McoreGPTModel):
                 sequence_len_offset=sequence_len_offset,
                 embedding=self.embedding,
                 decoder_input=decoder_input if self.config.is_multimodal else None,
-                **(extra_block_kwargs or {}),
+                padding_mask=padding_mask,
+                mhc_multistream=mhc_multistream,
+                **ebk,
             )
-            mtp_labels = labels.clone()
+
+            mtp_labels = mtp_targets.clone()
             hidden_states_list = torch.chunk(hidden_states, 1 + self.config.mtp_unroll_steps, dim=0)
             hidden_states = hidden_states_list[0]
             if loss_mask is None:
@@ -565,18 +661,16 @@ class GPTModel(McoreGPTModel):
                 hidden_states = hidden_states[-1:, :, :]
             else:
                 if self.output_layer.sequence_parallel:
-                    # Perform the sequence parallel gather here instead of after the output layer
-                    # because we need to slice the last token logits from the full view of the
-                    # packed logits across all requests.
+                    # Gather here (not after the output layer) so last-token logits are sliced
+                    # from the full packed view across all requests.
                     # TODO(ksanthanam): Make the equivalent change in the `MambaModel` code after
                     # merging in !3722.
                     hidden_states = gather_from_sequence_parallel_region(hidden_states, group=self.pg_collection.tp)
                     self.output_layer.sequence_parallel = False
                     sequence_parallel_override = True
 
-                # Reshape [B, 1, H] to [1, B, H] → extract each sample’s true last‐token hidden
-                # state ([B, H]) → unsqueeze back to [1, B, H]
-                # (so that the output layer, which expects S×B×H, receives only the final token)
+                # Reshape [B, 1, H] -> [1, B, H], extract each sample's true last-token hidden
+                # state, unsqueeze back so the output layer (S x B x H) sees only the final token.
                 hidden_states = inference_context.last_token_logits(hidden_states.squeeze(1).unsqueeze(0)).unsqueeze(1)
 
         if self.config.task_type == 'embedding':
@@ -616,42 +710,3 @@ class GPTModel(McoreGPTModel):
 
     def get_input_tensor(self):
         return self.decoder.input_tensor
-
-    def sharded_state_dict(
-            self,
-            prefix: str = '',
-            sharded_offsets: tuple = (),
-            metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Override to support embedding-task models that have no output_layer.
-
-        ``LanguageModule.sharded_state_dict`` and ``McoreGPTModel.sharded_state_dict``
-        both assume an ``output_layer`` exists. For ``task_type == 'embedding'`` we set
-        ``self.output_layer = None``, so we bypass those output_layer-related branches
-        by calling the grandparent (``MegatronModule``) directly, while preserving the
-        MTP embedding tying behavior from ``LanguageModule``.
-        """
-        if getattr(self, 'output_layer', None) is not None:
-            return super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        assert not sharded_offsets, 'Unexpected sharded offsets'
-        if mcore_016:
-            from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
-            metadata = ensure_metadata_has_dp_cp_group(metadata)
-            kwargs = {'tp_group': self.tp_group, 'dp_cp_group': metadata['dp_cp_group']}
-        else:
-            kwargs = {}
-        # Skip LanguageModule.sharded_state_dict to avoid KeyError on output_layer.weight.
-        sharded_state_dict = super(LanguageModule, self).sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        # Preserve MTP embedding tying behavior from LanguageModule.
-        if getattr(self, 'mtp_process', False) and not self.pre_process:
-            first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
-            emb_weight = self.embedding.word_embeddings.weight
-            tie_word_embeddings_state_dict(
-                sharded_state_dict,
-                emb_weight,
-                first_stage_word_emb_key,
-                **kwargs,
-            )
-        return sharded_state_dict
