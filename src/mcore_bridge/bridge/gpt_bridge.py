@@ -620,13 +620,14 @@ class GPTBridge:
         """Chunked pp/ep-pp broadcast streaming into host memory. The holder rank passes `tensor`;
         receivers pass `shape`/`dtype` from the broadcast meta and still join every collective.
         Both sides derive the same chunk count from the meta shape."""
+        device = accelerator_device()
         rows = self._chunk_rows(shape, torch.tensor([], dtype=dtype).element_size())
         if tensor is not None:
             for start in range(0, shape[0], rows):
                 end = min(shape[0], start + rows)
                 send = tensor[start:end]
-                if not send.is_cuda or send.dtype != dtype or not send.is_contiguous():
-                    send = send.to(device=accelerator_device(), dtype=dtype).contiguous()
+                if send.device != device or send.dtype != dtype or not send.is_contiguous():
+                    send = send.to(device=device, dtype=dtype).contiguous()
                 dist.broadcast(send, src=src_rank, group=pp_group)
             return tensor
         output = torch.empty(shape, dtype=dtype, device='cpu')
@@ -634,7 +635,7 @@ class GPTBridge:
         for start in range(0, shape[0], rows):
             end = min(shape[0], start + rows)
             if buf is None or buf.shape[0] != end - start:
-                buf = torch.empty([end - start] + list(shape[1:]), device=accelerator_device(), dtype=dtype)
+                buf = torch.empty([end - start] + list(shape[1:]), device=device, dtype=dtype)
             dist.broadcast(buf, src=src_rank, group=pp_group)
             output[start:end] = buf.cpu()
         return output
