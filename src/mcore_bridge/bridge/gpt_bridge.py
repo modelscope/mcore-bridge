@@ -18,8 +18,8 @@ from typing import Callable, List, Optional, Union
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.tuners import LoraParallelLinear
-from mcore_bridge.utils import (MxFp4Dequantizer, PackedDequantizer, SafetensorLazyLoader, StreamingSafetensorSaver,
-                                deep_getattr, gc_collect, get_logger, is_master)
+from mcore_bridge.utils import (Fp8Dequantizer, MxFp4Dequantizer, PackedDequantizer, SafetensorLazyLoader,
+                                StreamingSafetensorSaver, deep_getattr, gc_collect, get_logger, is_master)
 from mcore_bridge.utils.constants import EXPORT_CHUNK_BYTES
 
 logger = get_logger()
@@ -247,9 +247,16 @@ class GPTBridge:
             if hasattr(param, '_high_precision_init_val'):
                 param._high_precision_init_val.copy_(tensor)
         elif self._is_fp8_param(param):
+            if hf_scale_inv is not None and self._needs_fp8_requantization(param.device, hf_scale_inv):
+                # Decode with the original scales before TE chooses new codes and scales together.
+                tensor = Fp8Dequantizer().convert(tensor.to(param.device), hf_scale_inv.to(param.device))
+                hf_scale_inv = None
             if hf_scale_inv is None:
                 param.data.copy_(tensor)
-                param._high_precision_init_val.copy_(tensor)
+                init_val = getattr(param, '_high_precision_init_val', None)
+                if init_val is not None:
+                    # Cast before copying the decoded weight back to the CPU optimizer stash.
+                    init_val.copy_(tensor.to(init_val.dtype))
             else:
                 tensor = tensor.view(torch.uint8)
                 param._rowwise_data.data.copy_(tensor)
@@ -257,7 +264,8 @@ class GPTBridge:
                 # Regenerate columnwise data in-place from freshly-loaded rowwise data
                 if hasattr(param, '_create_columnwise') and param._columnwise_data is not None:
                     param._create_columnwise()
-                del param.get_high_precision_init_val
+                if hasattr(param, 'get_high_precision_init_val'):
+                    del param.get_high_precision_init_val
         else:
             if hf_scale_inv is not None:
                 fp8_tensor = self.fp8_quantizer.make_empty(tensor.shape)
@@ -267,9 +275,22 @@ class GPTBridge:
             self._copy_into_param(param, tensor)
 
     @staticmethod
+    def _needs_fp8_requantization(device: torch.device, scale_inv: torch.Tensor) -> bool:
+        # TE implements blockwise GEMMs on Blackwell with exponent-only E8M0 scales.
+        if device.type != 'cuda' or torch.cuda.get_device_capability(device) < (10, 0):
+            return False
+        if scale_inv.dtype == getattr(torch, 'float8_e8m0fnu', None):
+            return False
+        # frexp represents the smallest E8M0 scale (2**-127) as 0.5 * 2**-126.
+        mantissa, exponent = torch.frexp(scale_inv.float())
+        return not torch.all((mantissa == 0.5) & (exponent >= -126))
+
+    @staticmethod
     def _copy_scale_inv(tensor, scale_inv):
         scale_inv = scale_inv.reshape(-1, scale_inv.shape[-1])
         if scale_inv.shape[-1] < tensor._rowwise_scale_inv.shape[-1]:
+            # CUDA cannot concatenate strided E8M0 scales from a TP split.
+            scale_inv = scale_inv.to(tensor._rowwise_scale_inv.dtype)
             scale_inv = torch.concat([
                 scale_inv,
                 scale_inv.new_zeros((scale_inv.shape[0], tensor._rowwise_scale_inv.shape[-1] - scale_inv.shape[1]))
