@@ -100,6 +100,7 @@ class LinearAttention(SelfAttention):
         slope = slope[tp_rank * heads_per_partition:(tp_rank + 1) * heads_per_partition].contiguous()
         self.register_buffer('slope', slope, persistent=False)
 
+    # Code copied from: https://github.com/OpenNLPLab/lightning-attention/blob/d15c38529bbd5c2c82b44ddda3cac885825aa873/lightning_attn/utils/utils.py#L6  # noqa: E501
     @staticmethod
     def build_slope_tensor(n_attention_heads: int):
         """
@@ -114,8 +115,6 @@ class LinearAttention(SelfAttention):
             n_attention_heads (int): Number of attention heads in the model
         Returns:
             torch.Tensor: A tensor of shape [n_attention_heads] containing the computed slopes
-        Note:
-            Code copied from: https://github.com/OpenNLPLab/lightning-attention/blob/d15c38529bbd5c2c82b44ddda3cac885825aa873/lightning_attn/utils/utils.py#L6  # noqa
         """
 
         def get_slopes(n):

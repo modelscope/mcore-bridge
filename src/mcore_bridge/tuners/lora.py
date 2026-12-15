@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
-import megatron.core
 import peft
 import torch
 import torch.nn as nn
@@ -8,7 +7,6 @@ import torch.nn.functional as F
 import transformer_engine
 import warnings
 from contextlib import contextmanager, nullcontext
-from importlib import metadata
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (TEColumnParallelGroupedLinear, TEColumnParallelLinear,
@@ -28,43 +26,17 @@ from peft.utils.other import transpose
 from transformers.utils import is_torch_npu_available
 from typing import Any, List, Optional, Tuple
 
-from mcore_bridge.utils import get_current_device
+from mcore_bridge.utils import get_current_device, get_logger
 
 from .npu_lora import NpuGroupedLoraLinear, is_expert_layer
 from .utils import tuners_sharded_state_dict
 
-mcore_016 = version.parse(megatron.core.__version__) >= version.parse('0.16.0rc0')
 peft_019 = version.parse(peft.__version__) >= version.parse('0.19.0')
-MINDSPEED_015 = version.parse('0.15.0')
 
-
-def _get_mindspeed_version():
-    try:
-        return version.parse(metadata.version('mindspeed'))
-    except metadata.PackageNotFoundError:
-        return None
-    except Exception:
-        return None
-
-
-def _use_legacy_npu_local_linear() -> bool:
-    if not is_torch_npu_available():
-        return False
-    mindspeed_version = _get_mindspeed_version()
-    if mindspeed_version is None:
-        # Fall back to the conservative path when the version is unknown so we
-        # do not force an older NPU stack onto the 0.15 TE semantics.
-        return True
-    return mindspeed_version < MINDSPEED_015
+logger = get_logger()
 
 
 def _build_local_te_linear(input_size: int, output_size: int, bias: bool, **kwargs):
-    if _use_legacy_npu_local_linear():
-        return nn.Linear(
-            in_features=input_size,
-            out_features=output_size,
-            bias=bias,
-        )
     local_kwargs = dict(kwargs)
     local_kwargs.pop('tp_group', None)
     return TELinear(
@@ -78,19 +50,39 @@ def _build_local_te_linear(input_size: int, output_size: int, bias: bool, **kwar
 
 
 def _get_tensor_parallel_group_for_lora(base_layer):
-    """Resolve the tensor-parallel group across TE and MindSpeed TE variants.
-
-    Megatron's TE layers expose ``tp_group`` directly, but MindSpeed 0.15.x
-    replaces some TE classes (for example
-    ``MindSpeedTELayerNormColumnParallelLinear``) with implementations that keep
-    the same tensor-parallel semantics under ``parallel_group`` instead. LoRA
-    still needs to forward the right group into the newly created parallel
-    adapter layers, otherwise adapter injection fails before training starts.
-    """
+    """Resolve the tensor-parallel group from the standard TE/MCore contract."""
     tp_group = getattr(base_layer, 'tp_group', None)
     if tp_group is not None:
         return tp_group
-    return getattr(base_layer, 'parallel_group', None)
+    return getattr(base_layer, '_tp_group', None)
+
+
+def _forward_npu_layernorm_column(base_layer, x, args, kwargs):
+    """Run TENPU LayerNormLinear once and retain its normalized activation."""
+    original_return_layernorm_output = base_layer.return_layernorm_output
+    base_layer.return_layernorm_output = True
+    try:
+        out = base_layer(x, *args, **kwargs)
+    finally:
+        base_layer.return_layernorm_output = original_return_layernorm_output
+
+    if base_layer.te_return_bias:
+        result, bias, layernorm_output = out
+    else:
+        (result, layernorm_output), bias = out
+    return result, bias, layernorm_output
+
+
+def _is_replicated_base(base_layer) -> bool:
+    """Whether a TELinear base keeps its full weight on every TP rank: Megatron records the
+    duplicated layout as ``tensor_model_parallel=False`` on the weight (the tag is gone after
+    construction); MindSpeed keeps the original tag.
+    """
+    if not isinstance(base_layer, TELinear):
+        return False
+    if getattr(base_layer, 'parallel_mode', None) == 'duplicated':
+        return True
+    return getattr(getattr(base_layer, 'weight', None), 'tensor_model_parallel', None) is False
 
 
 class LoraParallelLinear(MegatronModule, LoraLayer):
@@ -147,6 +139,50 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
 
         self.is_target_conv_1d_layer = False
 
+    def get_weight_for_absorption(self) -> torch.Tensor:
+        """Effective weight for consumers that read a weight instead of calling ``forward()``.
+
+        Absorbed MLA reshapes ``.weight``, which stays the frozen base by adapter contract. Mirrors
+        ``forward()``'s merged/disabled handling. ``lora_bias`` is rejected (an additive term cannot be
+        folded into a weight); training-time ``lora_dropout`` is skipped with a one-time warning, since it
+        only regularizes activations and aborting training over it is disproportionate.
+        """
+        if self.is_grouped:
+            raise AttributeError(f'{self.__class__.__name__} exposes weight{{i}} per gemm, not a single weight')
+        if self.fan_in_fan_out:
+            raise NotImplementedError(f'{self.__class__.__name__} stores a transposed weight; absorption needs B @ A')
+        if self.disable_adapters and self.merged:
+            self.unmerge()  # `forward()` unmerges first, so both paths must start from the base weight
+        base = self.get_base_layer().weight
+        if self.disable_adapters or self.merged:
+            return base
+        for adapter in self.active_adapters:
+            if adapter not in self.lora_A.keys():
+                continue
+            bias_a = getattr(self.lora_A[adapter], 'bias', None)
+            bias_b = getattr(self.lora_B[adapter], 'bias', None)
+            # TE keeps an empty (0,) tensor for `bias=False`, so test numel rather than None.
+            if (bias_a is not None and bias_a.numel() > 0) or (bias_b is not None and bias_b.numel() > 0):
+                raise NotImplementedError('absorbed MLA represents the adapter as a weight, so a lora_bias term '
+                                          'cannot be applied; disable lora_bias for this projection')
+            if not self.training or adapter not in self.lora_dropout:
+                continue
+            dropout = self.lora_dropout[adapter]
+            if isinstance(dropout, nn.Dropout) and dropout.p > 0:
+                logger.warning_once('absorbed MLA reads a static weight, so lora_dropout is ignored for that '
+                                    'projection (it behaves as 0); set lora_dropout=0 to make this explicit.')
+        delta = None
+        for adapter in self.active_adapters:
+            if adapter not in self.lora_A.keys():
+                continue
+            weight_a, weight_b = self.lora_A[adapter].weight, self.lora_B[adapter].weight
+            update = (weight_b.float() @ weight_a.float()) * self.scaling[adapter]
+            delta = update if delta is None else delta + update
+        if delta is None:
+            return base
+        # One rounding of the sum, like `merge()`'s `base += delta`: a sub-half-ulp delta is lost either way.
+        return (base + delta).to(base.dtype)
+
     def update_layer(self, adapter_name, r, *, lora_alpha, **kwargs):
         if peft_019 and 'config' in kwargs:
             config = kwargs['config']
@@ -167,9 +203,7 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
 
         self.lora_dropout[adapter_name] = lora_dropout_layer
 
-        replicated_base = (
-            is_torch_npu_available() and isinstance(self.base_layer, TELinear)
-            and getattr(self.base_layer, 'parallel_mode', None) == 'duplicated')
+        replicated_base = _is_replicated_base(self.base_layer)
         # lora needs to be forced to upgrade to 32-bit precision, otherwise it will overflow
         kwargs = {
             'skip_bias_add': False,
@@ -177,7 +211,9 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
             'config': self.config,
             'is_expert': self.is_expert,
         }
-        if not (mcore_016 and self.is_grouped):
+        # Grouped TE linears take a `pg_collection`, not a `tp_group`; only the
+        # non-grouped adapters forward the base layer's tensor-parallel group.
+        if not self.is_grouped:
             tp_group = _get_tensor_parallel_group_for_lora(self.base_layer)
             if tp_group is not None:
                 kwargs['tp_group'] = tp_group
@@ -221,7 +257,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                     )
             else:
                 native_row = isinstance(self.base_layer, RowParallelLinear)
-                row_input_size = self.in_features if native_row or is_torch_npu_available() else in_features
+                # TE (including TENPU) expects the global input size; native layers already expose it.
+                row_input_size = self.in_features if native_row else in_features
                 row_linear_cls = RowParallelLinear if native_row else TERowParallelLinear
                 lora_a = row_linear_cls(
                     input_size=row_input_size,
@@ -233,10 +270,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                 lora_b = _build_local_te_linear(r, self.out_features, lora_bias, **kwargs)
                 lora_a.parallel_mode = getattr(self.base_layer, 'parallel_mode', None)  # fix moe_shared_expert_overlap
         else:
-            if is_torch_npu_available():
-                out_features = self.out_features
-            else:
-                out_features = self.out_features * self.tp_size
+            # PEFT reports local features; MCore's constructor expects the global size.
+            out_features = self.out_features * self.tp_size
             if self.is_grouped:
                 if is_torch_npu_available():
                     lora_a = NpuGroupedLoraLinear(
@@ -284,9 +319,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                     lora_b.parallel_mode = getattr(self.base_layer, 'parallel_mode',
                                                    None)  # fix moe_shared_expert_overlap
         for lora in [lora_a, lora_b]:
-            # When parallel_mode is set to None by moe_shared_expert_overlap,
-            # disable UB comm overlap; the corresponding collectives are driven
-            # externally by the framework.
+            # parallel_mode=None (moe_shared_expert_overlap): disable UB comm overlap;
+            # the framework drives the corresponding collectives externally.
             if isinstance(lora, (TERowParallelLinear, TEColumnParallelLinear)) and lora.parallel_mode is None:
                 lora.ub_overlap_rs_fprop = False
                 lora.ub_overlap_ag_dgrad = False
@@ -298,9 +332,15 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
         if (self.tp_size > 1 and not isinstance(self.base_layer, TopKRouter)
                 and (getattr(self.config, 'sequence_parallel', False) or self.sequence_parallel)):
             replicated_factors = (lora_a, lora_b) if replicated_base else (lora_b if self.is_parallel_a else lora_a, )
+            complete_grads = replicated_base and getattr(
+                getattr(self.base_layer, 'weight', None), 'average_gradients_across_tp_domain', False)
             for factor in replicated_factors:
                 for p in factor.parameters():
-                    p.sequence_parallel = True
+                    if complete_grads:
+                        p.sequence_parallel = False
+                        p.average_gradients_across_tp_domain = True
+                    else:
+                        p.sequence_parallel = True
         self.lora_A[adapter_name] = lora_a
         self.lora_B[adapter_name] = lora_b
         if hasattr(self, 'lora_bias'):
@@ -402,37 +442,10 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                 self.base_layer.return_layernorm_output = False
                 result, bias = self.base_layer(x, *args, **kwargs)
             else:
-                self.base_layer.return_layernorm_output = True
                 if is_torch_npu_available():
-                    # NPU: base_layer only returns (output, bias); it does not expose the LayerNorm/RMSNorm output.
-                    inp = x  # Keep the original pre-norm input.
-                    result, bias = self.base_layer(inp, *args, **kwargs)
-
-                    # Key: For LoRA we need the same "x" as in the non-NPU branch, i.e. the post-norm activation
-                    # (LayerNorm/RMSNorm output, which is the actual input to the fused linear).
-                    if hasattr(self.base_layer, 'config') and (hasattr(self.base_layer, '_layernorm')
-                                                               or hasattr(self.base_layer, '_rmsnorm')):
-                        norm_type = getattr(self.base_layer.config, 'normalization', None)
-
-                        if norm_type == 'LayerNorm':
-                            if not hasattr(self.base_layer, '_layernorm'):
-                                raise RuntimeError(
-                                    'NPU LoRA path expects base_layer to provide `_layernorm`, but it is missing. '
-                                    'Cannot reconstruct the post-LayerNorm activation for LoRA.')
-                            x = self.base_layer._layernorm(inp)
-                        else:
-                            # Default to RMSNorm path when normalization is not LayerNorm.
-                            if not hasattr(self.base_layer, '_rmsnorm'):
-                                raise RuntimeError(
-                                    'NPU LoRA path expects base_layer to provide `_rmsnorm`, but it is missing. '
-                                    'Cannot reconstruct the post-RMSNorm activation for LoRA.')
-                            x = self.base_layer._rmsnorm(inp)
-                    else:
-                        raise RuntimeError('NPU LoRA path requires base_layer to expose post-norm activations '
-                                           '(LayerNorm/RMSNorm output). Expected base_layer to have `config` '
-                                           'and either `_layernorm` or `_rmsnorm`. '
-                                           f'Got base_layer type: {type(self.base_layer)}. ')
+                    result, bias, x = _forward_npu_layernorm_column(self.base_layer, x, args, kwargs)
                 else:
+                    self.base_layer.return_layernorm_output = True
                     (result, x), bias = self.base_layer(x, *args, **kwargs)
         elif isinstance(self.base_layer, (TELinear, TEGroupedLinear, ColumnParallelLinear, RowParallelLinear)):
             result, bias = self.base_layer(x, *args, **kwargs)
@@ -453,10 +466,8 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                                                                     NpuGroupedLoraLinear)) else lora_A.weight.dtype
                 x = x.to(dtype)
 
-                # LoRA A/B weights are rank-sized (e.g. [4, 2560]), which
-                # violates TE's FP8 GEMM divisibility rules; never run them
-                # under fp8 autocast (mirrors the in_proj_ba guard in
-                # gpts/qwen4_exp.py's GDN path).
+                # LoRA A/B are rank-sized and violate TE's FP8 GEMM divisibility rules;
+                # never run them under fp8 autocast.
                 fp8_context = (
                     transformer_engine.pytorch.fp8_autocast(
                         enabled=False) if getattr(self.config, 'fp8_param', False) else nullcontext())
@@ -498,7 +509,7 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                             sharded_state_dict[k] = apply_swiglu_sharded_factory(sharded_state_dict[k],
                                                                                  new_sharded_offsets)
             else:
-                for k, v in sharded_state_dict.items():
+                for k, _v in sharded_state_dict.items():
                     if k in [f'{prefix}base_layer.weight', f'{prefix}base_layer.bias']:
                         sharded_state_dict[k] = apply_swiglu_sharded_factory(sharded_state_dict[k], sharded_offsets)
         return sharded_state_dict

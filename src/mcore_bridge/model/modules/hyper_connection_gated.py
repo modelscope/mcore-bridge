@@ -34,7 +34,7 @@ class Qwen4ExpTextGroupedRMSNorm(nn.Module):
         self.group_size = group_size
         if dim % group_size != 0:
             raise ValueError(f'hidden_size ({dim}) must be divisible by group_size ({group_size}).')
-        setattr(self.weight, 'sequence_parallel', sequence_parallel)
+        self.weight.sequence_parallel = sequence_parallel
 
     def _norm(self, x: torch.Tensor) -> torch.Tensor:
         x = x.reshape(*x.shape[:-1], -1, self.group_size)
@@ -80,7 +80,7 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         self.block_inject_weight = _duplicated_linear(config, hc_hidden_size, self.hc_count) if use_combine else None
         # mcore-specific: SP grad flag on the replicated weights.
         for param in self.parameters():
-            setattr(param, 'sequence_parallel', config.sequence_parallel)
+            param.sequence_parallel = config.sequence_parallel
 
     def forward(self, hyper_input: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         # Mirrors transformers `Qwen4ExpTextGatedResidual.forward` line by line.
@@ -88,11 +88,8 @@ class Qwen4ExpTextGatedResidual(nn.Module):
             raise ValueError(f'Expected {self.hc_count * self.hidden_size} hyper-connection features, '
                              f'got {hyper_input.shape[-1]}.')
         hyper_input_normed = self.hc_norm(hyper_input)
-        # TELinear returns (output, bias); bias is None here (bias=False). The two
-        # linears stay outside the compiled helpers: TE modules do work inside a
-        # compiled region (verified), but keeping them out leaves TE's own fused
-        # kernels and FP8 bookkeeping untouched and limits the graph to the
-        # elementwise ops that actually benefit.
+        # TELinear returns (output, bias); keep the linears outside the compiled region so TE's
+        # own fused kernels and FP8 bookkeeping stay untouched.
         input_mix_weight = _mix_elementwise(self.input_mix_weight_down(hyper_input_normed)[0], self.hc_count)
         input_mix_weight = self.input_mix_weight_up(input_mix_weight)[0]
         mixed_input = _mix_and_reduce(input_mix_weight, hyper_input_normed, self.hc_count, self.hidden_size)

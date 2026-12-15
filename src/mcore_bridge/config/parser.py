@@ -3,7 +3,7 @@ import torch.nn.functional as F
 from functools import partial
 from megatron.core.activations import squared_relu
 from transformers import PretrainedConfig
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from mcore_bridge.utils import get_env_args
 
@@ -122,6 +122,8 @@ config_mapping = {
     'mamba_num_groups': ['n_groups', 'mamba_num_groups'],
     'hybrid_layer_pattern': ['hybrid_override_pattern'],
     'fp32_residual_connection': ['residual_in_fp32'],
+    'moe_shared_expert_overlap': ['moe_shared_expert_overlap'],
+    'moe_latent_size': ['moe_latent_size'],
     'mtp_hybrid_override_pattern': ['mtp_hybrid_override_pattern'],
     # other
     'original_max_position_embeddings': ['original_max_position_embeddings'],
@@ -134,10 +136,40 @@ config_mapping = {
 }
 
 
+# transformers>=5.15 (huggingface/transformers#47384) keeps attributes that differ across layers in
+# `config.per_layer_config`; reading them on the global config raises AmbiguousGlobalPerLayerAttributeError.
+def has_per_layer_config(config) -> bool:
+    return getattr(config, 'per_layer_config', None) is not None
+
+
+def get_gemma4_attention_dims(text_config, layer_type: str) -> Tuple[int, int]:
+    """Return `(head_dim, num_key_value_heads)` used by Gemma 4 layers of `layer_type`."""
+    if has_per_layer_config(text_config):
+        layer_config = text_config.per_layer_config[layer_type]
+        return layer_config.head_dim, layer_config.num_key_value_heads
+    # transformers<5.15: full-attention layers read `global_head_dim` / `num_global_key_value_heads`.
+    is_sliding = layer_type == 'sliding_attention'
+    head_dim = text_config.global_head_dim if not is_sliding and text_config.global_head_dim else text_config.head_dim
+    if not is_sliding and text_config.attention_k_eq_v:
+        num_key_value_heads = text_config.num_global_key_value_heads
+    else:
+        num_key_value_heads = text_config.num_key_value_heads
+    return head_dim, num_key_value_heads
+
+
+def get_gemma4_rope_head_dim_key(text_config) -> str:
+    # transformers>=5.15 resolves `per_layer_config['full_attention']` in the RoPE init (global head_dim there).
+    return 'head_dim' if has_per_layer_config(text_config) else 'global_head_dim'
+
+
 def _convert_config(config, _internal_call=False) -> Dict[str, Any]:
     megatron_config = {}
+    # Per-layer attributes have no single global value; model-specific code reads them per layer.
+    per_layer_attributes = getattr(config, 'per_layer_attributes', None) or ()
     for k, hf_keys in config_mapping.items():
         for hf_k in hf_keys:
+            if hf_k in per_layer_attributes:
+                continue
             if hasattr(config, hf_k):
                 hf_v = getattr(config, hf_k)
                 if hf_v is None:
@@ -168,7 +200,7 @@ def _convert_config(config, _internal_call=False) -> Dict[str, Any]:
     # compat llama3
     if getattr(config, 'rope_scaling', None) is not None:
         if isinstance(config.rope_scaling, int):
-            megatron_config['rope_scaling'] = {'factor': config.rope_scaling, 'type': 'linear'},
+            megatron_config['rope_scaling'] = {'factor': config.rope_scaling, 'type': 'linear'}
         elif isinstance(config.rope_scaling, dict):
             megatron_config['rope_scaling'] = config.rope_scaling
     return megatron_config
@@ -195,7 +227,28 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
     res['hf_config'] = hf_config
     hf_model_type = res.get('hf_model_type')
     llm_model_type = res.get('llm_model_type') or hf_model_type
+    if hf_model_type in {'nemotron_h_omni', 'nemo_speechlm'}:
+        llm_model_type = 'nemotron_h'
     res['llm_model_type'] = llm_model_type
+    if hf_model_type == 'nemo_speechlm':
+        if not res.get('hybrid_layer_pattern'):
+            raise ValueError('Nemotron Transcribe requires text_config.hybrid_override_pattern.')
+        res['num_layers'] = len(res['hybrid_layer_pattern'])
+        res['moe_aux_loss_coeff'] = hf_config.aux_loss_coeff
+        res['actual_vocab_size'] = hf_config.text_config.vocab_size
+        # The audio placeholder is appended after the text vocabulary and has no source embedding row.
+        res['padded_vocab_size'] = max(int(res.get('padded_vocab_size') or 0), int(hf_config.audio_token_id) + 1)
+
+        mtp = getattr(hf_config, 'mtp', None) or {}
+        get_mtp = mtp.get if isinstance(mtp, dict) else lambda key, default=None: getattr(mtp, key, default)
+        depth = int(get_mtp('num_nextn_predict_layers', 0) or 0)
+        if get_mtp('enabled', False) and depth > 0:
+            pattern = get_mtp('hybrid_override_pattern')
+            if not pattern:
+                raise ValueError('nemo_speechlm MTP requires mtp.hybrid_override_pattern.')
+            res['hybrid_layer_pattern'] += ''.join(f'/{pattern}' for _ in range(depth))
+            res['mtp_hybrid_override_pattern'] = pattern
+            res['mtp_use_repeated_layer'] = bool(get_mtp('use_repeated_layer', False))
 
     first_k_dense_replace = res.pop('first_k_dense_replace', None)
     n_shared_experts = res.pop('n_shared_experts', None)
@@ -272,10 +325,15 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         num_layers = res['num_layers']
         layer_types = text_config.layer_types
         mlp_layer_types = text_config.mlp_layer_types
-        # `hc_mult` reaches `num_residual_streams` through config_mapping (deepseek_v4's mHC
-        # field); Megatron dev's hybrid transformer block, which expands the residual into mHC
-        # streams, reads `hc_count` for the same thing.
+        # `hc_mult` maps to `num_residual_streams` via config_mapping; Megatron dev's hybrid
+        # transformer block reads `hc_count` for the same thing.
         res['hc_count'] = res['num_residual_streams']
+        # dev splits mHC into two interfaces; the hybrid stack reads the new one.
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        tc = TransformerConfig.__dataclass_fields__
+        if 'enable_mhc_connections' in tc:
+            res['enable_mhc_connections'] = True
+            res['mhc_num_residual_streams'] = res['num_residual_streams']
         pattern = ''.join(('K' if attn == 'linear_attention' else 'D') + ('E' if mlp == 'sparse' else '-')
                           for attn, mlp in zip(layer_types, mlp_layer_types))
         res['hybrid_layer_pattern'] = pattern
@@ -297,6 +355,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
     elif llm_model_type in {'ernie4_5', 'ernie4_5_moe', 'glm4'}:
         res['rotary_interleaved'] = True
     elif hf_model_type in {'gemma4', 'gemma4_unified'}:
+        # Global defaults follow the sliding layers; `Gemma4SelfAttention` overrides them for full-attention layers.
+        res['kv_channels'], res['num_query_groups'] = get_gemma4_attention_dims(hf_config.text_config,
+                                                                                'sliding_attention')
         res['qk_layernorm'] = True
         res['window_size'] = f'{window_size - 1},0'
         window_attn_skip_freq = ','.join(['1' if lt == 'sliding_attention' else '0' for lt in layer_types])
@@ -305,6 +366,33 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = True
         res['activation_func'] = partial(F.gelu, approximate='tanh')
+    elif hf_model_type == 'mimo_v2':
+        # Hybrid full/SWA attention, asymmetric QK/V head dims, per-layer KV heads, SWA-only
+        # learnable sinks, sigmoid noaux_tc router. Input: BF16 split-q/k/v checkpoint.
+        res['layernorm_epsilon'] = hf_config.layernorm_epsilon  # HF field name is not rms_norm_eps
+        res['window_size'] = f'{window_size - 1},0'
+        pattern = [int(p) for p in hf_config.hybrid_layer_pattern]
+        # ModelConfig._eval_pattern rejects spaces; use the spaceless join like the other branches.
+        res['window_attn_skip_freq'] = '[' + ','.join(map(str, pattern)) + ']'
+        res['moe_layer_freq'] = '[' + ','.join(str(int(f)) for f in hf_config.moe_layer_freq) + ']'
+        res['moe_router_load_balancing_type'] = 'none'
+        res['moe_router_enable_expert_bias'] = True
+        # HF never updates the correction bias; freeze it so checkpoints and LoRA adapters
+        # agree on reload (no expert-bias drift).
+        res['moe_router_bias_update_rate'] = 0.0
+        res['moe_router_dtype'] = 'fp32'  # HF gate computes routing logits in fp32
+        res['apply_rope_fusion'] = False  # partial rotary + dual rope + MTP dict rope
+        res['hidden_dropout'] = 0.0
+        res['attention_value_scale'] = hf_config.attention_value_scale
+        res['swa_rope_theta'] = hf_config.swa_rope_theta
+        res['swa_num_key_value_heads'] = hf_config.swa_num_key_value_heads
+        if getattr(hf_config, 'n_group', None) in (None, 1):
+            res.pop('moe_router_num_groups', None)
+            res.pop('moe_router_group_topk', None)
+        for swa_key, full_key in (('swa_num_attention_heads', 'num_attention_heads'), ('swa_head_dim', 'head_dim'),
+                                  ('swa_v_head_dim', 'v_head_dim')):
+            if getattr(hf_config, swa_key) != getattr(hf_config, full_key):
+                raise ValueError(f'MiMo-V2 requires {swa_key} == {full_key}.')
     elif hf_model_type == 'muse_glimmer':
         # 39 sliding layers (window 2048) interleaved with 13 full-attention layers; the latter are
         # exactly the NoPE layers (`layer_rope_theta == 0`).
@@ -342,7 +430,7 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         if use_mcore_gdn:
             res['experimental_attention_variant'] = 'gated_delta_net'
         res.setdefault('linear_attention_freq', 4)
-    elif hf_model_type == 'qwen4_exp':
+    elif hf_model_type in {'qwen4_exp', 'qwen4_moe'}:
         use_mcore_gdn = get_env_args('USE_MCORE_GDN', bool, True)
         res['layernorm_zero_centered_gamma'] = True
         res['attention_output_gate'] = True
@@ -362,9 +450,8 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         eos_token_id = getattr(text_config, 'eos_token_id', None)
         if eos_token_id is not None:
             res['eos_token_id'] = eos_token_id
-        # These fields must come from the model config: ModelConfig carries no
-        # defaults for them, and a silently substituted value would corrupt the
-        # n-gram hash-table sharding/math at checkpoint conversion.
+        # These fields must come from the model config: a silently substituted value would
+        # corrupt the n-gram hash-table sharding/math at checkpoint conversion.
         _required = [
             'hc_count', 'hc_lowrank', 'ple_layer_ids', 'ple_embed_dim', 'ple_conv_kernel_size', 'ngram_size',
             'heads_per_ngram', 'ngram_vocab_size_base', 'make_ngram_vocab_size_divisible_by', 'split_ngram_parts',
@@ -373,8 +460,26 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         ]
         _missing = [k for k in _required if res.get(k) is None]
         if _missing:
-            raise ValueError(f'qwen4_exp config is missing required fields: {_missing}. '
+            raise ValueError(f'{hf_model_type} config is missing required fields: {_missing}. '
                              'They must be provided by the model config.json.')
+    elif hf_model_type == 'inkling2_loop':
+        text_config = hf_config.text_config
+        res.update(
+            position_embedding_type='none',
+            max_position_embeddings=text_config.max_position_embeddings,
+            add_qkv_bias=False,
+            add_bias_linear=False,
+            qk_layernorm=False,
+            moe_ffn_hidden_size=text_config.moe_intermediate_size,
+            num_moe_experts=text_config.n_routed_experts,
+            moe_router_topk=text_config.num_experts_per_tok,
+            moe_router_score_function='sigmoid',
+            moe_router_topk_scaling_factor=text_config.route_scale,
+            moe_router_enable_expert_bias=False,
+            moe_router_load_balancing_type='none',
+            moe_shared_expert_intermediate_size=None,
+            use_te_activation_func=True,
+        )
     elif llm_model_type == 'minimax_m2':
         res['add_qkv_bias'] = False
     elif llm_model_type == 'olmoe':
