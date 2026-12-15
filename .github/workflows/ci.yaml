@@ -49,6 +49,8 @@ jobs:
       - run: |
           pip install --no-deps -e .
           pip install -r requirements/tests.txt
+        env:
+          PIP_NO_CACHE_DIR: "1"
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
       - run: pytest ${{ github.event_name == 'schedule' && '' || '-m "not slow"' }}
