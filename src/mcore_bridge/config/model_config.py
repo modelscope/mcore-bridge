@@ -297,10 +297,8 @@ class ModelConfig(TransformerConfig):
     mtp_shared_weights: bool = False
     #: Keep MTP layers out of the optimizer (still built/loaded/exported); otherwise the DDP
     #: buffer zero-fills missing grads and weight decay silently decays the MTP weights.
+    #: Default False: a positive mtp_num_layers means built, loaded AND trained.
     mtp_freeze: bool = False
-    #: Whether the MTP loss should train: the branch runs when a forward passes labels/mtp_labels,
-    #: and RL passes labels=None, so the intent must be declared explicitly.
-    enable_mtp_training: bool = False
 
     # visual
     language_model_only: bool = False
@@ -379,10 +377,6 @@ class ModelConfig(TransformerConfig):
             # Reject rather than ignore: silently dropping these knobs leaves a run with no MTP
             # loss or export while the command line says otherwise.
             assert not self.mtp_freeze, 'mtp_freeze requires mtp_num_layers'
-            assert not self.enable_mtp_training, 'enable_mtp_training requires mtp_num_layers'
-        assert not (self.mtp_freeze and self.enable_mtp_training), \
-            'mtp_freeze and enable_mtp_training are contradictory: the first drops the MTP gradient, ' \
-            'the second asks for it. Pick one.'
         # num_nextn_predict_layers covers both standard MTP and DSpark; dspark_block_size
         # is what actually marks a DSpark checkpoint.
         if not self.dspark_block_size:
