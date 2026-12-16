@@ -74,6 +74,7 @@ def _accelerator_count() -> int:
 
 def pytest_configure(config):
     config.addinivalue_line('markers', 'slow: daily tier, may run long')
+    config.addinivalue_line('markers', 'manual: requires an explicit torchrun or dedicated environment')
     config.addinivalue_line('markers', 'accel(N): needs at least N accelerators (skip when fewer)')
 
 

@@ -28,7 +28,7 @@ def _isolate_megatron_runtime(monkeypatch):
     if 'MASTER_PORT' not in os.environ:
         # Free port per test: parallel CI slots on the same host would otherwise collide on
         # the TCPStore listen (EADDRINUSE).
-        from twinkle.utils.network import find_free_port
+        from free_port import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     for variable in _TE_ATTN_ENV_VARS:
         monkeypatch.delenv(variable, raising=False)
@@ -258,6 +258,7 @@ def _export(model_dir: str, output_dir: str, save_missing_weights: bool, mtp_num
     return output_dir
 
 
+@pytest.mark.slow
 @pytest.mark.accel(1)
 def test_dsv4_mtp_weights_restored():
     """Without Megatron MTP, every `mtp.*` tensor must come back byte-for-byte."""
@@ -277,6 +278,7 @@ def test_dsv4_mtp_weights_restored():
         assert _trunk_keys(exported), 'trunk weights missing from export'
 
 
+@pytest.mark.slow
 @pytest.mark.accel(1)
 def test_dsv4_mtp_weights_dropped_by_default():
     """With the flag off the `mtp.*` weights are dropped."""
@@ -314,6 +316,35 @@ def test_dsv4_no_duplicate_mtp_when_megatron_exports_it():
 
         assert 'mtp.0.input.main_proj.weight' not in saver.tensors
         assert torch.equal(saver.tensors['vision.encoder.weight'], source['vision.encoder.weight'])
+
+
+def _mtp_guard_loader(*, dspark_block_size=None):
+    from types import SimpleNamespace
+
+    from mcore_bridge.model.gpts.deepseek_v4 import DeepseekV4Loader
+    loader = object.__new__(DeepseekV4Loader)
+    loader.config = SimpleNamespace(
+        mtp_num_layers=1,
+        hf_config=SimpleNamespace(text_config=SimpleNamespace(dspark_block_size=dspark_block_size)),
+    )
+    return loader
+
+
+def test_dsv4_dspark_checkpoint_refuses_standard_mtp():
+    """The real V4-Flash mtp.* keys are a DSpark draft stack, not standard MTP weights."""
+    loader = _mtp_guard_loader(dspark_block_size=5)
+    with pytest.raises(NotImplementedError, match='DSpark draft stack'):
+        loader.get_mtp_block_spec(None)
+
+
+def test_dsv4_standard_mtp_requires_dev_on_0_20():
+    """0.20 cannot build the split e_proj/h_proj GPT MTP head; refuse it explicitly."""
+    from mcore_bridge.model.mtp import get_mtp_capabilities
+    if not get_mtp_capabilities().mhc_needs_hybrid_contract:
+        pytest.skip('installed megatron supports the GPT mHC MTP contract')
+    loader = _mtp_guard_loader()
+    with pytest.raises(NotImplementedError, match='requires Megatron-Core dev'):
+        loader.get_mtp_block_spec(None)
 
 
 if __name__ == '__main__':

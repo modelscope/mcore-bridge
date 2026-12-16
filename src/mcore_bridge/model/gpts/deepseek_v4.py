@@ -7,7 +7,6 @@ from functools import partial
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
@@ -106,6 +105,9 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
                               'Install `megatron-core>=0.20`, or Megatron-LM@dev.')
         with _patch_YarnRotaryEmbedding(config):
             super().__init__(config, *args, **kwargs)
+        # 0.20 renamed the dev-era o_local_groups; upstream owns its TP sharding, so alias rather than recompute.
+        if not hasattr(self, 'o_local_groups'):
+            self.o_local_groups = self.output_projection_local_groups
         # layer_types is HF-space; on HybridStack HF layer i maps to attention layer 2*i
         # (layer_number 2*i+1), so map back; on the GPT stack layer_number-1 is the HF index.
         if getattr(self.config, 'is_hybrid_model', False):
@@ -468,6 +470,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
 
 
 class DeepseekV4GPTModel(GPTModel):
+    supports_mhc_mtp_multistream = True
 
     def _init_mla_softmax_scale(self, config):
         pass
@@ -499,6 +502,22 @@ class DeepseekV4GPTModel(GPTModel):
 
 class DeepseekV4Loader(ModelLoader):
     model_cls = DeepseekV4GPTModel
+
+    def get_mtp_block_spec(self, transformer_layer_spec, vp_stage=None):
+        if self.config.mtp_num_layers:
+            hf_config = getattr(self.config, 'hf_config', None)
+            text_config = getattr(hf_config, 'text_config', hf_config)
+            if getattr(text_config, 'dspark_block_size', None):
+                raise NotImplementedError(
+                    'This DeepSeek-V4 checkpoint stores a DSpark draft stack under mtp.*, not standard '
+                    'MTP weights. Disable mtp_num_layers and use the DSpark path.')
+            from mcore_bridge.model.mtp import get_mtp_capabilities
+            if get_mtp_capabilities().mhc_needs_hybrid_contract:
+                raise NotImplementedError(
+                    'DeepSeek-V4 standard mHC MTP requires Megatron-Core dev; megatron-core 0.20 does '
+                    'not provide the split e_proj/h_proj MTP path for GPTModel. Install Megatron-Core '
+                    'from the dev branch, or disable mtp_num_layers.')
+        return super().get_mtp_block_spec(transformer_layer_spec, vp_stage=vp_stage)
 
     def _build_decoder_layer_specs(self):
         if _build_all_layer_specs is None or McoreDSv4HybridSelfAttention is object:

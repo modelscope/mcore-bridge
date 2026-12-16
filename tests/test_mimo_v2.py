@@ -945,6 +945,7 @@ def test_online_dequant_expert_subset_truncates_router(remote_dir, tmp_path):
 
 
 @requires_remote_code
+@pytest.mark.manual
 def test_parallel_tp2_online_dequant_matches_offline_tool(remote_dir, tmp_path):
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with MIMO_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
@@ -1659,6 +1660,7 @@ _TOPOLOGIES = {
 
 
 @requires_remote_code
+@pytest.mark.manual
 @pytest.mark.parametrize('topo', list(_TOPOLOGIES))
 @pytest.mark.parametrize('padding_free', ['off', 'on', 'pack'])
 def test_parallel_forward_parity(remote_dir, topo, padding_free):
@@ -1728,6 +1730,7 @@ def test_parallel_forward_parity(remote_dir, topo, padding_free):
 
 
 @requires_remote_code
+@pytest.mark.manual
 def test_parallel_tp2_roundtrip_bit_exact(remote_dir):
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with MIMO_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
@@ -1750,6 +1753,7 @@ def test_parallel_tp2_roundtrip_bit_exact(remote_dir):
 
 
 @requires_remote_code
+@pytest.mark.manual
 def test_parallel_tp2_sp_gradient_parity(remote_dir):
     """Replicated params (LN/router) must accumulate the full token set under SP (param.sequence_parallel)."""
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2_sp':

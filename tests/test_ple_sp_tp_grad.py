@@ -169,6 +169,9 @@ def _worker(rank, tp_size, init_file, layout, fused, lora=False):
     # first cuBLAS handle so the reference comparison can use tight tolerances.
     os.environ['NVIDIA_TF32_OVERRIDE'] = '0'
     os.environ['PLE_FUSED_KERNEL'] = fused
+    # _layer fills the TP-sharded GPU table row range by row range; the product default keeps the
+    # n-gram table host-resident, where no ngram_embedding module is constructed at all.
+    os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = '0'
     torch.cuda.set_device(rank)
     device = torch.device('cuda', rank)
     dist.init_process_group(

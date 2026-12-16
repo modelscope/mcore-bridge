@@ -58,9 +58,9 @@ class MtpCapabilities:
     has_roll_context: bool = False
     has_mhc_multistream: bool = False
 
-    # 0.20 builds the split e_proj/h_proj only under `enable_mhc_connections` (which also
-    # demands the HybridStack MTP contract); dev selects them from `enable_hyper_connections`.
-    split_projection_from_hyper_connections: bool = False
+    # 0.20 selects the split e_proj/h_proj from `enable_mhc_connections`, and its layer __init__
+    # accepts that flag only together with the HybridModel MTP contract the GPT path never passes.
+    mhc_needs_hybrid_contract: bool = False
 
     fingerprint: str = ''
 
@@ -96,12 +96,9 @@ def get_mtp_capabilities() -> MtpCapabilities:
     ckpt = _params(getattr(McoreMultiTokenPredictionLayer, '_checkpointed_forward', None))
     block_fwd = _params(McoreMultiTokenPredictionBlock.forward)
     has_roll_context = hasattr(_mtp_mod, 'MTPSequenceRollContext')
-    try:
-        layer_init_src = inspect.getsource(McoreMultiTokenPredictionLayer.__init__)
-    except (OSError, TypeError):
-        layer_init_src = ''
-    split_projection_from_hyper_connections = ('self.mhc_enabled = self.config.enable_hyper_connections'
-                                               in layer_init_src)
+    layer_init = _params(McoreMultiTokenPredictionLayer.__init__)
+    mhc_needs_hybrid_contract = ('enable_mhc_connections' in tc and 'mtp_layer_pattern' in layer_init
+                                 and 'hybrid_submodules' in layer_init)
 
     caps = MtpCapabilities(
         has_detach_heads='mtp_detach_heads' in tc,
@@ -116,14 +113,14 @@ def get_mtp_capabilities() -> MtpCapabilities:
         block_forward_params=block_fwd,
         has_roll_context=has_roll_context,
         has_mhc_multistream='mhc_multistream' in block_fwd,
-        split_projection_from_hyper_connections=split_projection_from_hyper_connections,
+        mhc_needs_hybrid_contract=mhc_needs_hybrid_contract,
         fingerprint=(f'pm={"padding_mask" in layer_fwd} ckpt_pm={"padding_mask" in ckpt} '
                      f'roll_ctx={has_roll_context} mhc={"mhc_multistream" in block_fwd} '
                      f'hybrid_pat={"mtp_hybrid_override_pattern" in tc} '
                      f'early_bwd={"mtp_loss_early_backward" in tc} '
                      f'keep_bf16={"keep_mtp_in_bf16" in tc} '
                      f'layer_input_mask={"mtp_input_mask" in emb_fwd} '
-                     f'split_proj={split_projection_from_hyper_connections}'),
+                     f'mhc_contract={mhc_needs_hybrid_contract}'),
     )
     logger.debug(f'MTP capabilities: {caps.fingerprint}')
     return caps
@@ -216,11 +213,17 @@ def _unflatten(schema, tensors):
     return schema
 
 
+def _replace_config_references(module, old_config, new_config) -> None:
+    for child in module.modules():
+        if getattr(child, 'config', None) is old_config:
+            child.config = new_config
+
+
 class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     """Upstream MTP layer + bridge input semantics.
 
-    Overrides ``__init__`` (eh_proj FP8 exclusion, fused-RoPE disable, extras
-    wrapper), ``_get_embeddings`` (precomputed decoder input), ``forward``
+    Overrides ``__init__`` (mHC contract adaptation, eh_proj FP8 exclusion, fused-RoPE disable,
+    extras wrapper), ``_get_embeddings`` (precomputed decoder input), ``forward``
     (depth-shifted RoPE, kwargs filtering) and ``_checkpointed_forward``
     (bridge-owned only where the upstream contract is broken).
     """
@@ -233,18 +236,48 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     _bridge_block: Optional['MultiTokenPredictionBlock'] = None
 
     def __init__(self, config, submodules, *args, **kwargs):
+        # 0.20 selects the split e_proj/h_proj branch from `enable_mhc_connections`, then demands
+        # the HybridModel MTP contract the GPT path never passes. Build a split head through the
+        # fused branch with a placeholder, then rebuild the two projections below.
+        split_head = getattr(submodules, 'e_proj', None) is not None
+        eh_spec = getattr(submodules, 'eh_proj', None)
+        # Any hybrid arg means the caller is on the HybridModel path: leave it to upstream, including
+        # its own error when only one of the pair is given.
+        hybrid_path = kwargs.get('mtp_layer_pattern') is not None or kwargs.get('hybrid_submodules') is not None
+        adapt_mhc = get_mtp_capabilities().mhc_needs_hybrid_contract and not hybrid_path and split_head
+        runtime_config = config
+        build_config = config
+        if adapt_mhc:
+            build_config = copy.copy(config)
+            build_config.enable_mhc_connections = False
+            from megatron.core.transformer.identity_op import IdentityOp
+            submodules = copy.copy(submodules)
+            # Placeholder only: keeps the fused branch from calling build_module(None).
+            submodules.eh_proj = IdentityOp
+
         # SEMANTICS: keep eh_proj out of fp8 init and autocast (legacy parity); rebuilt outside
         # fp8_model_init so its weights stay BF16.
-        need_eh_fix = (getattr(submodules, 'eh_proj', None) is not None and getattr(config, 'fp8_param', False))
+        need_eh_fix = (eh_spec is not None and getattr(build_config, 'fp8_param', False))
         if need_eh_fix:
             saved_eh = submodules.eh_proj
             from megatron.core.transformer.identity_op import IdentityOp
             submodules.eh_proj = IdentityOp
         try:
-            super().__init__(config, submodules, *args, **kwargs)
+            super().__init__(build_config, submodules, *args, **kwargs)
         finally:
             if need_eh_fix:
                 submodules.eh_proj = saved_eh
+
+        if adapt_mhc:
+            _replace_config_references(self, build_config, runtime_config)
+            self.config = runtime_config
+
+        if adapt_mhc:
+            self.eh_proj = None
+            self.e_proj = self._build_split_projection(submodules.e_proj, 'e_proj', kwargs)
+            self.h_proj = self._build_split_projection(submodules.h_proj, 'h_proj', kwargs)
+            # 0.20 postprocesses in the layer and again in the block; dev only does the latter.
+            self.mhc_enabled = True
 
         if need_eh_fix:
             import transformer_engine
@@ -297,6 +330,26 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                 return inner_orig_forward(*a, **kw)
 
             inner.forward = _inner_forward_with_extras
+
+    def _build_split_projection(self, spec, suffix, init_kwargs):
+        """Build one H->H column-parallel projection the way upstream's mHC branch does."""
+        from megatron.core.transformer.spec_utils import build_module
+        pg_collection = init_kwargs.get('pg_collection')
+        name = init_kwargs.get('name')
+        return build_module(
+            spec,
+            self.config.hidden_size,
+            self.config.hidden_size,
+            tp_comm_buffer_name=f'mtp_{suffix}',
+            name=(name + '.' + suffix) if name is not None else None,
+            config=self.config,
+            init_method=self.config.init_method,
+            gather_output=False,
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+            tp_group=pg_collection.tp if pg_collection is not None else None,
+            pg_collection=pg_collection)
 
     def _get_inner_layer_kwargs(self, input_ids, position_ids):
         """Model-specific rolled inputs the inner transformer layer needs per depth."""

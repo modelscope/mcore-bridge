@@ -133,6 +133,19 @@ def _distributed_session():
         torch.distributed.destroy_process_group()
 
 
+@pytest.fixture(scope='module', autouse=True)
+def _gpu_ngram_table():
+    """The round-trip needs the GPU n-gram table: with the host-resident default, export_weights
+    omits the table and its hash buffers, so re-importing the export cannot restore them."""
+    previous = os.environ.get('NGRAM_EMBEDDING_CPU_OFFLOAD')
+    os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = '0'
+    yield
+    if previous is None:
+        os.environ.pop('NGRAM_EMBEDDING_CPU_OFFLOAD', None)
+    else:
+        os.environ['NGRAM_EMBEDDING_CPU_OFFLOAD'] = previous
+
+
 @contextmanager
 def _parallel_context(tp=1, pp=1, ep=1):
     if not torch.cuda.is_available():
@@ -327,6 +340,7 @@ def test_qwen4exp_shared_mtp_recompute_restores_each_depth_ids(monkeypatch):
         assert not hasattr(layer, '_mtp_position_ids')
 
 
+@pytest.mark.manual
 def test_qwen4exp_mtp_pp2_forward_backward():
     """PP transports both n*H gated-HC states and the H-wide embedding needed by MTP."""
     if os.environ.get('QWEN4EXP_MTP_PARALLEL_TEST') != 'pp2':

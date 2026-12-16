@@ -26,7 +26,7 @@ from typing import Optional, Tuple
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_logger, roll_tensor
 
-from .mtp import prepare_mtp_loss_mask, process_mtp_loss
+from .mtp import _replace_config_references, prepare_mtp_loss_mask, process_mtp_loss
 from .rope import dynamic_rope_update, get_rope_inv_freq
 
 logger = get_logger()
@@ -127,6 +127,7 @@ class PeftHeadShardedStateDictMixin:
 class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
     config: ModelConfig
     extra_forward_keys = []
+    supports_mhc_mtp_multistream = False
 
     def __init__(
         self,
@@ -150,8 +151,17 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
         # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
         _share_embed_output = not config.untie_embeddings_and_output_weights and config.task_type != 'seq_cls'
+        # 0.20's GPTModel rejects mHC + PP>1 + MTP because upstream contracts the residual before the
+        # MTP block. Only models that explicitly transport the multi-stream may bypass that guard.
+        bypass_mhc_guard = (
+            self.supports_mhc_mtp_multistream and getattr(config, 'enable_mhc_connections', False)
+            and config.pipeline_model_parallel_size > 1 and config.mtp_num_layers)
+        build_config = config
+        if bypass_mhc_guard:
+            build_config = copy.copy(config)
+            build_config.enable_mhc_connections = False
         super().__init__(
-            config,
+            build_config,
             transformer_layer_spec,
             vocab_size,
             config.max_position_embeddings,
@@ -163,6 +173,14 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             mtp_block_spec=mtp_block_spec,
             vp_stage=vp_stage,
         )
+        if bypass_mhc_guard:
+            _replace_config_references(self, build_config, config)
+            self.config = config
+            decoder = getattr(self, 'decoder', None)
+            if hasattr(decoder, 'mhc_recompute_enabled'):
+                decoder.mhc_recompute_enabled = (
+                    config.enable_mhc_connections and config.recompute_granularity == 'selective'
+                    and 'mhc' in config.recompute_modules)
         if config.multi_latent_attention:
             self.rotary_pos_emb = RotaryEmbedding(
                 kv_channels=config.qk_pos_emb_head_dim,

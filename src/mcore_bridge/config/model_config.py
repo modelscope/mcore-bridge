@@ -113,6 +113,38 @@ def tuple_type(x):
     return tuple(int(i) for i in x.strip('()').split(','))
 
 
+def _resolve_dsa_kernel_backend() -> str:
+    """The fused backend megatron auto-selects for dsv4_hybrid, or the PyTorch fallback it documents.
+
+    flash_mla and cudnn-frontend's DSA are optional kernel packages, so a release image may lack
+    them; megatron then rejects the config instead of falling back on its own.
+    """
+    try:
+        from megatron.core.utils import _missing_cudnn_dsa_kernel_dependencies
+    except ImportError:
+        _missing_cudnn_dsa_kernel_dependencies = None
+    if _missing_cudnn_dsa_kernel_dependencies is not None:
+        missing = _missing_cudnn_dsa_kernel_dependencies()
+    else:
+        # Pre-0.20 ships no helper: probe the same two optional kernel packages.
+        missing = []
+        try:
+            from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+        except ImportError:
+            missing.append('flash_mla')
+        try:
+            from cudnn import DSA  # noqa: F401
+        except ImportError:
+            missing.append('cudnn-frontend DSA')
+    if missing:
+        get_logger().warning_once(
+            f'DSA fused kernels unavailable ({", ".join(missing)}); using dsa_kernel_backend=none '
+            '(the PyTorch fallback). Packed DSv4 attention requires dsa_kernel_backend=cudnn, so '
+            'keep packing off until those packages are installed.')
+        return 'none'
+    return 'cudnn'
+
+
 @dataclass
 class ModelConfig(TransformerConfig):
     mcore_model_type: Optional[str] = None  # Inferred from hf_model_type by default
@@ -415,6 +447,29 @@ class ModelConfig(TransformerConfig):
             # multi_latent_attention uses interleave (is_neox_style=False).
             # deepseek-v32 indexer: non-interleave; glm-5 indexer: interleave.
             self.rotary_interleaved = False
+        # megatron 0.20 builds linear_proj from output_projection_* while the conversion reads the
+        # dev-era o_* aliases, so both spellings must carry whichever value the caller set.
+        for alias, canonical in (('o_groups', 'output_projection_groups'), ('o_lora_rank',
+                                                                            'output_projection_lora_rank')):
+            default = self.__dataclass_fields__[alias].default
+            alias_value, canonical_value = getattr(self, alias), getattr(self, canonical)
+            if alias_value == canonical_value:
+                continue
+            if alias_value == default:
+                setattr(self, alias, canonical_value)
+            elif canonical_value == default:
+                setattr(self, canonical, alias_value)
+            else:
+                raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
+                                 'under two names; set only one of them.')
+        # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
+        # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
+        # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.
+        if (self.experimental_attention_variant == 'dsv4_hybrid'
+                and 'dsa_kernel_backend' in TransformerConfig.__dataclass_fields__
+                and 'apply_dsa_kernel_fusion' not in TransformerConfig.__dataclass_fields__
+                and self.dsa_kernel_backend is None):
+            self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
         super().__post_init__()
 
         self._check_npu()

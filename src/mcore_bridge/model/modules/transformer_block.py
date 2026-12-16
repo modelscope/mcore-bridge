@@ -19,6 +19,14 @@ try:
 except ImportError:
     pass
 
+try:
+    from megatron.core.transformer.module import mark_keep_in_fp32
+except ImportError:
+    # Megatron >= 0.20 helper; before it the block builds hc_head_* itself, so this stays unused.
+    def mark_keep_in_fp32(tensor):
+        tensor.keep_in_fp32 = True
+        return tensor
+
 
 class _TensorIdx:
     """Sentinel that marks a position in the flatten schema as a tensor index."""
@@ -67,6 +75,22 @@ def _checkpoint_unflatten(schema, tensors):
 
 # Code borrowed from NVIDIA/Megatron-LM
 class TransformerBlock(McoreTransformerBlock):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # megatron 0.20 replaced the learned mHC head with a parameter-free mean, but DSv4's checkpoint
+        # carries hc_head_* and this block's forward contracts with them. Own them unless already built.
+        if (getattr(self.config, 'enable_hyper_connections', False) and self.has_final_layernorm_in_this_stage()
+                and not hasattr(self, 'hc_head_fn')):
+            hc_mult = self.config.num_residual_streams
+            hc_dim = self.config.hidden_size * hc_mult
+            self.hc_head_fn = mark_keep_in_fp32(torch.nn.Parameter(torch.randn(hc_mult, hc_dim)))
+            self.hc_head_base = mark_keep_in_fp32(torch.nn.Parameter(torch.zeros(hc_mult)))
+            self.hc_head_scale = mark_keep_in_fp32(torch.nn.Parameter(torch.ones(1)))
+            torch.nn.init.xavier_uniform_(self.hc_head_fn)
+            if self.config.sequence_parallel:
+                for param in (self.hc_head_fn, self.hc_head_base, self.hc_head_scale):
+                    param.sequence_parallel = True
 
     def _checkpointed_forward(
         self,
@@ -341,8 +365,8 @@ class TransformerBlock(McoreTransformerBlock):
         # Expand hidden states for hyper connections at the start of the block
         # Only expand at the first PP stage; subsequent stages receive n-stream from previous stage
         if enable_hyper_connections and self.pre_process:
-            hidden_states = HyperConnectionModule.input_expand(hidden_states,
-                                                               self.num_residual_streams)  # [s, b, C] -> [s, b, n*C]
+            # [s, b, C] -> [s, b, n*C]
+            hidden_states = HyperConnectionModule.input_expand(hidden_states, self.config.num_residual_streams)
         elif enable_gated_hc and self.pre_process:
             hidden_states = hidden_states.repeat(1, 1, hc_count)  # [s, b, C] -> [s, b, n*C]
 

@@ -33,7 +33,7 @@ def _free_master_port(monkeypatch):
     # Pick the port at execution time (not collection) to shrink the free-port TOCTOU window;
     # an externally pinned MASTER_PORT is honoured.
     if 'MASTER_PORT' not in os.environ:
-        from twinkle.utils.network import find_free_port
+        from free_port import find_free_port
         monkeypatch.setenv('MASTER_PORT', str(find_free_port()))
     yield
 
@@ -120,6 +120,7 @@ def _load_exported(output_dir: str):
     return state_dict
 
 
+@pytest.mark.slow
 def test_save_missing_weights():
     """The injected weights must reappear byte-for-byte when the flag is on."""
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -134,6 +135,7 @@ def test_save_missing_weights():
         assert 'model.layers.0.self_attn.q_proj.weight' in state_dict
 
 
+@pytest.mark.slow
 def test_save_missing_weights_disabled():
     """With the flag off the behaviour is unchanged: the extra weights are dropped."""
     with tempfile.TemporaryDirectory() as tmp_dir:

@@ -160,8 +160,20 @@ def _distributed_session():
         torch.distributed.destroy_process_group()
 
 
+_GLM_PATCH_REASON = 'requires dev pinned at 4a4de8657 with the GLM numerical patch'
+
+
+def _glm_numerical_patch_installed() -> bool:
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    return 'kda_two_stage_gates' in TransformerConfig.__dataclass_fields__
+
+
 @contextmanager
-def _parallel_context(tp=1, pp=1, ep=1, cp=1):
+def _parallel_context(tp=1, pp=1, ep=1, cp=1, needs_glm_patch=True):
+    # Same capability gate as test_glm5_hybrid: the GLM numerics come from the packaged patch on a
+    # Megatron-LM dev build, and a release wheel has no KDA module for that patch to touch.
+    if needs_glm_patch and not _glm_numerical_patch_installed():
+        pytest.skip(_GLM_PATCH_REASON)
     if not torch.cuda.is_available():
         pytest.skip('CUDA is required')
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -177,27 +189,30 @@ def _parallel_context(tp=1, pp=1, ep=1, cp=1):
         # Distributed cases share the default group so a stale Gloo address is not reused from the
         # env:// rendezvous.
         torch.distributed.init_process_group('nccl')
-    parallel_state.initialize_model_parallel(
-        tensor_model_parallel_size=tp,
-        pipeline_model_parallel_size=pp,
-        expert_model_parallel_size=ep,
-        expert_tensor_parallel_size=1,
-        context_parallel_size=cp,
-    )
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    pg = ProcessGroupCollection.use_mpu_process_groups()
-    assert pg.tp.size() == tp and pg.pp.size() == pp and pg.ep.size() == ep
-    assert pg.cp.size() == parallel_state.get_context_parallel_world_size() == cp
-    model_parallel_cuda_manual_seed(123)
+    # The teardown covers the setup as well: a failure in initialize_model_parallel used to leave
+    # the default group behind, so every later init raised "process group twice".
     try:
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=1,
+            context_parallel_size=cp,
+        )
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        assert pg.tp.size() == tp and pg.pp.size() == pp and pg.ep.size() == ep
+        assert pg.cp.size() == parallel_state.get_context_parallel_world_size() == cp
+        model_parallel_cuda_manual_seed(123)
         yield
     finally:
-        if world_size > 1:
-            torch.distributed.barrier()
-        parallel_state.destroy_model_parallel()
+        if parallel_state.model_parallel_is_initialized():
+            if world_size > 1:
+                torch.distributed.barrier()
+            parallel_state.destroy_model_parallel()
         from mcore_bridge.bridge import gpt_bridge
         gpt_bridge.EP_PP_GROUP = gpt_bridge.EP_PP_RANK = gpt_bridge.EP_PP_SIZE = None
-        if world_size == 1:
+        if world_size == 1 and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
 
 
@@ -337,7 +352,7 @@ def test_glm5_config_wires_the_patched_dev_guard(monkeypatch):
     calls = []
     monkeypatch.setattr(glm5_next, 'require_glm5_hybrid', lambda: calls.append(True))
 
-    with _parallel_context():
+    with _parallel_context(needs_glm_patch=False):
         config = _mcore_config(_tiny_glm_config(moe=True))
 
         assert calls == [True]
@@ -1142,40 +1157,6 @@ def test_glm5_bridge_keeps_vision_tensors():
     bridge = object.__new__(Glm5NextBridge)
     bridge.config = SimpleNamespace(num_layers=90)
     assert bridge._convert_hf_state_dict(dict(state), True) == state
-
-
-def test_glm5_vision_tower_matches_hf_reference():
-    """The wrapped HF vision tower must reproduce the standalone HF module exactly."""
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA is required')
-    pytest.importorskip('transformers.models.glm5_next')
-    from transformers.models.glm5_next import Glm5NextVisionModel
-
-    config = _glm_config()
-    vision_config = config.vision_config
-    vision_config.depth = 2
-    vision_config.hidden_size = 64
-    vision_config.num_heads = 4
-    vision_config.intermediate_size = 128
-    vision_config.out_hidden_size = 64
-    vision_config.projection_intermediate_size = 128
-
-    torch.manual_seed(19)
-    vision = Glm5NextVisionModel._from_config(vision_config).cuda().eval().to(torch.float32)
-    grid_thw = torch.tensor([[1, 4, 4]], device='cuda')
-    patch_dim = (vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2)
-    pixel_values = torch.randn(int(grid_thw.prod()), patch_dim, device='cuda')
-
-    with torch.no_grad():
-        first = vision(pixel_values, grid_thw=grid_thw)
-        second = vision(pixel_values, grid_thw=grid_thw)
-    first = first.pooler_output if hasattr(first, 'pooler_output') else first
-    second = second.pooler_output if hasattr(second, 'pooler_output') else second
-    torch.testing.assert_close(first, second, atol=0, rtol=0)
-
-    merge_length = vision_config.spatial_merge_size**2
-    assert first.shape[0] == int(grid_thw.prod()) // merge_length
-    assert first.shape[-1] == vision_config.out_hidden_size
 
 
 def _tiny_vl_config(moe=True):

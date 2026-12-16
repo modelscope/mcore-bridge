@@ -149,6 +149,9 @@ class MultimodalGPTModel(MegatronModule):
         if needs_split:
             input_ids = split_cp_inputs(
                 input_ids, getattr(packed_seq_params, 'cu_seqlens_q', None), dim=1, cp_partition_mode=cp_partition_mode)
+        # Only forward a control the caller supplied: the EVS path drops loss_mask after folding it
+        # into the compressed labels, and re-injecting None would hand the decoder a mask it never got.
+        controls = {} if loss_mask is None else {'loss_mask': loss_mask}
         return self.language_model(
             input_ids=input_ids,
             position_ids=position_ids,
@@ -159,8 +162,8 @@ class MultimodalGPTModel(MegatronModule):
             inference_params=inference_params,
             packed_seq_params=packed_seq_params,
             runtime_gather_output=runtime_gather_output,
-            loss_mask=loss_mask,
             extra_block_kwargs=kwargs,
+            **controls,
         )
 
     def set_input_tensor(self, input_tensor: torch.Tensor) -> None:

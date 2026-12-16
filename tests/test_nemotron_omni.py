@@ -376,6 +376,31 @@ def test_canonical_parser_and_registration():
     assert MODEL_MAPPING['nemotron_h_omni'].loader is omni.NemotronH_OmniLoader
 
 
+def _radio_qkv_paths():
+    """Module paths of RADIO's three qkv projections under ``encoder.layer.N.``.
+
+    transformers respelled them (5.16: attention.attention.query/key/value; 5.20: attention.q_proj/
+    k_proj/v_proj), so read the official mapping the bridge converts with rather than pin a spelling.
+    """
+    from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    from transformers.core_model_loading import WeightConverter
+    for transform in get_checkpoint_conversion_mapping('radio') or []:
+        if isinstance(transform, WeightConverter) and 'attn.qkv' in transform.source_patterns:
+            return list(transform.target_patterns)
+    raise AssertionError('transformers declares no RADIO attn.qkv conversion')
+
+
+_RADIO_QKV_PATHS = _radio_qkv_paths()
+
+
+def _radio_proj(radio, index):
+    """The index-th qkv projection (0=query, 1=key, 2=value) of the fixture's single block."""
+    node = radio.encoder.layer[0]
+    for segment in _RADIO_QKV_PATHS[index].split('.'):
+        node = getattr(node, segment)
+    return node
+
+
 class RadioFixture(PreTrainedModel):
     config_class = PretrainedConfig
 
@@ -389,10 +414,14 @@ class RadioFixture(PreTrainedModel):
         super().__init__(cfg)
         self.encoder = torch.nn.Module()
         self.encoder.layer = torch.nn.ModuleList([torch.nn.Module()])
-        attention = self.encoder.layer[0].attention = torch.nn.Module()
-        attention.attention = torch.nn.Module()
-        for name in ('query', 'key', 'value'):
-            setattr(attention.attention, name, torch.nn.Linear(4, 4, bias=False))
+        for path in _RADIO_QKV_PATHS:
+            parent = self.encoder.layer[0]
+            segments = path.split('.')
+            for segment in segments[:-1]:
+                if not hasattr(parent, segment):
+                    setattr(parent, segment, torch.nn.Module())
+                parent = getattr(parent, segment)
+            setattr(parent, segments[-1], torch.nn.Linear(4, 4, bias=False))
 
 
 def _bridge():
@@ -426,8 +455,8 @@ def test_radio_root_modules_to_save_full_export():
     radio = ModulesToSaveWrapper(RadioFixture(), 'default')
     radio.update('inactive')
     with torch.no_grad():
-        radio.modules_to_save.default.encoder.layer[0].attention.attention.query.weight.fill_(7.)
-        radio.modules_to_save.inactive.encoder.layer[0].attention.attention.query.weight.fill_(99.)
+        _radio_proj(radio.modules_to_save.default, 0).weight.fill_(7.)
+        _radio_proj(radio.modules_to_save.inactive, 0).weight.fill_(99.)
     state = _bridge()._set_module(radio, {}, 'vision_model.', False)
     key = 'vision_model.radio_model.model.blocks.0.attn.qkv.weight'
     assert set(state) == {key}
@@ -437,9 +466,10 @@ def test_radio_root_modules_to_save_full_export():
 def test_radio_full_export_unmerged_and_merged_lora():
     _skip_without_omni_transformers()
     from peft import LoraConfig, get_peft_model
-    model = get_peft_model(RadioFixture(), LoraConfig(target_modules=['query'], r=2, lora_alpha=2))
+    model = get_peft_model(RadioFixture(),
+                           LoraConfig(target_modules=[_RADIO_QKV_PATHS[0].split('.')[-1]], r=2, lora_alpha=2))
     radio = model.base_model.model
-    query = radio.encoder.layer[0].attention.attention.query
+    query = _radio_proj(radio, 0)
     with torch.no_grad():
         query.lora_A.default.weight.fill_(1.)
         query.lora_B.default.weight.fill_(0.5)
@@ -541,6 +571,7 @@ def _official_objects():
     return namespace
 
 
+@pytest.mark.manual
 @pytest.mark.parametrize('frames', [(2, 2), (3, 2), (3, 3)])
 @pytest.mark.parametrize('prune', [False, True])
 def test_official_projector_clip_isolation_rectangular_grid(frames, prune):
