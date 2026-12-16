@@ -462,10 +462,13 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
-        # megatron 0.20+ auto-selects the fused cuDNN DSA backend and then rejects the config when its
-        # optional kernels are absent; resolve an unset choice to one this environment can run.
+        # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
+        # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
+        # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.
         if (self.experimental_attention_variant == 'dsv4_hybrid'
-                and 'dsa_kernel_backend' in TransformerConfig.__dataclass_fields__ and self.dsa_kernel_backend is None):
+                and 'dsa_kernel_backend' in TransformerConfig.__dataclass_fields__
+                and 'apply_dsa_kernel_fusion' not in TransformerConfig.__dataclass_fields__
+                and self.dsa_kernel_backend is None):
             self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
         super().__post_init__()
 

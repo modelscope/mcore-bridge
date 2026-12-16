@@ -503,6 +503,22 @@ class DeepseekV4GPTModel(GPTModel):
 class DeepseekV4Loader(ModelLoader):
     model_cls = DeepseekV4GPTModel
 
+    def get_mtp_block_spec(self, transformer_layer_spec, vp_stage=None):
+        if self.config.mtp_num_layers:
+            hf_config = getattr(self.config, 'hf_config', None)
+            text_config = getattr(hf_config, 'text_config', hf_config)
+            if getattr(text_config, 'dspark_block_size', None):
+                raise NotImplementedError(
+                    'This DeepSeek-V4 checkpoint stores a DSpark draft stack under mtp.*, not standard '
+                    'MTP weights. Disable mtp_num_layers and use the DSpark path.')
+            from mcore_bridge.model.mtp import get_mtp_capabilities
+            if get_mtp_capabilities().mhc_needs_hybrid_contract:
+                raise NotImplementedError(
+                    'DeepSeek-V4 standard mHC MTP requires Megatron-Core dev; megatron-core 0.20 does '
+                    'not provide the split e_proj/h_proj MTP path for GPTModel. Install Megatron-Core '
+                    'from the dev branch, or disable mtp_num_layers.')
+        return super().get_mtp_block_spec(transformer_layer_spec, vp_stage=vp_stage)
+
     def _build_decoder_layer_specs(self):
         if _build_all_layer_specs is None or McoreDSv4HybridSelfAttention is object:
             raise NotImplementedError(

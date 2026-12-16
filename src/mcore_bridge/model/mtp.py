@@ -213,40 +213,6 @@ def _unflatten(schema, tensors):
     return schema
 
 
-def _plain_inner_spec(submodules):
-    """A fused (non-mHC) MTP head must not inherit the backbone's hyper-connection inner layer.
-
-    0.20's HyperConnectionTransformerLayer takes no ``is_mtp_layer``, which the GPT MTP path always
-    passes, and the head's checkpoint carries no per-layer hyper-connection weights either.
-    """
-    from megatron.core.transformer.identity_op import IdentityOp
-
-    from mcore_bridge.model.modules.transformer_layer import TransformerLayer
-    inner = copy.copy(submodules.mtp_model_layer)
-    inner.module = TransformerLayer
-    inner.submodules = copy.copy(inner.submodules)
-    for field in vars(inner.submodules):
-        if field.endswith('hyper_connection'):
-            setattr(inner.submodules, field, IdentityOp)
-    return inner
-
-
-def _accepts(fn, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (ValueError, TypeError):
-        return True
-    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def _is_hyper_connection_layer(module) -> bool:
-    try:
-        from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
-    except ImportError:
-        return False
-    return isinstance(module, type) and issubclass(module, HyperConnectionTransformerLayer)
-
-
 def _replace_config_references(module, old_config, new_config) -> None:
     for child in module.modules():
         if getattr(child, 'config', None) is old_config:
@@ -270,35 +236,24 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     _bridge_block: Optional['MultiTokenPredictionBlock'] = None
 
     def __init__(self, config, submodules, *args, **kwargs):
-        # The head's projection layout is declared by its spec, not by the backbone's HC flag: 0.20
-        # would otherwise demand the HybridModel MTP contract, which the GPT path never passes.
+        # 0.20 selects the split e_proj/h_proj branch from `enable_mhc_connections`, then demands
+        # the HybridModel MTP contract the GPT path never passes. Build a split head through the
+        # fused branch with a placeholder, then rebuild the two projections below.
         split_head = getattr(submodules, 'e_proj', None) is not None
         eh_spec = getattr(submodules, 'eh_proj', None)
         # Any hybrid arg means the caller is on the HybridModel path: leave it to upstream, including
         # its own error when only one of the pair is given.
         hybrid_path = kwargs.get('mtp_layer_pattern') is not None or kwargs.get('hybrid_submodules') is not None
-        adapt_mhc = (
-            get_mtp_capabilities().mhc_needs_hybrid_contract and not hybrid_path
-            and (split_head or getattr(config, 'enable_mhc_connections', False)))
+        adapt_mhc = get_mtp_capabilities().mhc_needs_hybrid_contract and not hybrid_path and split_head
         runtime_config = config
         build_config = config
         if adapt_mhc:
             build_config = copy.copy(config)
             build_config.enable_mhc_connections = False
-            if split_head:
-                from megatron.core.transformer.identity_op import IdentityOp
-                submodules = copy.copy(submodules)
-                # Placeholder only: keeps the fused branch from calling build_module(None).
-                submodules.eh_proj = IdentityOp
-
-        # Independent of the mHC flag: the GPT MTP path always passes is_mtp_layer, which 0.20's
-        # HyperConnectionTransformerLayer does not accept, and a fused head has no HC inner weights.
-        if not hybrid_path and not split_head:
-            inner = getattr(submodules, 'mtp_model_layer', None)
-            module = getattr(inner, 'module', None)
-            if module is not None and not _accepts(module, 'is_mtp_layer') and _is_hyper_connection_layer(module):
-                submodules = copy.copy(submodules)
-                submodules.mtp_model_layer = _plain_inner_spec(submodules)
+            from megatron.core.transformer.identity_op import IdentityOp
+            submodules = copy.copy(submodules)
+            # Placeholder only: keeps the fused branch from calling build_module(None).
+            submodules.eh_proj = IdentityOp
 
         # SEMANTICS: keep eh_proj out of fp8 init and autocast (legacy parity); rebuilt outside
         # fp8_model_init so its weights stay BF16.
@@ -317,7 +272,7 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
             _replace_config_references(self, build_config, runtime_config)
             self.config = runtime_config
 
-        if adapt_mhc and split_head:
+        if adapt_mhc:
             self.eh_proj = None
             self.e_proj = self._build_split_projection(submodules.e_proj, 'e_proj', kwargs)
             self.h_proj = self._build_split_projection(submodules.h_proj, 'h_proj', kwargs)
@@ -681,11 +636,6 @@ class MultiTokenPredictionBlock(McoreMultiTokenPredictionBlock):
                              'output by 1 + mtp_num_layers, which only matches when no offset chunks are prepended.')
         hs_list = list(torch.chunk(hidden_states, 1 + offset, dim=0))
         hs = hs_list[offset]
-
-        # A fused head consumes the contracted hidden state like lm_head does; only an mHC-aware head
-        # (split e_proj/h_proj) can consume the pre-contraction multi-stream tensor.
-        if mhc_multistream is not None and not getattr(self.layers[0], 'mhc_enabled', False):
-            mhc_multistream = None
 
         if mhc_multistream is not None:
             mhc_chunks = list(torch.chunk(mhc_multistream, 1 + offset, dim=0))
