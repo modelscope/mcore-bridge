@@ -359,6 +359,9 @@ def test_dsv4_mtp_builds_over_a_hyper_connection_backbone():
     ``is_mtp_layer``. The DSv4 head is fused with a plain inner block, so the bridge must adapt both
     rather than refuse, and must still own the learned hc_head_* the checkpoint carries."""
     model = _build_tiny_dsv4_mtp()
+    assert model.config.enable_mhc_connections is True
+    assert model.decoder.config is model.config
+    assert model.mtp.layers[0].config is model.config
     assert len(model.mtp.layers) == 1
     head = model.mtp.layers[0]
     assert head.eh_proj is not None, 'the fused eh_proj the checkpoint stores was not built'

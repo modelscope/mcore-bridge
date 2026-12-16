@@ -239,6 +239,20 @@ def _accepts(fn, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _is_hyper_connection_layer(module) -> bool:
+    try:
+        from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer
+    except ImportError:
+        return False
+    return isinstance(module, type) and issubclass(module, HyperConnectionTransformerLayer)
+
+
+def _replace_config_references(module, old_config, new_config) -> None:
+    for child in module.modules():
+        if getattr(child, 'config', None) is old_config:
+            child.config = new_config
+
+
 class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
     """Upstream MTP layer + bridge input semantics.
 
@@ -266,9 +280,11 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         adapt_mhc = (
             get_mtp_capabilities().mhc_needs_hybrid_contract and not hybrid_path
             and (split_head or getattr(config, 'enable_mhc_connections', False)))
+        runtime_config = config
+        build_config = config
         if adapt_mhc:
-            config = copy.copy(config)
-            config.enable_mhc_connections = False
+            build_config = copy.copy(config)
+            build_config.enable_mhc_connections = False
             if split_head:
                 from megatron.core.transformer.identity_op import IdentityOp
                 submodules = copy.copy(submodules)
@@ -280,22 +296,26 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         if not hybrid_path and not split_head:
             inner = getattr(submodules, 'mtp_model_layer', None)
             module = getattr(inner, 'module', None)
-            if module is not None and not _accepts(module, 'is_mtp_layer'):
+            if module is not None and not _accepts(module, 'is_mtp_layer') and _is_hyper_connection_layer(module):
                 submodules = copy.copy(submodules)
                 submodules.mtp_model_layer = _plain_inner_spec(submodules)
 
         # SEMANTICS: keep eh_proj out of fp8 init and autocast (legacy parity); rebuilt outside
         # fp8_model_init so its weights stay BF16.
-        need_eh_fix = (eh_spec is not None and getattr(config, 'fp8_param', False))
+        need_eh_fix = (eh_spec is not None and getattr(build_config, 'fp8_param', False))
         if need_eh_fix:
             saved_eh = submodules.eh_proj
             from megatron.core.transformer.identity_op import IdentityOp
             submodules.eh_proj = IdentityOp
         try:
-            super().__init__(config, submodules, *args, **kwargs)
+            super().__init__(build_config, submodules, *args, **kwargs)
         finally:
             if need_eh_fix:
                 submodules.eh_proj = saved_eh
+
+        if adapt_mhc:
+            _replace_config_references(self, build_config, runtime_config)
+            self.config = runtime_config
 
         if adapt_mhc and split_head:
             self.eh_proj = None

@@ -7,7 +7,6 @@ from functools import partial
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from typing import Optional
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
@@ -471,6 +470,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
 
 
 class DeepseekV4GPTModel(GPTModel):
+    supports_mhc_mtp_multistream = True
 
     def _init_mla_softmax_scale(self, config):
         pass
