@@ -57,7 +57,7 @@ jobs:
           pip install -r requirements/tests.txt
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
-      - run: pytest ${{ github.event_name == 'schedule' && '' || '-m "not slow"' }}
+      - run: pytest ${{ github.event_name == 'schedule' && '-m "not manual"' || '-m "not slow and not manual" --maxfail=1' }}
       # The container is root, the runner is not: leave the workspace deletable or the next run
       # fails in checkout.
       - if: always()

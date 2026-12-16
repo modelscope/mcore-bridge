@@ -46,6 +46,7 @@ def test_ple_forward_backward_match_torch(rows, seq_len):
         torch.testing.assert_close(actual_grad, expected_grad, atol=2e-4, rtol=2e-3)
 
 
+@pytest.mark.manual
 @pytest.mark.skipif(
     os.environ.get('MCORE_BRIDGE_TEST_LONG_PLE') != '1',
     reason='Set MCORE_BRIDGE_TEST_LONG_PLE=1 on a GPU with at least 80 GiB free')

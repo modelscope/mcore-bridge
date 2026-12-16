@@ -365,8 +365,8 @@ class TransformerBlock(McoreTransformerBlock):
         # Expand hidden states for hyper connections at the start of the block
         # Only expand at the first PP stage; subsequent stages receive n-stream from previous stage
         if enable_hyper_connections and self.pre_process:
-            hidden_states = HyperConnectionModule.input_expand(hidden_states,
-                                                               self.num_residual_streams)  # [s, b, C] -> [s, b, n*C]
+            # [s, b, C] -> [s, b, n*C]
+            hidden_states = HyperConnectionModule.input_expand(hidden_states, self.config.num_residual_streams)
         elif enable_gated_hc and self.pre_process:
             hidden_states = hidden_states.repeat(1, 1, hc_count)  # [s, b, C] -> [s, b, n*C]
 

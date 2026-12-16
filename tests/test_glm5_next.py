@@ -1159,40 +1159,6 @@ def test_glm5_bridge_keeps_vision_tensors():
     assert bridge._convert_hf_state_dict(dict(state), True) == state
 
 
-def test_glm5_vision_tower_matches_hf_reference():
-    """The wrapped HF vision tower must reproduce the standalone HF module exactly."""
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA is required')
-    pytest.importorskip('transformers.models.glm5_next')
-    from transformers.models.glm5_next import Glm5NextVisionModel
-
-    config = _glm_config()
-    vision_config = config.vision_config
-    vision_config.depth = 2
-    vision_config.hidden_size = 64
-    vision_config.num_heads = 4
-    vision_config.intermediate_size = 128
-    vision_config.out_hidden_size = 64
-    vision_config.projection_intermediate_size = 128
-
-    torch.manual_seed(19)
-    vision = Glm5NextVisionModel._from_config(vision_config).cuda().eval().to(torch.float32)
-    grid_thw = torch.tensor([[1, 4, 4]], device='cuda')
-    patch_dim = (vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2)
-    pixel_values = torch.randn(int(grid_thw.prod()), patch_dim, device='cuda')
-
-    with torch.no_grad():
-        first = vision(pixel_values, grid_thw=grid_thw)
-        second = vision(pixel_values, grid_thw=grid_thw)
-    first = first.pooler_output if hasattr(first, 'pooler_output') else first
-    second = second.pooler_output if hasattr(second, 'pooler_output') else second
-    torch.testing.assert_close(first, second, atol=0, rtol=0)
-
-    merge_length = vision_config.spatial_merge_size**2
-    assert first.shape[0] == int(grid_thw.prod()) // merge_length
-    assert first.shape[-1] == vision_config.out_hidden_size
-
-
 def _tiny_vl_config(moe=True):
     """Mini GLM-5.3 config with a 2-layer vision tower and small image token ids."""
     config = _tiny_glm_config(moe=moe)

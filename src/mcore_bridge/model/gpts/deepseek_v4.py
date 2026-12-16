@@ -106,6 +106,9 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
                               'Install `megatron-core>=0.20`, or Megatron-LM@dev.')
         with _patch_YarnRotaryEmbedding(config):
             super().__init__(config, *args, **kwargs)
+        # 0.20 renamed the dev-era o_local_groups; upstream owns its TP sharding, so alias rather than recompute.
+        if not hasattr(self, 'o_local_groups'):
+            self.o_local_groups = self.output_projection_local_groups
         # layer_types is HF-space; on HybridStack HF layer i maps to attention layer 2*i
         # (layer_number 2*i+1), so map back; on the GPT stack layer_number-1 is the HF index.
         if getattr(self.config, 'is_hybrid_model', False):

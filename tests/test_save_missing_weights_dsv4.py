@@ -258,6 +258,7 @@ def _export(model_dir: str, output_dir: str, save_missing_weights: bool, mtp_num
     return output_dir
 
 
+@pytest.mark.slow
 @pytest.mark.accel(1)
 def test_dsv4_mtp_weights_restored():
     """Without Megatron MTP, every `mtp.*` tensor must come back byte-for-byte."""
@@ -277,6 +278,7 @@ def test_dsv4_mtp_weights_restored():
         assert _trunk_keys(exported), 'trunk weights missing from export'
 
 
+@pytest.mark.slow
 @pytest.mark.accel(1)
 def test_dsv4_mtp_weights_dropped_by_default():
     """With the flag off the `mtp.*` weights are dropped."""
@@ -314,6 +316,83 @@ def test_dsv4_no_duplicate_mtp_when_megatron_exports_it():
 
         assert 'mtp.0.input.main_proj.weight' not in saver.tensors
         assert torch.equal(saver.tensors['vision.encoder.weight'], source['vision.encoder.weight'])
+
+
+def _build_tiny_dsv4_mtp():
+    """The tiny DSv4 backbone plus one fused MTP head, on a clean single-rank runtime."""
+    from transformers import AutoConfig
+
+    from mcore_bridge.config import ModelConfig
+    from mcore_bridge.config.parser import hf_to_mcore_config
+    from mcore_bridge.model.register import get_mcore_model
+
+    hf_config = _config()
+    values = hf_to_mcore_config(AutoConfig.for_model(hf_config.pop('model_type'), **hf_config))
+    values.update(
+        mtp_num_layers=1,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        bf16=True,
+        perform_initialization=True,
+        use_cpu_initialization=False,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+    )
+    torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', '0')))
+    if not torch.distributed.is_initialized():
+        torch.distributed.init_process_group('nccl', rank=0, world_size=1)
+    parallel_state.initialize_model_parallel(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        expert_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        context_parallel_size=1,
+    )
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    model_parallel_cuda_manual_seed(123)
+    return get_mcore_model(ModelConfig(**values))[0].cuda()
+
+
+@pytest.mark.accel(1)
+def test_dsv4_mtp_builds_over_a_hyper_connection_backbone():
+    """0.20 ties the split MTP projection to the HybridModel contract, and its HC layer takes no
+    ``is_mtp_layer``. The DSv4 head is fused with a plain inner block, so the bridge must adapt both
+    rather than refuse, and must still own the learned hc_head_* the checkpoint carries."""
+    model = _build_tiny_dsv4_mtp()
+    assert len(model.mtp.layers) == 1
+    head = model.mtp.layers[0]
+    assert head.eh_proj is not None, 'the fused eh_proj the checkpoint stores was not built'
+    assert not head.mhc_enabled, 'a fused head must not take the multi-stream contraction path'
+    assert head.e_proj is None and head.h_proj is None
+
+    decoder = model.decoder
+    assert decoder.hc_head_fn.shape == (HC_MULT, HC_STREAM)
+    assert decoder.hc_head_base.shape == (HC_MULT, )
+    assert decoder.hc_head_scale.shape == (1, )
+    for param in (decoder.hc_head_fn, decoder.hc_head_base, decoder.hc_head_scale):
+        assert getattr(param, 'keep_in_fp32', False), 'the learned hc head must stay fp32'
+
+
+@pytest.mark.accel(1)
+def test_dsv4_mtp_forward_backward_over_a_hyper_connection_backbone():
+    """The backbone expands to n streams and contracts through the learned hc_head_*, while the fused
+    MTP head consumes the contracted state. Construction alone never exercises either 0.20 rename."""
+    model = _build_tiny_dsv4_mtp()
+    ids = torch.randint(1, VOCAB, (2, 16), device='cuda')
+    pos = torch.arange(16, device='cuda').unsqueeze(0).expand(2, 16).contiguous()
+    labels = torch.randint(1, VOCAB, (2, 16), device='cuda')
+    out = model(input_ids=ids, position_ids=pos, attention_mask=None, labels=labels)
+    loss = out if torch.is_tensor(out) else out[0]
+    loss = loss.float().mean() if loss.dim() > 0 else loss.float()
+    assert torch.isfinite(loss).item(), f'non-finite DSv4 hyper-connection loss: {loss.item()}'
+
+    model.zero_grad()
+    loss.backward()
+    grads = {name: p.grad.abs().sum().item() for name, p in model.named_parameters() if p.grad is not None}
+    assert any(k.startswith('mtp.layers.0.eh_proj') and v > 0 for k, v in grads.items()), \
+        'no gradient reached the fused MTP projection'
+    for name in ('decoder.hc_head_fn', 'decoder.hc_head_base', 'decoder.hc_head_scale'):
+        assert grads.get(name, 0) > 0, f'{name} got no gradient through the hyper-connection contraction'
 
 
 if __name__ == '__main__':

@@ -150,19 +150,31 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
         # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
         _share_embed_output = not config.untie_embeddings_and_output_weights and config.task_type != 'seq_cls'
-        super().__init__(
-            config,
-            transformer_layer_spec,
-            vocab_size,
-            config.max_position_embeddings,
-            pre_process=pre_process,
-            post_process=post_process,
-            share_embeddings_and_output_weights=_share_embed_output,
-            position_embedding_type=config.position_embedding_type,
-            rotary_base=config.rotary_base,
-            mtp_block_spec=mtp_block_spec,
-            vp_stage=vp_stage,
-        )
+        # 0.20's GPTModel rejects mHC + PP>1 + MTP because upstream contracts the residual before the
+        # MTP block; this model feeds the multi-stream itself (see forward). Build past that guard,
+        # then restore the flag: PP tensor shapes and the decoder's HC path still read it at runtime.
+        bypass_mhc_guard = (
+            getattr(config, 'enable_mhc_connections', False) and config.pipeline_model_parallel_size > 1
+            and config.mtp_num_layers and not getattr(config, 'is_hybrid_model', False))
+        if bypass_mhc_guard:
+            config.enable_mhc_connections = False
+        try:
+            super().__init__(
+                config,
+                transformer_layer_spec,
+                vocab_size,
+                config.max_position_embeddings,
+                pre_process=pre_process,
+                post_process=post_process,
+                share_embeddings_and_output_weights=_share_embed_output,
+                position_embedding_type=config.position_embedding_type,
+                rotary_base=config.rotary_base,
+                mtp_block_spec=mtp_block_spec,
+                vp_stage=vp_stage,
+            )
+        finally:
+            if bypass_mhc_guard:
+                config.enable_mhc_connections = True
         if config.multi_latent_attention:
             self.rotary_pos_emb = RotaryEmbedding(
                 kv_channels=config.qk_pos_emb_head_dim,

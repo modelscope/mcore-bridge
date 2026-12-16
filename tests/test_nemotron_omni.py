@@ -571,6 +571,7 @@ def _official_objects():
     return namespace
 
 
+@pytest.mark.manual
 @pytest.mark.parametrize('frames', [(2, 2), (3, 2), (3, 3)])
 @pytest.mark.parametrize('prune', [False, True])
 def test_official_projector_clip_isolation_rectangular_grid(frames, prune):

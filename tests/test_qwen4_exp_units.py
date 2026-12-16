@@ -309,8 +309,7 @@ def test_ple_fused_kernel():
     from mcore_bridge.model.modules.kernels.ple_kernels import HAVE_TRITON, ple_gate_conv_triton
     print('\n[6] PLE fused gate+conv kernel vs fp32 reference (fwd+bwd)')
     if not HAVE_TRITON:
-        print('    triton unavailable -> SKIP (treated as pass)')
-        return True
+        pytest.skip('triton unavailable')
     torch.manual_seed(17)
     rows, L, n, C, K, dilation = 2, 33, 4, 128, 4, 3
     T = rows * L

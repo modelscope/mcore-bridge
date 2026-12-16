@@ -120,6 +120,7 @@ def _load_exported(output_dir: str):
     return state_dict
 
 
+@pytest.mark.slow
 def test_save_missing_weights():
     """The injected weights must reappear byte-for-byte when the flag is on."""
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -134,6 +135,7 @@ def test_save_missing_weights():
         assert 'model.layers.0.self_attn.q_proj.weight' in state_dict
 
 
+@pytest.mark.slow
 def test_save_missing_weights_disabled():
     """With the flag off the behaviour is unchanged: the extra weights are dropped."""
     with tempfile.TemporaryDirectory() as tmp_dir:

@@ -340,6 +340,7 @@ def test_qwen4exp_shared_mtp_recompute_restores_each_depth_ids(monkeypatch):
         assert not hasattr(layer, '_mtp_position_ids')
 
 
+@pytest.mark.manual
 def test_qwen4exp_mtp_pp2_forward_backward():
     """PP transports both n*H gated-HC states and the H-wide embedding needed by MTP."""
     if os.environ.get('QWEN4EXP_MTP_PARALLEL_TEST') != 'pp2':

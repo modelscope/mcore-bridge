@@ -120,11 +120,27 @@ def _resolve_dsa_kernel_backend() -> str:
     them; megatron then rejects the config instead of falling back on its own.
     """
     try:
-        from cudnn import DSA  # noqa: F401
-        from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+        from megatron.core.utils import _missing_cudnn_dsa_kernel_dependencies
     except ImportError:
-        get_logger().warning_once('DSA fused kernels (flash_mla, cudnn DSA) are unavailable; '
-                                  'using dsa_kernel_backend=none (the PyTorch fallback).')
+        _missing_cudnn_dsa_kernel_dependencies = None
+    if _missing_cudnn_dsa_kernel_dependencies is not None:
+        missing = _missing_cudnn_dsa_kernel_dependencies()
+    else:
+        # Pre-0.20 ships no helper: probe the same two optional kernel packages.
+        missing = []
+        try:
+            from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+        except ImportError:
+            missing.append('flash_mla')
+        try:
+            from cudnn import DSA  # noqa: F401
+        except ImportError:
+            missing.append('cudnn-frontend DSA')
+    if missing:
+        get_logger().warning_once(
+            f'DSA fused kernels unavailable ({", ".join(missing)}); using dsa_kernel_backend=none '
+            '(the PyTorch fallback). Packed DSv4 attention requires dsa_kernel_backend=cudnn, so '
+            'keep packing off until those packages are installed.')
         return 'none'
     return 'cudnn'
 
