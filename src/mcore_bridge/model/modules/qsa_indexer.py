@@ -75,9 +75,6 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
                 scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
                 scores = torch.relu(scores).sum(dim=1) / scale
                 visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
-                # Blocks beyond the last query's causal prefix are -inf for every row.
-                # Keep at least local_k columns so stable ties retain the same padded IDs.
-                # Slice after scoring to preserve the original GEMM and reduction shapes.
                 limit = max(local_k, (end - doc_start) // compress_ratio)
                 scores = scores[:, :limit]
                 valid = block_ids[None, :limit] < visible[:, None]
@@ -212,7 +209,6 @@ class QSAIndexer(nn.Module):
             end = min(start + chunk_size, s)
             scores = torch.einsum('bqhd,bkd->bqhk', q[:, start:end].float(), keys_float)
             scores = torch.relu(scores).sum(dim=2) / math.sqrt(self.index_head_dim)
-            # Same causal prefix bound as the packed path, with end relative to sequence start.
             limit = max(k, end // R)
             invalid = block_ids[None, :limit] >= n_blocks[start:end, None]
             scores = scores[..., :limit].masked_fill(invalid[None], float('-inf'))
