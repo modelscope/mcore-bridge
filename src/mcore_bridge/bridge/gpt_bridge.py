@@ -2133,6 +2133,9 @@ class GPTBridge:
                         self.config.init_method(head_weight.data)
                         logger.info(f'{self.hf_score_key} not found in the checkpoint; '
                                     'randomly initializing the sequence-classification head.')
+            elif self.config.untie_embeddings_and_output_weights:
+                if not to_mcore or self.hf_lm_head_key in hf_state_dict:
+                    self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, self.hf_lm_head_key, to_mcore)
             elif to_mcore and lm_model.output_layer.weight is not None:
                 self._set_state_dict(lm_model, 'output_layer.weight', hf_state_dict, self.hf_embed_key, to_mcore)
         self._set_final_layernorm(lm_model, hf_state_dict, to_mcore)
