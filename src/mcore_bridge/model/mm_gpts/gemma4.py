@@ -82,8 +82,11 @@ class Gemma4Vit(HuggingFaceVit):
         self.model_cls = Gemma4Model
 
     def prepare_language_model(self, hf_config: PretrainedConfig):
+        # The unified config is composite: hidden_size lives on text_config (as the embedders above
+        # already assume) while the runtime dtype stays on the top-level config.
+        text_config = hf_config.get_text_config()
         self.register_buffer(
-            'embed_scale', torch.tensor(hf_config.hidden_size**0.5).to(hf_config.torch_dtype), persistent=False)
+            'embed_scale', torch.tensor(text_config.hidden_size**0.5).to(hf_config.torch_dtype), persistent=False)
 
     def get_inputs_embeds_language_model(self, inputs_embeds, **kwargs):
         inputs_embeds = inputs_embeds * self.embed_scale.to(inputs_embeds.dtype)
