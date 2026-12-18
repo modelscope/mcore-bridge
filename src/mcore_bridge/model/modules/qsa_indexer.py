@@ -133,7 +133,43 @@ class QSAIndexer(nn.Module):
                            'select_token_indices_thd, not forward.')
 
     @torch.no_grad()
-    def _score_and_topk_blocks(self, hidden_states: torch.Tensor, freqs: torch.Tensor):
+    def project_qk_raw(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project ``hidden_states`` to raw concatenated indexer ``[q, k]``.
+
+        Under Context Parallelism, calling this locally on each CP shard before
+        ``reconstruct_tensor_cp`` shrinks the CP all-gather payload from
+        ``hidden_size`` (e.g. 2048) to ``(index_n_heads + index_kv_heads) *
+        index_head_dim`` (e.g. 320, a 6.4x reduction) while also cutting
+        ``index_qk_proj`` GEMM work by ``CP``x.
+        """
+        return self.index_qk_proj(hidden_states)[0]
+
+    @torch.no_grad()
+    def split_qk(self, qk: torch.Tensor):
+        """Split raw projected ``qk`` into ``(q, raw_keys)``.
+
+        - 3D ``sbhd`` ``[s, b, (nh + nkv) * d]`` -> ``(q [b, s, nh, d], raw_keys [b, s, d])``
+        - 2D ``thd``  ``[T, (nh + nkv) * d]``    -> ``(q [T, nh, d], raw_keys [T, d])``
+        """
+        q, token_k = torch.split(
+            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
+        if qk.dim() == 3:
+            s, b, _ = qk.shape
+            q = q.view(s, b, self.index_n_heads, self.index_head_dim).permute(1, 0, 2, 3)
+            raw_keys = token_k.view(s, b, self.index_kv_heads, self.index_head_dim).permute(1, 0, 2, 3).squeeze(2)
+            return q, raw_keys
+        T = qk.shape[0]
+        q = q.view(T, self.index_n_heads, self.index_head_dim)
+        raw_keys = token_k.view(T, self.index_kv_heads, self.index_head_dim).squeeze(1)
+        return q, raw_keys
+
+    @torch.no_grad()
+    def project_qk(self, hidden_states: torch.Tensor):
+        """Project and split ``hidden_states`` into ``(q, raw_keys)``."""
+        return self.split_qk(self.project_qk_raw(hidden_states))
+
+    @torch.no_grad()
+    def _score_and_topk_blocks(self, hidden_states: torch.Tensor, freqs: torch.Tensor, preprojected_qk=None):
         """The selection itself: score every (query, block) pair and keep the top-k.
 
         Shared by ``selection_as_mask`` / ``selection_as_token_indices`` so both
@@ -141,13 +177,16 @@ class QSAIndexer(nn.Module):
 
         Args:
             hidden_states: ``[s, b, h]`` (mcore layout), pre-attention input --
-                the same tensor the reference indexer consumes.
+                the same tensor the reference indexer consumes. May be ``None``
+                when ``preprojected_qk`` is provided.
             freqs: mcore rotary frequencies ``[s, freq_b, 1, rot_dim]``, where
                 ``freq_b`` is 1 for ordinary RoPE or ``b`` for batch-dependent
                 MRoPE. mcore stores angles rather than cos/sin, so they are
                 materialized here the way ``_patch_apply_rotary_pos_emb`` does
                 (``cos(freqs) * mscale``), keeping the indexer's RoPE identical
                 to the attention's.
+            preprojected_qk: optional ``(q [b, s, nh, d], raw_keys [b, s, d])``
+                from :meth:`project_qk` / :meth:`split_qk`.
 
         Returns:
             ``None`` when selection is a no-op (the causal prefix never exceeds
@@ -155,21 +194,21 @@ class QSAIndexer(nn.Module):
             ``top_blocks``/``keep`` are ``[b, s, k]`` (``k =
             min(block_topk, max_blocks)``) and ``n_blocks`` is ``[s]``.
         """
-        s, b, _ = hidden_states.shape
+        if preprojected_qk is not None:
+            q, raw_keys = preprojected_qk
+            b, s, _ = raw_keys.shape
+            device = raw_keys.device
+        else:
+            s, b, _ = hidden_states.shape
+            device = hidden_states.device
         R = self.compress_ratio
         max_blocks = s // R
         if max_blocks <= self.block_topk:
             return None
 
-        device = hidden_states.device
         # ---- project to indexer q/k ----
-        # [s, b, h] -> [s, b, (nh + nkv) * d]
-        qk = self.index_qk_proj(hidden_states)[0]
-        q, token_k = torch.split(
-            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
-        # -> [b, s, nh, d] / [b, s, d]
-        q = q.view(s, b, self.index_n_heads, self.index_head_dim).permute(1, 0, 2, 3)
-        raw_keys = token_k.view(s, b, self.index_kv_heads, self.index_head_dim).permute(1, 0, 2, 3).squeeze(2)
+        if preprojected_qk is None:
+            q, raw_keys = self.project_qk(hidden_states)
         q = self.q_layernorm(q)
 
         # materialize cos/sin from mcore freqs [s, freq_b, 1, rot]; mrope makes dim 1 the real
@@ -253,7 +292,10 @@ class QSAIndexer(nn.Module):
         return ~allowed.unsqueeze(1)  # True == masked out
 
     @torch.no_grad()
-    def selection_as_token_indices(self, hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def selection_as_token_indices(self,
+                                   hidden_states: torch.Tensor,
+                                   freqs: torch.Tensor,
+                                   preprojected_qk=None) -> torch.Tensor:
         """Encode the selection as token indices for the sparse kernel.
 
         Returns:
@@ -265,13 +307,17 @@ class QSAIndexer(nn.Module):
 
         Same layout constraints as ``selection_as_mask`` (causal, unpacked).
         """
-        core = self._score_and_topk_blocks(hidden_states, freqs)
+        core = self._score_and_topk_blocks(hidden_states, freqs, preprojected_qk=preprojected_qk)
         if core is None:
             return None
         top_blocks, keep, n_blocks = core
-        s, b, _ = hidden_states.shape
+        if preprojected_qk is not None:
+            b, s, _ = preprojected_qk[1].shape
+            device = preprojected_qk[1].device
+        else:
+            s, b, _ = hidden_states.shape
+            device = hidden_states.device
         R = self.compress_ratio
-        device = hidden_states.device
         k = top_blocks.shape[-1]
         arange_r = torch.arange(R, device=device)
 
@@ -295,15 +341,19 @@ class QSAIndexer(nn.Module):
                                  hidden_tok: torch.Tensor,
                                  freqs: torch.Tensor,
                                  cu_seqlens: torch.Tensor,
-                                 force_materialize: bool = False) -> torch.Tensor:
+                                 force_materialize: bool = False,
+                                 preprojected_qk=None) -> torch.Tensor:
         """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
         prefix is per-document (from ``cu_seqlens``) and the batch dim is flattened into ``T``.
 
         Args:
             hidden_tok: ``[T, h]`` packed tokens (the dummy batch dim squeezed out).
+                May be ``None`` when ``preprojected_qk`` is provided.
             freqs: rotary angles ``[T, ...]``; each row already encodes that token's
                 in-document position, so they are reused as-is.
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
+            preprojected_qk: optional ``(q [T, nh, d], raw_keys [T, d])`` from
+                :meth:`project_qk` / :meth:`split_qk`.
 
         Returns:
             ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1`` unused; every
@@ -311,9 +361,14 @@ class QSAIndexer(nn.Module):
             is a no-op for every document, unless ``force_materialize`` is set (thd under CP,
             where TE's packed fallback has no usable backend on sm100).
         """
-        T, _ = hidden_tok.shape
+        if preprojected_qk is not None:
+            q, raw_keys = preprojected_qk
+            T = raw_keys.shape[0]
+            device = raw_keys.device
+        else:
+            T, _ = hidden_tok.shape
+            device = hidden_tok.device
         R = self.compress_ratio
-        device = hidden_tok.device
         doc_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).long()  # [D]
         D = doc_lens.numel()
         full_blocks = doc_lens // R  # complete R-blocks per document
@@ -325,11 +380,8 @@ class QSAIndexer(nn.Module):
         pos_in_doc = torch.arange(T, device=device) - cu_seqlens[token_doc].long()  # [T]
 
         # ---- project to indexer q/k ----
-        qk = self.index_qk_proj(hidden_tok)[0]
-        q, token_k = torch.split(
-            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
-        q = q.view(T, self.index_n_heads, self.index_head_dim)
-        raw_keys = token_k.view(T, self.index_kv_heads, self.index_head_dim).squeeze(1)  # [T, d]
+        if preprojected_qk is None:
+            q, raw_keys = self.project_qk(hidden_tok)
         q = self.q_layernorm(q)
 
         # rope on q at its in-doc position; not _materialize_rope: thd has no batch dim,

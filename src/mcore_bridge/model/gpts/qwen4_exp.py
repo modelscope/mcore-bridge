@@ -191,14 +191,19 @@ class Qwen4ExpLayer(TransformerLayer):
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         if self.config.context_parallel_size > 1:
-            hidden_states = reconstruct_tensor_cp(hidden_states, None, dim=0)
+            qk_local = self.self_attention.indexer.project_qk_raw(hidden_states)
+            qk_full = reconstruct_tensor_cp(qk_local, None, dim=0)
             rotary_pos_emb = reconstruct_tensor_cp(rotary_pos_emb, None, dim=0)
+            preprojected_qk = self.self_attention.indexer.split_qk(qk_full)
+            return self.self_attention.indexer.selection_as_token_indices(
+                None, rotary_pos_emb, preprojected_qk=preprojected_qk)
         return self.self_attention.indexer.selection_as_token_indices(hidden_states, rotary_pos_emb)
 
     def _qsa_select_indices_thd(self, hidden_states, rotary_pos_emb, packed_seq_params, position_ids=None):
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         psp_for_cp = None
+        preprojected_qk = None
         if self.config.context_parallel_size > 1:
             # TE's packed CP partition requires int32 cu_seqlens; normalize callers
             # that hand us int64.
@@ -211,7 +216,12 @@ class Qwen4ExpLayer(TransformerLayer):
             else:
                 psp_for_cp = packed_seq_params
             local_len = hidden_states.shape[0]
-            hidden_states = reconstruct_tensor_cp(hidden_states, psp_for_cp, dim=0)
+            qk_local = self.self_attention.indexer.project_qk_raw(hidden_states)
+            qk_full = reconstruct_tensor_cp(qk_local, psp_for_cp, dim=0)
+            full_len = qk_full.shape[0]
+            preprojected_qk = self.self_attention.indexer.split_qk(qk_full.reshape(full_len, -1))
+        else:
+            full_len = hidden_states.shape[0]
         # Without rope fusion the freq table arrives pre-indexed per token (zigzag-sharded under
         # CP); with fusion, index the raw table by the CP-reconstructed per-doc ids.
         freqs = rotary_pos_emb
@@ -229,10 +239,10 @@ class Qwen4ExpLayer(TransformerLayer):
             else:
                 freqs = reconstruct_tensor_cp(freqs, psp_for_cp, dim=0)
         else:
-            fused_table = freqs.shape[0] != hidden_states.shape[0]
+            fused_table = freqs.shape[0] != full_len
             if fused_table:
                 raise RuntimeError(f'QSA thd selection got a fused rotary table ({freqs.shape[0]} rows for '
-                                   f'{hidden_states.shape[0]} tokens): apply_rope_fusion=true hands over the raw '
+                                   f'{full_len} tokens): apply_rope_fusion=true hands over the raw '
                                    'table rather than per-token freqs. Set --apply_rope_fusion false.')
         # the CP reconstruct (like TE's thd kernels) works in the padded pack
         # space, so align against the padded cu when present
@@ -242,10 +252,15 @@ class Qwen4ExpLayer(TransformerLayer):
         if cu is None:
             raise RuntimeError('QSA thd selection needs packed_seq_params.cu_seqlens_q to find document '
                                'boundaries, but it is missing.')
-        cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
-        hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
+        cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, full_len)
+        hidden_tok = None if preprojected_qk is not None else hidden_states.reshape(full_len, -1)
         return self.self_attention.indexer.select_token_indices_thd(
-            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1)
+            hidden_tok,
+            freqs,
+            cu,
+            force_materialize=self.config.context_parallel_size > 1,
+            preprojected_qk=preprojected_qk,
+        )
 
     def _qsa_select_mask(self, hidden_states, attn_kwargs):
         # Bool-mask QSA on TE's `arbitrary` mask, only for sbhd with CP==1; None means full
