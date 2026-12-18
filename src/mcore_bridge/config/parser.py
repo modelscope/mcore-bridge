@@ -360,6 +360,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = True
         res['activation_func'] = partial(F.gelu, approximate='tanh')
+        # megatron's bias_activation_fusion only covers gelu/swiglu/quick_geglu; the gated
+        # tanh-approx gelu here is none of those, so the fusion must stay off.
+        res['bias_activation_fusion'] = False
     elif hf_model_type == 'mimo_v2':
         # Hybrid full/SWA attention, asymmetric QK/V head dims, per-layer KV heads, SWA-only
         # learnable sinks, sigmoid noaux_tc router. Input: BF16 split-q/k/v checkpoint.
