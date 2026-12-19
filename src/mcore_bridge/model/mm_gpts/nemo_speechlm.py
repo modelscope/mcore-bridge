@@ -175,7 +175,8 @@ def _strip_perception_target(key):
     return None
 
 
-def _convert_perception_state(state):
+def _convert_perception_state(state, target_shapes):
+    """Map HF perception weights onto the bridge module; ``target_shapes`` (the raw module's) size the GQA split."""
     from transformers.core_model_loading import rename_source_key
 
     renamings, converters, _, _ = _perception_transforms()
@@ -185,10 +186,14 @@ def _convert_perception_state(state):
         target, pattern = rename_source_key(source, renamings, converters)
         if pattern is not None and 'w_qkv' in pattern:
             base = target.rsplit('self_attn.q_proj.weight', 1)[0]
-            for part, value in zip(('q', 'k', 'v'), tensor.chunk(3, dim=0), strict=True):
-                mapped = _strip_perception_target(f'{base}self_attn.{part}_proj.weight')
-                if mapped is not None:
-                    out[mapped] = value
+            mapped = {part: _strip_perception_target(f'{base}self_attn.{part}_proj.weight') for part in ('q', 'k', 'v')}
+            # GQA: q and v span num_attention_heads*head_dim, k spans num_key_value_heads*head_dim,
+            # so the fused rows are uneven. Split by the target parameter sizes.
+            sizes = [target_shapes[mapped[part]][0] for part in ('q', 'k', 'v')]
+            chunks = torch.split(tensor, sizes, dim=0)
+            for part, value in zip(('q', 'k', 'v'), chunks, strict=True):
+                if mapped[part] is not None:
+                    out[mapped[part]] = value
             continue
         mapped = _strip_perception_target(target)
         if mapped is not None:
@@ -239,7 +244,10 @@ class _TransformersPerception(torch.nn.Module):
         self.proj = torch.nn.Linear(hf_config.audio_config.hidden_size, hf_config.text_config.hidden_size)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
-        return super().load_state_dict(_convert_perception_state(state_dict), strict=strict, assign=assign)
+        # Raw module shapes (bypass the overridden state_dict, which inverse-converts) size the GQA q/k/v split.
+        target_shapes = {k: tuple(v.shape) for k, v in torch.nn.Module.state_dict(self).items()}
+        return super().load_state_dict(
+            _convert_perception_state(state_dict, target_shapes), strict=strict, assign=assign)
 
     def state_dict(self, *args, **kwargs):
         return _convert_perception_state_inverse(super().state_dict(*args, **kwargs))

@@ -90,8 +90,6 @@ config_mapping = {
     'csa2_kv_source_layers': ['kv_source_layer_ids'],
     'csa2_index_source_layers': ['index_source_layer_ids'],
     'csa2_candidate_source_layer': ['candidate_source_layer_id'],
-    'csa2_candidate_topk_blocks': ['candidate_topk_blocks'],
-    'csa2_candidate_block_size': ['candidate_block_size'],
     'o_groups': ['o_groups'],
     'o_lora_rank': ['o_lora_rank'],
     'num_residual_streams': ['hc_mult'],
@@ -476,6 +474,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             moe_router_load_balancing_type='none',
             moe_shared_expert_intermediate_size=None,
             use_te_activation_func=True,
+            # The custom soft-capped expert activation is not a stock fused activation; twinkle
+            # setdefaults bias_activation_fusion True, which conflicts with use_te_activation_func.
+            bias_activation_fusion=False,
         )
     elif llm_model_type == 'minimax_m2':
         res['add_qkv_bias'] = False
@@ -513,6 +514,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = False
         res['activation_func'] = squared_relu
+        # megatron's bias_activation_fusion only covers gelu/swiglu/quick_geglu; squared_relu is
+        # none of those, so the fusion must stay off (twinkle otherwise setdefaults it True).
+        res['bias_activation_fusion'] = False
         res['add_bias_linear'] = False
         res['add_qkv_bias'] = False
         res['qk_layernorm'] = False

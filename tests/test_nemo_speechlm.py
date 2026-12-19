@@ -398,7 +398,9 @@ def test_transformers_perception_key_mapping():
         'encoder.diarization_model.sortformer_modules.learnable_sil_emb': torch.zeros(2),
         'encoder.diarization_model.sortformer_modules.hidden_to_spks.weight': torch.zeros(1, 2),
     }
-    mapped = speechlm._convert_perception_state(state)
+    attn = 'encoder.asr_encoder.layers.0.self_attn.'
+    qkv_shapes = {attn + f'{part}_proj.weight': (2, 2) for part in ('q', 'k', 'v')}
+    mapped = speechlm._convert_perception_state(state, qkv_shapes)
     assert 'encoder.asr_encoder.layers.0.self_attn.q_proj.weight' in mapped
     assert 'encoder.diarization_model.model.upsampler.conv.weight' in mapped
     assert 'encoder.diarization_model.silence_embeds' in mapped

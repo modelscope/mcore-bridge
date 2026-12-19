@@ -285,6 +285,16 @@ class ModelConfig(TransformerConfig):
     csa_window_size: int = 128
     csa_compress_ratios: Optional[List[int]] = None
     csa_compress_rotary_base: float = 40000.0
+    # deepseek_v41 / CSA2 source-layer routing (parser emits these; derive_hybrid_layer_config reads them).
+    csa2_kv_source_layers: Optional[List[int]] = None
+    csa2_index_source_layers: Optional[List[int]] = None
+    csa2_candidate_source_layer: Optional[int] = None
+    # Parser-emitted fields the base TransformerConfig lacks (deepseek_v41 DSA / mHC). mscale /
+    # mscale_all_dim mirror MLATransformerConfig defaults so MLAModelConfig MRO stays consistent.
+    dsv4_version: str = 'v4'
+    mscale: float = 1.0
+    mscale_all_dim: float = 0.0
+    mhc_single_pass: bool = False
     o_groups: int = 8
     o_lora_rank: int = 1024
 
@@ -471,6 +481,16 @@ class ModelConfig(TransformerConfig):
                 and self.dsa_kernel_backend is None):
             self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
         super().__post_init__()
+
+        # TE disables FlashAttention for any non-vanilla softmax (sink attention: off-by-one /
+        # learnable). A flash-only backend also zeroes NVTE_FUSED_ATTN/NVTE_UNFUSED_ATTN, leaving
+        # no backend at all; fall back to auto so TE picks fused/unfused, which support sinks.
+        from megatron.core.transformer.enums import AttnBackend
+        if self.softmax_type != 'vanilla' and self.attention_backend == AttnBackend.flash:
+            logger.warning(
+                f'softmax_type={self.softmax_type!r} (sink attention) is unsupported by FlashAttention; '
+                'attention_backend=flash would disable every backend. Falling back to attention_backend=auto.')
+            self.attention_backend = AttnBackend.auto
 
         self._check_npu()
         self._check_fp4()

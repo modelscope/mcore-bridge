@@ -1,11 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import torch
+from einops import rearrange
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
-from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules
+from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules, mamba_split_conv1d_scan_combined
 from megatron.core.transformer.spec_utils import ModuleSpec
 from typing import Optional
 
@@ -18,6 +19,56 @@ from ..hybrid_model import HybridModel
 from ..register import ModelLoader, ModelMeta, register_model
 
 logger = get_logger()
+
+
+class NemotronHMambaMixer(MambaMixer):
+    """MambaMixer that runs the fused conv1d+SSM training core in float32.
+
+    mamba_ssm's chunk-scan backward overflows bfloat16 (weight grads saturate at the bf16
+    max / turn NaN) even when the forward is finite; the fp32 scan is stable and matches
+    HuggingFace's fp32 Nemotron-H reference. Only the SSM core is upcast -- in_proj /
+    out_proj / the gated RMSNorm stay in the parameter dtype, so the large TE GEMMs and
+    their gradients are unaffected.
+    """
+
+    def _ssm_training(self, zxBCdt, packed_seq_params=None):
+        dtype = zxBCdt.dtype
+        zxBCdt = rearrange(zxBCdt, 'l b d -> b l d').contiguous().float()
+        A = -torch.exp(self.cp.get_A_log().float())
+        seq_idx = None
+        if packed_seq_params is not None:
+            from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support, MAMBA_HAS_STATE_DTYPE
+            from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx
+
+            available, reason = _check_mamba_sequence_packing_support(for_inference_not_training=False)
+            assert available, reason
+            seq_idx = packed_seq_params.seq_idx
+            if seq_idx is None:
+                seq_idx = build_packed_seq_idx(packed_seq_params, zxBCdt.shape[1])
+        # The scan runs in float32 here, so its recurrent state is float32 too: the bf16 state dtype
+        # upstream may select to save memory is exactly the precision this override keeps.
+        state_dtype_kwarg = {'state_dtype': torch.float32} if MAMBA_HAS_STATE_DTYPE else {}
+        y = mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            rearrange(self.cp.get_conv1d_weight().float(), 'd 1 w -> d w'),
+            self.cp.get_conv1d_bias().float(),
+            self.cp.get_dt_bias().float(),
+            A,
+            D=(rearrange(self.cp.get_D().float(), '(h p) -> h p', p=self.headdim)
+               if self.D_has_hdim else self.cp.get_D().float()),
+            chunk_size=self.chunk_size,
+            activation=self.activation,
+            headdim=None if self.D_has_hdim else self.headdim,
+            ngroups=self.cp.ngroups_local_tpcp,
+            norm_before_gate=self.norm_before_gate,
+            seq_idx=seq_idx,
+            **state_dtype_kwarg,
+        )
+        y = rearrange(y, 'b l d -> l b d').contiguous().to(dtype)
+        y = self.cp.post_conv_ssm(y, packed_seq_params)
+        if self.rmsnorm:
+            y = self.norm(y)
+        return y
 
 
 class NemotronHBridge(GPTBridge):
@@ -365,7 +416,7 @@ class NemotronHLoader(ModelLoader):
             submodules=MambaLayerSubmodules(
                 norm=TENorm,
                 mixer=ModuleSpec(
-                    module=MambaMixer,
+                    module=NemotronHMambaMixer,
                     submodules=MambaMixerSubmodules(
                         in_proj=TEColumnParallelLinear,
                         out_proj=TERowParallelLinear,

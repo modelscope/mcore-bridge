@@ -16,7 +16,7 @@ from megatron.core.tensor_parallel import VocabParallelEmbedding, all_gather_las
 from megatron.core.tensor_parallel.mappings import (gather_from_tensor_model_parallel_region,
                                                     scatter_to_tensor_model_parallel_region)
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -901,7 +901,24 @@ class Gemma4Loader(ModelLoader):
     model_cls = Gemma4GPTModel
     transformer_block = Gemma4TransformerBlock
 
+    def build_model(self, *args, **kwargs):
+        # Full-attention layers use head_dim 512: FA2 caps at 256 and cuDNN fused has no hd512
+        # kernel, so only UnfusedDotProductAttention can run them. flash/fused backends zero
+        # NVTE_UNFUSED_ATTN, leaving no backend; fall back to auto (TE picks unfused for hd512).
+        text_config = self.config.hf_config.text_config
+        full_head_dim, _ = get_gemma4_attention_dims(text_config, 'full_attention')
+        if full_head_dim > 256 and self.config.attention_backend in (AttnBackend.flash, AttnBackend.fused):
+            logger.warning(
+                f'gemma4 full-attention head_dim={full_head_dim} exceeds the flash/fused kernel limit '
+                '(256); these layers require UnfusedDotProductAttention. Falling back to '
+                'attention_backend=auto.')
+            self.config.attention_backend = AttnBackend.auto
+        return super().build_model(*args, **kwargs)
+
     def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
+        # Per-layer head_dim differs (full vs sliding attention), so linear_proj/qkv shapes are
+        # non-uniform; emit per-layer checkpoint keys instead of homogeneous stacked shards.
+        self.config.hetereogenous_dist_checkpoint = True
         num_moe_experts = self.config.num_moe_experts
         self.config.num_moe_experts = None
         layer_specs = get_gpt_decoder_block_spec(

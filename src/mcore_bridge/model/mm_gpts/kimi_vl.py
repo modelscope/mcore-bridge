@@ -7,7 +7,7 @@ from mcore_bridge.bridge import MultimodalGPTBridge
 
 from ..constant import ModelType
 from ..register import ModelMeta, register_model
-from .utils import HuggingFaceVit
+from .utils import HuggingFaceVit, mirror_legacy_flash_attn_flag
 
 
 class KimiVLBridge(MultimodalGPTBridge):
@@ -16,6 +16,12 @@ class KimiVLBridge(MultimodalGPTBridge):
     hf_final_layernorm_key = 'language_model.model.norm.weight'
     hf_lm_head_key = 'language_model.lm_head.weight'
     hf_score_key = 'language_model.score.weight'
+
+
+class KimiK25Bridge(KimiVLBridge):
+    # Kimi-K2.5's original checkpoint names decoder layers `blocks` (the native transformers class
+    # renames blocks->layers on load); Kimi-VL keeps `layers`. MLA/MoE conversion is inherited.
+    hf_layers_prefix = 'language_model.model.blocks'
 
 
 class KimiVLVit(HuggingFaceVit):
@@ -78,6 +84,7 @@ class KimiK25Vit(HuggingFaceVit):
         for key in ['MoonViT3dPretrainedModel', 'PatchMergerMLP', 'VisionTowerConfig', 'ProjectorConfig']:
             output.append(get_class_from_dynamic_module(f'modeling_kimi_k25.{key}', hf_config.name_or_path))
         MoonViT3dPretrainedModel, PatchMergerMLP, VisionTowerConfig, ProjectorConfig = output
+        mirror_legacy_flash_attn_flag(MoonViT3dPretrainedModel)
         assert hf_config.vision_config.mm_projector_type == 'patchmerger'
         vit_config = VisionTowerConfig(hf_config.vision_config)
         proj_config = ProjectorConfig(hf_config.vision_config)
@@ -111,6 +118,6 @@ class KimiK25Vit(HuggingFaceVit):
 register_model(ModelMeta(
     ModelType.kimi_k25,
     ['kimi_k25'],
-    bridge_cls=KimiVLBridge,
+    bridge_cls=KimiK25Bridge,
     visual_cls=KimiK25Vit,
 ))

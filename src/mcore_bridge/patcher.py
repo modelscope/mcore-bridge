@@ -339,6 +339,56 @@ def _patch_absorbed_mla_lora():
     AbsorbedMLASelfAttention._mcore_lora_patched = True
 
 
+def _patch_mamba_mixer_lora():
+    """Make MambaMixer.sharded_state_dict LoRA-aware for ``in_proj``.
+
+    Upstream hard-reads ``{prefix}in_proj.weight``; a LoRA wrapper publishes
+    ``in_proj.base_layer.weight`` instead, so the save raises KeyError. Mirrors the GDN
+    ``base_layer`` fallback in patches/megatron_glm53_dev.patch. ``out_proj`` already goes
+    through the generic ``sharded_state_dict_default`` path and needs no fallback.
+    """
+    try:
+        from megatron.core.ssm.mamba_mixer import MambaMixer, _split_tensor_factory
+    except ImportError:  # Megatron without the SSM mixer: nothing to patch.
+        return
+    if getattr(MambaMixer, '_mcore_lora_patched', False):
+        return
+    origin = MambaMixer.sharded_state_dict
+
+    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
+        in_proj = self.in_proj
+        if not isinstance(in_proj, BaseTunerLayer):
+            return origin(self, prefix, sharded_offsets, metadata)
+        # Expose the frozen base under the plain key so upstream's hard read and conv1d split
+        # succeed, then re-key in_proj under base_layer and merge the adapter tensors.
+        self.in_proj = in_proj.base_layer
+        try:
+            sd = origin(self, prefix, sharded_offsets, metadata)
+        finally:
+            self.in_proj = in_proj
+        sd.pop(f'{prefix}in_proj.weight', None)
+        wrapper_sd = in_proj.sharded_state_dict(f'{prefix}in_proj.', sharded_offsets, metadata)
+        base_key = f'{prefix}in_proj.base_layer.weight'
+        if base_key in wrapper_sd:
+            wrapper_sd[base_key] = _split_tensor_factory(
+                wrapper_sd[base_key],
+                [
+                    self.d_inner_local_tp,
+                    self.d_inner_local_tp,
+                    self.ngroups_local_tp * self.d_state,
+                    self.ngroups_local_tp * self.d_state,
+                    self.nheads_local_tp,
+                ],
+                ['z', 'x', 'B', 'C', 'dt'],
+                0,
+            )
+        sd.update(wrapper_sd)
+        return sd
+
+    MambaMixer.sharded_state_dict = sharded_state_dict
+    MambaMixer._mcore_lora_patched = True
+
+
 def apply_patch():
     _patch_flash_attn()
     _patch_transformer_engine()
@@ -354,4 +404,5 @@ def apply_patch():
     _patch_mrope()
     _patch_moe_expert_bias_padding_mask()
     _patch_absorbed_mla_lora()
+    _patch_mamba_mixer_lora()
     from mcore_bridge import tuners  # apply patch
