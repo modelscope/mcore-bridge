@@ -502,6 +502,11 @@ class ModelConfig(TransformerConfig):
             self.test_mm_type = getattr(self.model_meta.visual_cls, 'test_mm_type', 'image')
         else:
             self.test_mm_type = 'text'
+        # VL expert bias selects a per-image-token correction vector and needs input_ids in the
+        # router; a language-model-only (text) run has no images and threads no input_ids, so disable
+        # VL routing there. Multimodal runs keep it (the parser enables it from vision_config).
+        if self.language_model_only:
+            self.moe_router_enable_vl_bias = False
         if self.is_multimodal and self.hf_config is None:
             raise ValueError('Multimodal model must specify hf_config.')
         self.is_moe_model = self.num_moe_experts is not None

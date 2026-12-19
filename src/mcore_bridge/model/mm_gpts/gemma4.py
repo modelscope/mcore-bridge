@@ -908,10 +908,9 @@ class Gemma4Loader(ModelLoader):
         text_config = self.config.hf_config.text_config
         full_head_dim, _ = get_gemma4_attention_dims(text_config, 'full_attention')
         if full_head_dim > 256 and self.config.attention_backend in (AttnBackend.flash, AttnBackend.fused):
-            logger.warning(
-                f'gemma4 full-attention head_dim={full_head_dim} exceeds the flash/fused kernel limit '
-                '(256); these layers require UnfusedDotProductAttention. Falling back to '
-                'attention_backend=auto.')
+            logger.warning(f'gemma4 full-attention head_dim={full_head_dim} exceeds the flash/fused kernel limit '
+                           '(256); these layers require UnfusedDotProductAttention. Falling back to '
+                           'attention_backend=auto.')
             self.config.attention_backend = AttnBackend.auto
         return super().build_model(*args, **kwargs)
 

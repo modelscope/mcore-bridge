@@ -1,10 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib.util
 import torch
 from einops import rearrange
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.ssm import mamba_mixer as _mamba_mixer_module
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules, mamba_split_conv1d_scan_combined
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -17,6 +19,11 @@ from mcore_bridge.utils import deep_getattr, get_logger
 from ..constant import ModelType
 from ..hybrid_model import HybridModel
 from ..register import ModelLoader, ModelMeta, register_model
+
+# mcore>=0.20 declares whether the fused scan accepts state_dtype and ships a seq_idx rebuild helper;
+# older cores (0.18.x) lack both, so the fp32 override falls back to the base packing behavior there.
+MAMBA_HAS_STATE_DTYPE = getattr(_mamba_mixer_module, 'MAMBA_HAS_STATE_DTYPE', False)
+_HAS_PACKED_SEQ_HELPERS = importlib.util.find_spec('megatron.core.ssm.packed_seq_helpers') is not None
 
 logger = get_logger()
 
@@ -37,13 +44,13 @@ class NemotronHMambaMixer(MambaMixer):
         A = -torch.exp(self.cp.get_A_log().float())
         seq_idx = None
         if packed_seq_params is not None:
-            from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support, MAMBA_HAS_STATE_DTYPE
-            from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx
+            from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
 
             available, reason = _check_mamba_sequence_packing_support(for_inference_not_training=False)
             assert available, reason
             seq_idx = packed_seq_params.seq_idx
-            if seq_idx is None:
+            if seq_idx is None and _HAS_PACKED_SEQ_HELPERS:
+                from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx
                 seq_idx = build_packed_seq_idx(packed_seq_params, zxBCdt.shape[1])
         # The scan runs in float32 here, so its recurrent state is float32 too: the bf16 state dtype
         # upstream may select to save memory is exactly the precision this override keeps.
