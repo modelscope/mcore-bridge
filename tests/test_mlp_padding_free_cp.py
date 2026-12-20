@@ -100,7 +100,7 @@ def _worker(rank, world_size, init_file, record):
 def _run(tmp_path, world_size):
     manager = mp.Manager()
     record = manager.dict()
-    init_file = str(tmp_path / f'f18-m011-cp{world_size}-init')
+    init_file = str(tmp_path / f'cp{world_size}-init')
     mp.spawn(_worker, args=(world_size, init_file, record), nprocs=world_size, join=True)
     return dict(record)
 
@@ -112,7 +112,7 @@ def test_mlp_padding_free_cp_mask_matches_local_hidden(tmp_path):
     if torch.cuda.device_count() < 2:
         pytest.skip('requires 2 CUDA devices')
     rec = _run(tmp_path, 2)
-    print('M011_MEASURED', rec)
+    print('MEASURED', rec)
     assert rec.get('error') is None, f'forward raised: {rec.get("error")}'
     # the mask length equals the local hidden-states sequence length
     assert rec['mask_len'] == rec['local_seq'] == SEQ_GLOBAL // 2
