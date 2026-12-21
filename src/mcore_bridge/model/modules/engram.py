@@ -7,7 +7,8 @@ from torch import Tensor
 
 from ...utils import gc_collect, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.megatron_utils import split_cp_inputs
-from .engram_fp8 import Fp8EngramEmbedding, fp8_quant_declared
+from ..v41_fake_quant import fake_mxfp8_activation, v41_fake_qat_enabled
+from .engram_fp8 import CpuFp8EngramEmbedding, Fp8EngramEmbedding, fp8_quant_declared
 
 # Per-row scale block of the released V4.1 tables (32x32 quantize_config, row-scaled table).
 DEEPSEEK_V41_ENGRAM_BLOCK_SIZE = 32
@@ -268,9 +269,9 @@ class DeepseekV41Engram(Engram):
 
     def _maybe_use_fp8_tables(self) -> None:
         """Swap the bf16 row shards for the fp8-resident store when the checkpoint declares them."""
-        if use_ngram_embedding_cpu_offload():
-            return
-        if Fp8EngramEmbedding is None or isinstance(self.embedding, Fp8EngramEmbedding):
+        cpu_offload = use_ngram_embedding_cpu_offload()
+        emb_cls = CpuFp8EngramEmbedding if cpu_offload else Fp8EngramEmbedding
+        if emb_cls is None or isinstance(self.embedding, emb_cls):
             return
         if not fp8_quant_declared(getattr(self, 'config', None)):
             return
@@ -286,7 +287,19 @@ class DeepseekV41Engram(Engram):
         self.embedding = None
         del source, first
         gc_collect()
-        self.embedding = Fp8EngramEmbedding(config=self.config, block_size=DEEPSEEK_V41_ENGRAM_BLOCK_SIZE, **spec)
+        if cpu_offload:
+            init_config = copy.copy(self.config)
+            init_config.use_cpu_initialization = True
+            embedding = emb_cls(config=init_config, block_size=DEEPSEEK_V41_ENGRAM_BLOCK_SIZE, **spec)
+            embedding.config = self.config
+            for table in embedding.tables:
+                table.config = self.config
+            if not self.config.use_cpu_initialization:
+                embedding.to(device=torch.cuda.current_device())
+            self.embedding = embedding
+            logger.info('DeepSeek-V4.1 Engram tables are fp8-resident on CPU and not trained.')
+            return
+        self.embedding = emb_cls(config=self.config, block_size=DEEPSEEK_V41_ENGRAM_BLOCK_SIZE, **spec)
         logger.info('DeepSeek-V4.1 Engram tables are fp8-resident and not trained.')
 
     def _mask_excluded_tokens(self, input_ids: Tensor) -> tuple[Tensor, Tensor]:
@@ -343,7 +356,31 @@ class DeepseekV41Engram(Engram):
             return hashes
         return split_cp_inputs(hashes, None, 1, cp_partition_mode='contiguous')
 
-    def forward(self, hidden_states: Tensor, input_ids: Tensor, inference_context=None) -> Tensor:
+    def _forward_v41_fake_qat(self, hidden_states, streams, memory, live, full_output):
+        memory = fake_mxfp8_activation(memory)
+        key_raw = self.key_projection(memory).view_as(streams).float()
+        value = self.value_projection(memory).float()
+        hidden = streams.float()
+        q_weight = self.query_norm.weight.float().view(1, 1, self.num_streams, self.hidden_size)
+        k_weight = self.key_norm.weight.float().view(1, 1, self.num_streams, self.hidden_size)
+        if getattr(self.query_norm, 'zero_centered', False):
+            q_weight = q_weight + 1.0
+        if getattr(self.key_norm, 'zero_centered', False):
+            k_weight = k_weight + 1.0
+        eps = self.query_norm.eps
+        hidden_rms = torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + eps)
+        key_rms = torch.rsqrt(key_raw.square().mean(dim=-1, keepdim=True) + eps)
+        dot = (hidden * q_weight * k_weight * key_raw).sum(dim=-1)
+        dot = dot * hidden_rms.squeeze(-1) * key_rms.squeeze(-1) / self.hidden_size**0.5
+        gate_input = dot.abs().clamp_min(1e-6).sqrt() * dot.sign()
+        gate = torch.sigmoid(gate_input)
+        gate = torch.where(live.unsqueeze(-1), gate, torch.zeros_like(gate))
+        delta = gate.unsqueeze(-1) * value.unsqueeze(2)
+        output = (hidden + delta) if full_output else delta
+        return output.to(hidden_states.dtype).reshape(hidden_states.shape)
+
+    def forward(self, hidden_states: Tensor, input_ids: Tensor, inference_context=None, *,
+                full_output: bool = False) -> Tensor:
         if inference_context is None:
             inference_context = getattr(self, '_bridge_inference_context', None)
         if inference_context is not None:
@@ -394,14 +431,21 @@ class DeepseekV41Engram(Engram):
         finally:
             nvtx_range_pop('engram.lookup')
         streams = hidden_states.view(hidden_states.shape[0], hidden_states.shape[1], self.num_streams, self.hidden_size)
+        live = live_tokens.transpose(0, 1)
+        if v41_fake_qat_enabled(self.config):
+            # vLLM feeds FP8 table rows into MXFP8 WKV and evaluates the gate in FP32.
+            return self._forward_v41_fake_qat(hidden_states, streams, memory, live, full_output)
         shared_value = self.value_projection(memory)
         key = self.key_norm(self.key_projection(memory)).view_as(streams)
         query = self.query_norm(hidden_states).view_as(streams)
         score = (key * query).sum(dim=-1) / self.hidden_size**0.5
         score = score.abs().clamp_min(1e-6).sqrt() * score.sign()
         output = score.sigmoid().unsqueeze(-1) * shared_value.unsqueeze(2)
-        output = output * live_tokens.transpose(0, 1).unsqueeze(-1).unsqueeze(-1)
-        return output.reshape(hidden_states.shape)
+        output = output * live.unsqueeze(-1).unsqueeze(-1)
+        output = output.reshape(hidden_states.shape)
+        if full_output:
+            output = hidden_states + output
+        return output
 
 
 class _DeepseekV41EngramLayerMixin:

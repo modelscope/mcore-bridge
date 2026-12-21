@@ -210,8 +210,9 @@ def test_hc_wrapper_applies_engram_on_nstream_before_delegating():
 
     # Engram-carrying layer: a constant unit delta is added, so the tensor handed to the base
     # forward is the input plus that delta.
-    def engram(hidden_states, input_ids, inference_context):
-        return torch.ones_like(hidden_states)
+    def engram(hidden_states, input_ids, inference_context, *, full_output=False):
+        delta = torch.ones_like(hidden_states)
+        return hidden_states + delta if full_output else delta
 
     engram_layer = object.__new__(DeepseekV41HyperConnectionHybridLayer)
     engram_layer.inner_layer = SimpleNamespace(engram=engram)
@@ -584,3 +585,246 @@ def test_hybrid_forward_rejects_pixel_values_from_extra_block_kwargs(monkeypatch
     stack = object.__new__(DeepseekV41HybridStackModel)
     with pytest.raises(NotImplementedError, match='text-only'):
         DeepseekV41HybridStackModel.forward(stack, input_ids=1, extra_block_kwargs={'pixel_values': 1})
+
+
+def test_dequant_mxfp4_exact_matches_elementwise_reference():
+    import torch
+
+    from mcore_bridge.model.v41_fake_quant import _FP4_E2M1_VALUES, dequant_mxfp4_exact
+
+    rows, width = 3, 64
+    generator = torch.Generator().manual_seed(0)
+    packed = torch.randint(0, 256, (rows, width // 2), generator=generator, dtype=torch.uint8)
+    scales = torch.randint(120, 132, (rows, width // 32), generator=generator, dtype=torch.uint8)
+    got = dequant_mxfp4_exact(packed, scales)
+
+    lut = torch.tensor(_FP4_E2M1_VALUES, dtype=torch.float32)
+    elements = torch.stack([lut[(packed & 0x0F).long()], lut[(packed >> 4).long()]], dim=-1).view(rows, width)
+    scale = scales.view(torch.float8_e8m0fnu).float()
+    expected = (elements.view(rows, width // 32, 32) * scale.unsqueeze(-1)).view(rows, width).to(torch.bfloat16)
+    assert torch.equal(got, expected)
+
+
+def test_store_mxfp4_in_nvfp4_param_round_trip():
+    import torch
+
+    from mcore_bridge.model.v41_fake_quant import dequant_mxfp4_exact, store_mxfp4_in_nvfp4_param
+
+    rows, width = 8, 64
+    generator = torch.Generator().manual_seed(1)
+    packed = torch.randint(0, 256, (rows, width // 2), generator=generator, dtype=torch.uint8)
+    scales = torch.randint(120, 132, (rows, width // 32), generator=generator, dtype=torch.uint8)
+
+    class _NVFP4Param:
+
+        def __init__(self):
+            self.shape = (2, 4, width)
+            self._rowwise_data = torch.zeros((2, 4, width // 2), dtype=torch.uint8)
+            self._rowwise_scale_inv = torch.zeros((rows, width // 32), dtype=torch.uint8)
+
+    param = _NVFP4Param()
+    store_mxfp4_in_nvfp4_param(param, packed.view(2, 4, width // 2), scales)
+    assert getattr(param, '_mxfp4_exact_stored', False)
+    restored = dequant_mxfp4_exact(param._rowwise_data.view(rows, width // 2), param._rowwise_scale_inv)
+    assert torch.equal(restored, dequant_mxfp4_exact(packed, scales))
+
+
+def test_export_weights_rejects_unmatched_include_module_names():
+    from types import SimpleNamespace
+
+    import torch
+
+    from mcore_bridge.bridge.gpt_bridge import GPTBridge
+
+    class _Model(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace()
+
+    bridge = object.__new__(GPTBridge)
+    bridge._convert = lambda *args, **kwargs: iter(())
+    with pytest.raises(RuntimeError, match='include_module_names'):
+        list(bridge.export_weights([_Model()], include_module_names=['missing_proj']))
+
+    bridge._convert = lambda *args, **kwargs: iter([('w', torch.zeros(1))])
+    assert list(bridge.export_weights([_Model()], include_module_names=['q_proj'])) == [('w', torch.zeros(1))]
+
+
+def _mxfp8_qdq_test_input():
+    import torch
+
+    generator = torch.Generator().manual_seed(42)
+    random_rows = torch.randn(37, 96, generator=generator, dtype=torch.float32)
+    specials = torch.tensor([
+        0.0, 1e-6, -1e-6, torch.finfo(torch.float32).tiny, -torch.finfo(torch.float32).tiny, 448.0, -448.0,
+        448.0, 896.0, -896.0, 448.0 * 2.0**-10, 448.0 * 2.0**10, 447.999, 448.001, 2.0**-120, 2.0**-124,
+        -2.0**120, torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max, 1.0
+    ],
+                           dtype=torch.float32)
+    boundary_rows = specials.repeat(5)[:96].repeat(3, 1)
+    return torch.cat([random_rows, boundary_rows], dim=0)
+
+
+def test_mxfp8_qdq_triton_matches_reference_on_cuda():
+    import torch
+
+    from mcore_bridge.model import v41_fake_quant as fq
+
+    if not (torch.cuda.is_available() and fq._TRITON_AVAILABLE):
+        pytest.skip('requires CUDA + Triton')
+    x = _mxfp8_qdq_test_input()
+    strided = torch.randn(x.shape[0], x.shape[1] * 2, device='cuda')[:, ::2]
+    for tensor in (x.cuda(), strided):
+        for dtype in (torch.float32, torch.bfloat16):
+            typed = tensor.to(dtype)
+            for floor in (1e-4, torch.finfo(torch.float32).tiny):
+                got = fq._mxfp8_qdq(typed, floor)
+                expected = fq._mxfp8_qdq_ref(typed, floor)
+                assert got.dtype == dtype
+                assert torch.equal(got, expected)
+
+
+def test_v41_fake_qat_is_scoped_to_v41_config(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+
+    from mcore_bridge.model import v41_fake_quant as fq
+
+    v41_cfg = SimpleNamespace(hf_model_type='deepseek_v41', llm_model_type='deepseek_v41_text')
+    v4_cfg = SimpleNamespace(hf_model_type='deepseek_v4', llm_model_type='deepseek_v4')
+    monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
+    assert fq.v41_fake_qat_enabled(v41_cfg)
+    assert not fq.v41_fake_qat_enabled(v4_cfg)
+    monkeypatch.delenv('MCORE_BRIDGE_V41_FAKE_QAT')
+    assert not fq.v41_fake_qat_enabled(v41_cfg)
+
+    monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
+    x = torch.ones(2, 32)
+    assert fq.v41_mxfp8_kv_qdq(x, v4_cfg) is x
+    assert fq.v41_mxfp8_activation_qdq(x, v4_cfg) is x
+    assert fq.v41_mxfp8_kv_qdq(x, v41_cfg) is not x
+
+
+def test_v41_mxfp8_qdq_straight_through_backward(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+
+    from mcore_bridge.model import v41_fake_quant as fq
+
+    cfg = SimpleNamespace(hf_model_type='deepseek_v41', llm_model_type='deepseek_v41_text')
+    monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    x = torch.randn(4, 64, device=device, requires_grad=True)
+    y = fq.v41_mxfp8_kv_qdq(x, cfg)
+    assert torch.equal(y.detach(), fq._mxfp8_qdq(x.detach(), 1e-4))
+    assert not torch.equal(y.detach(), x.detach())
+    y.sum().backward()
+    assert torch.equal(x.grad, torch.ones_like(x))
+
+
+def test_dequant_mxfp4_exact_cuda_kernel_matches_cpu_reference():
+    import torch
+
+    from mcore_bridge.model.v41_fake_quant import dequant_mxfp4_exact
+
+    if not torch.cuda.is_available():
+        pytest.skip('requires CUDA')
+    rows, width = 5, 96
+    generator = torch.Generator().manual_seed(3)
+    packed = torch.randint(0, 256, (rows, width // 2), generator=generator, dtype=torch.uint8)
+    scales = torch.randint(0, 255, (rows, width // 32), generator=generator, dtype=torch.uint8)
+    got = dequant_mxfp4_exact(packed.cuda(), scales.cuda())
+    expected = dequant_mxfp4_exact(packed, scales)
+    assert torch.equal(got.cpu(), expected)
+
+
+def test_v41_loader_hooks_delegate(monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from mcore_bridge.model.mm_gpts import deepseek_v41 as hyb
+
+    loader = object.__new__(hyb.DeepseekV41Loader)
+    loader.config = SimpleNamespace(fp4_param=False)
+    with loader.model_init_context() as value:
+        assert value is None
+
+    installed, dense_calls = [], []
+    monkeypatch.setattr(hyb, 'install_v41_fake_qat', lambda models, config: installed.append((models, config)))
+    monkeypatch.setattr(hyb, 'enable_bf16_dense_under_fp4', lambda: dense_calls.append(True))
+    monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
+    monkeypatch.delenv('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', raising=False)
+    loader.config = SimpleNamespace(fp4_param=True, hf_model_type='deepseek_v41', llm_model_type='deepseek_v41_text')
+    with loader.model_init_context():
+        pass
+    assert dense_calls == [True]
+    assert os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] == '1'
+    monkeypatch.delenv('MEGATRON_NO_HIGH_PRECISION_INIT_VAL')
+
+    model = object()
+    loader.post_build_model(model)
+    assert installed == [([model], loader.config)]
+
+
+def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+
+    import megatron.core.extensions.transformer_engine as te_ext
+    import transformer_engine.pytorch.module.grouped_linear as te_grouped
+    import transformer_engine.pytorch.module.layernorm_linear as te_ln
+    import transformer_engine.pytorch.module.linear as te_linear
+
+    from mcore_bridge.model import v41_fake_quant as fq
+
+    class _DummyLinear(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, 32))
+
+        def forward(self, x):
+            return x
+
+    class _DummyGrouped(torch.nn.Module):
+
+        def forward(self, x):
+            return x
+
+    class _DummyTEGrouped(_DummyGrouped):
+
+        def __init__(self):
+            super().__init__()
+            self.num_gemms = 1
+            self.weight0 = torch.nn.Parameter(torch.zeros(2, 32))
+
+    monkeypatch.setattr(te_linear, 'Linear', _DummyLinear)
+    monkeypatch.setattr(te_ln, 'LayerNormLinear', _DummyLinear)
+    monkeypatch.setattr(te_grouped, 'GroupedLinear', _DummyGrouped)
+    monkeypatch.setattr(te_ext, 'TEGroupedLinear', _DummyTEGrouped)
+    monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
+    bf16_calls = []
+    monkeypatch.setattr(fq, 'bf16_only_forward', lambda module: bf16_calls.append(module) or module)
+
+    config = SimpleNamespace(hf_model_type='deepseek_v41', llm_model_type='deepseek_v41_text', fp4_param=False)
+    linear, grouped = _DummyLinear(), _DummyTEGrouped()
+    fq.install_v41_fake_qat([torch.nn.ModuleList([linear, grouped])], config)
+    assert linear._dsv41_fake_mxfp8_act is True
+    assert 'forward' in linear.__dict__
+    assert not getattr(grouped, '_dsv41_bf16_compute', False)
+    assert '_get_weight_tensors' not in grouped.__dict__
+    assert bf16_calls == []
+
+    seen = []
+    monkeypatch.setattr(fq, 'fake_mxfp8_activation', lambda t: seen.append(t) or t)
+    linear.weight._dsv41_fp8_act_qat = True
+    linear(torch.ones(1, 32))
+    assert len(seen) == 1
+
+    config.fp4_param = True
+    grouped2 = _DummyTEGrouped()
+    fq.install_v41_fake_qat([torch.nn.ModuleList([grouped2])], config)
+    assert grouped2._dsv41_bf16_compute is True
+    assert callable(grouped2._get_weight_tensors)
+    assert bf16_calls == [grouped2]

@@ -193,8 +193,42 @@ if EPShardedEmbeddingTable is not None:
                     prepend_axis_num=prepend)
             return out
 
+    class CpuFp8EngramTable(Fp8EngramTable):
+        """FP8 Engram rows kept in ordinary host memory, decoded per lookup.
+
+        The fp8 planes and e8m0 scales never move to the accelerator; only the decoded rows
+        cross the host/device boundary, halving the host footprint versus bf16 tables.
+        """
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # Keep the zero-row dtype placeholder out of the parameter list: it lives on CPU
+            # and a zero-element Parameter would still enter DDP/optimizer device checks.
+            weight = self._parameters.pop('weight')
+            self.weight = weight.detach()
+
+        def _apply(self, fn, recurse=True):
+            with torch.no_grad():
+                dtype = fn(self.weight.new_empty(0)).dtype
+                if dtype != self.weight.dtype:
+                    self.weight = self.weight.to(dtype=dtype, device='cpu')
+            return self
+
+        def forward(self, local_row_ids: Tensor) -> Tensor:
+            if self._filled_rows < self.local_num_embeddings:
+                logger.warning_once(f'Engram table ({self.global_num_embeddings} rows) has only '
+                                    f'{self._filled_rows}/{self.local_num_embeddings} rows loaded on this rank; '
+                                    'the remaining rows decode to zero.')
+            flat = local_row_ids.reshape(-1).to(torch.int64).to('cpu')
+            rows = self.fp8_rows.index_select(0, flat)
+            scales = self.fp8_scales.index_select(0, flat)
+            values = decode_fp8_rows(rows, scales, self.block_size, self.weight.dtype)
+            return values.view(*local_row_ids.shape, self.embedding_dim).to(local_row_ids.device)
+
     class Fp8EngramEmbedding(EPShardedMultiTableEmbedding):
         """``EPShardedMultiTableEmbedding`` whose tables are the fp8-resident subclass."""
+
+        table_cls = Fp8EngramTable
 
         def __init__(self,
                      config,
@@ -211,7 +245,7 @@ if EPShardedEmbeddingTable is not None:
             self.ep_group = ep_group
             self.ep_size = get_pg_size(ep_group)
             self.tables = nn.ModuleList([
-                Fp8EngramTable(
+                self.table_cls(
                     config=config,
                     global_num_embeddings=size,
                     embedding_dim=embedding_dim,
@@ -236,6 +270,17 @@ if EPShardedEmbeddingTable is not None:
         def local_parameter_count(self) -> int:
             return sum(table.local_parameter_count for table in self.tables)
 
+    class CpuFp8EngramEmbedding(Fp8EngramEmbedding):
+        """FP8 Engram tables resident in host memory."""
+
+        table_cls = CpuFp8EngramTable
+
+        def _lookup_received_requests(self, requests, table_counts):
+            rows = super()._lookup_received_requests(requests.to('cpu'), table_counts)
+            return rows.to(requests.device)
+
 else:
     Fp8EngramTable = None
     Fp8EngramEmbedding = None
+    CpuFp8EngramTable = None
+    CpuFp8EngramEmbedding = None

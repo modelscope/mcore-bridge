@@ -42,6 +42,7 @@ from ..gpts.deepseek_v4 import DeepseekV4Bridge, DeepseekV4Loader, DSv4HybridSel
 from ..mm_gpt_model import MultimodalGPTModel
 from ..register import ModelMeta, register_model
 from ..rope import get_rope_inv_freq
+from ..v41_fake_quant import enable_bf16_dense_under_fp4, install_v41_fake_qat, v41_fake_qat_enabled
 
 try:
     from megatron.core.transformer.experimental_attention_variant.csa2 import CSA2Compressor as McoreCSA2Compressor
@@ -88,7 +89,7 @@ class CSA2Compressor(McoreCSA2Compressor):
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
-        if getattr(config, 'fp8_param', False):
+        if getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False):
             linear_kwargs = _duplicated_linear_kwargs(config)
             with transformer_engine.pytorch.fp8_model_init(enabled=False):
                 self.linear_wkv = build_module(submodules.linear_wkv, config.hidden_size, config.v_head_dim,
@@ -96,6 +97,12 @@ class CSA2Compressor(McoreCSA2Compressor):
                 if self.compress_ratio == 2:
                     self.linear_wgate = build_module(submodules.linear_wgate, config.hidden_size, config.v_head_dim,
                                                      **linear_kwargs)
+            if getattr(config, 'fp4_param', False):
+                from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+                self.linear_wkv = bf16_only_forward(self.linear_wkv)
+                if self.linear_wgate is not None:
+                    self.linear_wgate = bf16_only_forward(self.linear_wgate)
 
 
 class DeepseekV41DSparkCoreAttention(MegatronModule):
@@ -124,7 +131,7 @@ class CSA2Indexer(McoreCSA2Indexer):
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
-        if getattr(config, 'fp8_param', False):
+        if getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False):
             linear_kwargs = _duplicated_linear_kwargs(config)
             with transformer_engine.pytorch.fp8_model_init(enabled=False):
                 self.linear_weights_proj = build_module(submodules.linear_weights_proj, config.hidden_size,
@@ -132,6 +139,12 @@ class CSA2Indexer(McoreCSA2Indexer):
                 if self.owns_k:
                     self.linear_wk = build_module(submodules.linear_wk, config.v_head_dim, self.head_dim,
                                                   **linear_kwargs)
+            if getattr(config, 'fp4_param', False):
+                from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+                self.linear_weights_proj = bf16_only_forward(self.linear_weights_proj)
+                if self.owns_k:
+                    self.linear_wk = bf16_only_forward(self.linear_wk)
 
 
 class DeepseekV41DSparkAttention(DSv4HybridSelfAttention):
@@ -686,7 +699,7 @@ if _HYBRID_MODEL_AVAILABLE:
                 engram._bridge_inference_context = inference_context
                 engram._bridge_packed_seq_params = packed_seq_params
                 try:
-                    hidden_states = hidden_states + engram(hidden_states, input_ids, inference_context)
+                    hidden_states = engram(hidden_states, input_ids, inference_context, full_output=True)
                 finally:
                     engram._bridge_inference_context = previous_ctx
                     engram._bridge_packed_seq_params = previous_pack
@@ -907,6 +920,17 @@ class DeepseekV41Loader(DeepseekV4Loader):
     transformer_block = McoreTransformerBlock
 
     model_cls = DeepseekV41MultimodalModel
+
+    def model_init_context(self):
+        if getattr(self.config, 'fp4_param', False):
+            os.environ.setdefault('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '1')
+            if v41_fake_qat_enabled(self.config):
+                enable_bf16_dense_under_fp4()
+        return super().model_init_context()
+
+    def post_build_model(self, model) -> None:
+        install_v41_fake_qat([model], self.config)
+        super().post_build_model(model)
 
     def _engram_placement_layer_ids(self, hf_layer_ids):
         """On HybridStack, HF layer ``e`` becomes the attention-only 'D' layer at hybrid index
@@ -1194,13 +1218,32 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
                 raise ValueError('DeepSeek V4.1 source dequantization requires BF16 training parameters')
             if is_torch_npu_available():
                 tensor, scale_inv = tensor.cpu(), scale_inv.cpu()
+            if (tensor.device.type == 'cpu' and param.device.type == 'cuda'):
+                # The dequantizer expands the packed rows to fp32; doing that on the CPU dominated
+                # checkpoint load time. Each call here is one expert or one TP/dense shard, so staging
+                # it on the device costs tens of MiB and is orders of magnitude faster.
+                device = torch.cuda.current_device()
+                tensor = tensor.to(device)
+                scale_inv = scale_inv.to(device)
             if is_fp4:
                 from mcore_bridge.utils import fp4_to_fp8
                 tensor = fp4_to_fp8(tensor)
             tensor = tensor.reshape(*param.shape)
             scales = scale_inv.reshape(-1, scale_inv.shape[-1])
             block_size = (1, 32) if is_fp4 else tuple(quantization.get('weight_block_size') or (128, 128))
-            param.data.copy_(Fp8Dequantizer(block_size).convert(tensor, scales).to(param))
+            dequantized = Fp8Dequantizer(block_size).convert(tensor, scales)
+            if not is_fp4 and block32:
+                # Tag dense checkpoint-FP8 weights so the trainer can emulate vLLM's
+                # MXFP8 dynamic activation quantization on the same linear layers.
+                param._dsv41_fp8_act_qat = True
+            if self._is_nvfp4_param(param):
+                # NVFP4 primary weight (fp4_param): TE quantizes on copy from high precision.
+                dequantized = dequantized.to(torch.bfloat16)
+                param.data.copy_(dequantized)
+                if getattr(param, '_high_precision_init_val', None) is not None:
+                    param._high_precision_init_val.copy_(dequantized)
+                return
+            param.data.copy_(dequantized.to(param))
             return
         return super()._set_param(param, tensor, scale_inv)
 
@@ -1291,6 +1334,9 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         by an explicit ``hf_key`` ('attn' or 'ffn') because each hybrid wrapper owns exactly one
         connection instead of the GPT layer's attention + FFN pair.
         """
+        if not to_mcore and self._include_module_names is not None and not (
+                {'mapping_proj', 'bias', 'alpha'} & self._include_module_names):
+            return
         self._set_state_dict(hyper_connection, 'mapping_proj.weight', hf_state_dict, f'hc_{hf_key}_fn', to_mcore)
         self._set_state_dict(hyper_connection, 'bias', hf_state_dict, f'hc_{hf_key}_base', to_mcore)
         has_hyper_connection = hyper_connection is not None

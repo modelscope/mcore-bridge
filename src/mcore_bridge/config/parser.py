@@ -299,6 +299,25 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             res['dsa_indexer_rotate_activation'] = False
             res['mscale'] = 0.0
             res['mscale_all_dim'] = 0.0
+            # The compressed-KV YaRN parameters live in rope_scaling['compress'];
+            # propagate them so MLAModelConfig/YarnRotaryEmbedding do not fall back
+            # to Megatron's 40x/4096 defaults.
+            compress_rope = (res.get('rope_scaling') or {})
+            compress_rope = compress_rope.get('compress') if isinstance(compress_rope, dict) else None
+            if isinstance(compress_rope, dict):
+                if compress_rope.get('factor') is not None:
+                    res['rotary_scaling_factor'] = compress_rope['factor']
+                if compress_rope.get('original_max_position_embeddings') is not None:
+                    res['original_max_position_embeddings'] = compress_rope['original_max_position_embeddings']
+                if compress_rope.get('beta_fast') is not None:
+                    res['beta_fast'] = compress_rope['beta_fast']
+                if compress_rope.get('beta_slow') is not None:
+                    res['beta_slow'] = compress_rope['beta_slow']
+            # Native V4.1 rejects these three fusions: CSA2 has no MLA masked softmax/down-proj
+            # fusion and its standalone TE SwiGLU activation cannot carry the required clamp.
+            res['mla_down_proj_fusion'] = False
+            res['masked_softmax_fusion'] = False
+            res['use_te_activation_func'] = False
             res['moe_router_enable_expert_bias'] = True
             res['moe_router_enable_vl_bias'] = getattr(hf_config, 'vision_config', None) is not None
             res['csa_window_size'] = window_size

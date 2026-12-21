@@ -75,6 +75,7 @@ class GPTBridge:
         self._fp8_skip_modules = set()
         self._peft_format = False
         self._adapter_name = 'default'
+        self._include_module_names = None
         self._is_saving = False
         self._source_model_dir = None
         self.model_type = config.hf_model_type
@@ -830,6 +831,13 @@ class GPTBridge:
                     mg_scale_inv = mg_scale_inv.view(num_local_experts, -1, mg_scale_inv.shape[-1])
         return tensor, mg_scale_inv
 
+    def _export_module_selected(self, module_key: Optional[str]) -> bool:
+        if self._include_module_names is None:
+            return True
+        if not module_key:
+            return False
+        return module_key.rsplit('.', 1)[-1] in self._include_module_names
+
     def _set_state_dict(self,
                         mg_module,
                         mg_key: str,
@@ -843,6 +851,8 @@ class GPTBridge:
             module_key, param_key = mg_key.rsplit('.', 1)
         else:
             module_key, param_key = None, mg_key
+        if not to_mcore and not self._export_module_selected(module_key):
+            return
         if '.' in hf_key:
             hf_module_key, hf_param_key = hf_key.rsplit('.', 1)
         else:
@@ -1125,6 +1135,9 @@ class GPTBridge:
         else:
             hf_state_dict = {}
         self._set_router(mg_mlp, hf_state_dict, to_mcore)
+        if (not to_mcore and self._include_module_names is not None
+                and not ({'linear_fc1', 'linear_fc2'} & self._include_module_names)):
+            return self._add_prefix(hf_state_dict, hf_prefix)
         if self.config.moe_shared_expert_intermediate_size:
             hf_shared_expert_key = self.hf_shared_expert_key
             if hf_shared_expert_key is None:
@@ -1205,6 +1218,9 @@ class GPTBridge:
         ep_rank: Optional[int] = None,
         is_mtp: bool = False,
     ):
+        if not to_mcore and self._include_module_names is not None and not (
+                {'linear_fc1', 'linear_fc2'} & self._include_module_names):
+            return {}
         if to_mcore:
             hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)
         is_expert = ep_rank is not None
@@ -2461,6 +2477,7 @@ class GPTBridge:
         disable_tqdm: bool = True,
         _is_saving: bool = False,
         skip_unsupported_export: bool = False,
+        include_module_names: Optional[List[str]] = None,
     ):
         """Export Megatron model weights to safetensors (HuggingFace) format as a generator.
 
@@ -2480,6 +2497,8 @@ class GPTBridge:
             disable_tqdm: Whether to disable the tqdm progress bar. Defaults to True.
             skip_unsupported_export: When True, weights whose Megatron->HF export is not implemented
                 are silently skipped instead of raising (RL weight sync); checkpoint save keeps False.
+            include_module_names: Optional leaf module names to export (e.g. LoRA targets for a
+                merged delta sync); None exports the whole model.
 
         Yields:
             Tuple[str, torch.Tensor]: Key-value pairs of parameter names and tensors.
@@ -2491,6 +2510,7 @@ class GPTBridge:
         self._disable_tqdm = disable_tqdm
         self._is_saving = _is_saving
         self._skip_unsupported_export = skip_unsupported_export
+        self._include_module_names = set(include_module_names) if include_module_names else None
         self._peft_target_modules = set()
         self._peft_modules_to_save = set()
         self._fp8_skip_modules = set()
@@ -2500,6 +2520,7 @@ class GPTBridge:
             if isinstance(mg_model, PeftModel):
                 mg_models[i] = mg_model.model
         self.config = mg_models[0].config
+        exported = 0
         with torch.no_grad():
             for k, v in self._convert(mg_models, {}, hf_prefix, False, tqdm_desc=tqdm_desc):
                 if converter and v is not None:
@@ -2507,7 +2528,12 @@ class GPTBridge:
                     if kv is None:
                         continue
                     k, v = kv
+                if v is not None:
+                    exported += 1
                 yield k, v
+        if self._include_module_names is not None and exported == 0:
+            raise RuntimeError(f'export_weights matched no weights for include_module_names='
+                               f'{sorted(self._include_module_names)}')
 
     def save_weights(
         self,

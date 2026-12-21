@@ -15,7 +15,7 @@ class DSAIndexer(McoreDSAIndexer):
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
-        if getattr(config, 'fp8_param', False):
+        if getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False):
             with transformer_engine.pytorch.fp8_model_init(enabled=False):
                 self.linear_weights_proj = build_module(
                     submodules.linear_weights_proj,
@@ -28,6 +28,10 @@ class DSAIndexer(McoreDSAIndexer):
                     skip_weight_param_allocation=False,
                     parallel_mode='duplicated',
                 )
+            if getattr(self.config, 'fp4_param', False):
+                from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+                self.linear_weights_proj = bf16_only_forward(self.linear_weights_proj)
 
     def forward_before_topk(
         self,

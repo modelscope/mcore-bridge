@@ -266,3 +266,34 @@ def test_reinterpret_does_not_convert_values(fp8_module):
     assert torch.equal(raw, payload.view(torch.uint8))
     same = fp8_module.reinterpret_u8(raw)
     assert same.data_ptr() == raw.data_ptr()
+
+
+def test_cpu_fp8_table_keeps_payload_on_cpu_and_decodes_lookup(fp8_module):
+    table = fp8_module.CpuFp8EngramTable(config=_config(), global_num_embeddings=8, embedding_dim=64, ep_group=None)
+    payload, scales = _bits(8, 64, 32, seed=8)
+    table.fill_rows(0, 8, payload, scales)
+    assert 'weight' not in dict(table.named_parameters())
+    assert table.fp8_rows.device.type == 'cpu' and table.fp8_scales.device.type == 'cpu'
+
+    ids = torch.tensor([[3, 1], [7, 0]])
+    reference = fp8_module.decode_fp8_rows(payload.view(torch.uint8), scales, 32, torch.bfloat16)
+    assert torch.equal(table(ids), reference[ids])
+
+    table.to(device='meta')
+    assert table.fp8_rows.device.type == 'cpu' and table.fp8_scales.device.type == 'cpu'
+    table.float()
+    assert table.weight.dtype == torch.float32 and table.fp8_rows.device.type == 'cpu'
+
+
+def test_cpu_fp8_embedding_uses_cpu_tables(fp8_module):
+    embedding = fp8_module.CpuFp8EngramEmbedding(config=_config(), table_sizes=(5, 7), embedding_dim=32, ep_group=None)
+    assert all(isinstance(table, fp8_module.CpuFp8EngramTable) for table in embedding.tables)
+    assert all(table.fp8_rows.device.type == 'cpu' for table in embedding.tables)
+    payloads, scales = zip(*[_bits(rows, 32, 32, seed=20 + i) for i, rows in enumerate((5, 7))])
+    for table, payload, scale in zip(embedding.tables, payloads, scales):
+        table.fill_rows(0, payload.shape[0], payload, scale)
+    hash_ids = torch.tensor([[[0, 0], [4, 6]]])
+    out = embedding(hash_ids)
+    for table_index, payload in enumerate(payloads):
+        expected = fp8_module.decode_fp8_rows(payload.view(torch.uint8), scales[table_index], 32, torch.bfloat16)
+        assert torch.equal(out[..., table_index, :], expected[hash_ids[..., table_index]])

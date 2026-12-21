@@ -159,3 +159,25 @@ def to_device(data: Any, device: Union[str, torch.device, int], non_blocking: bo
         return data.to(device=device, non_blocking=non_blocking)
     else:
         return data
+
+
+def bf16_only_forward(module):
+    """Run a BF16-checkpoint module's forward outside TE FP8/FP4 autocast.
+
+    Compressor / CSA2-indexer projections are stored in BF16 (rebuilt with fp8_model_init
+    disabled). Under a layer-wide NVFP4 autocast TE would quantize their inputs too, and the
+    NVFP4 input quantizer asserts the flattened leading dim is a multiple of 16 -- which the
+    CSA2 indexer key projection violates (latent rows are compressed-block counts, e.g. 104).
+    """
+    import transformer_engine.pytorch as te_pytorch  # lazy: optional transformer_engine
+
+    original_forward = module.forward
+
+    def forward(*args, **kwargs):
+        with te_pytorch.fp8_autocast(enabled=False):
+            return original_forward(*args, **kwargs)
+
+    module.forward = forward
+    return module
+
+
