@@ -35,7 +35,7 @@ from mcore_bridge.model.modules.dspark import DeepseekV41DSparkStack
 from mcore_bridge.model.modules.engram import (DeepseekV41Engram, DeepseekV41TransformerLayer,
                                                build_deepseek_v41_engram_config, has_native_engram)
 from mcore_bridge.model.modules.engram_fp8 import fp8_quant_declared, is_fp8_table
-from mcore_bridge.utils import Fp8Dequantizer, is_master, quantize_dsv41_export_value
+from mcore_bridge.utils import Fp8Dequantizer, get_current_device, is_master, quantize_dsv41_export_value
 
 from ..constant import ModelType
 from ..gpts.deepseek_v4 import DeepseekV4Bridge, DeepseekV4Loader, DSv4HybridSelfAttention, _apply_mla_rope
@@ -117,7 +117,7 @@ class DeepseekV41DSparkCoreAttention(MegatronModule):
         world_size = parallel_state.get_tensor_model_parallel_world_size()
         if config.num_attention_heads % world_size:
             raise ValueError('DSpark attention heads must be divisible by tensor parallel size.')
-        device = 'cpu' if config.use_cpu_initialization else torch.cuda.current_device()
+        device = 'cpu' if config.use_cpu_initialization else get_current_device()
         self.attn_sink = mark_keep_in_fp32(
             nn.Parameter(torch.zeros(config.num_attention_heads // world_size, dtype=torch.float32, device=device)))
 
@@ -512,8 +512,7 @@ class DeepseekV41Vision(nn.Module):
         self.image_start = nn.Parameter(torch.empty(config.hidden_size))
         self.image_end = nn.Parameter(torch.empty(config.hidden_size))
         self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
-        target_device = torch.cuda.current_device() if torch.cuda.is_available() else None
-        self.to(device=target_device, dtype=config.params_dtype)
+        self.to(device=get_current_device(), dtype=config.params_dtype)
         # Official RMSNorm scales remain fp32 even when the remaining ViT is bf16.
         for module in self.modules():
             if isinstance(module, DeepseekV41VisionRMSNorm):
@@ -1218,11 +1217,12 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
                 raise ValueError('DeepSeek V4.1 source dequantization requires BF16 training parameters')
             if is_torch_npu_available():
                 tensor, scale_inv = tensor.cpu(), scale_inv.cpu()
-            if (tensor.device.type == 'cpu' and param.device.type == 'cuda'):
+            if (tensor.device.type == 'cpu' and param.device.type not in ('cpu', 'meta')
+                    and not is_torch_npu_available()):
                 # The dequantizer expands the packed rows to fp32; doing that on the CPU dominated
                 # checkpoint load time. Each call here is one expert or one TP/dense shard, so staging
                 # it on the device costs tens of MiB and is orders of magnitude faster.
-                device = torch.cuda.current_device()
+                device = param.device
                 tensor = tensor.to(device)
                 scale_inv = scale_inv.to(device)
             if is_fp4:

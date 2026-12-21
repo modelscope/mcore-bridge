@@ -828,3 +828,42 @@ def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):
     assert grouped2._dsv41_bf16_compute is True
     assert callable(grouped2._get_weight_tensors)
     assert bf16_calls == [grouped2]
+
+
+def test_v41_model_config_overrides_unsupported_fusions(monkeypatch):
+    from types import SimpleNamespace
+
+    import mcore_bridge.model as model_mod
+    from mcore_bridge.config import MLAModelConfig
+
+    monkeypatch.setattr(model_mod, 'get_model_meta',
+                        lambda model_type: SimpleNamespace(visual_cls=None, bridge_cls=lambda config: None))
+    config = MLAModelConfig(
+        hf_model_type='deepseek_v41', llm_model_type='deepseek_v41',
+        num_layers=2, hidden_size=64, ffn_hidden_size=128,
+        num_attention_heads=4, num_query_groups=1,
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1,
+        masked_softmax_fusion=True, use_te_activation_func=True,
+        bf16=True, params_dtype='bf16', multi_latent_attention=True,
+        num_moe_experts=4, moe_ffn_hidden_size=128,
+        hf_config=SimpleNamespace(image_token_id=129264), language_model_only=True,
+    )
+    assert config.masked_softmax_fusion is False
+    assert config.use_te_activation_func is False
+
+
+def test_clear_frozen_quant_init_stash_releases_only_frozen():
+    import torch
+    from mcore_bridge.utils import clear_frozen_quant_init_stash
+
+    frozen = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+    trainable = torch.nn.Parameter(torch.zeros(4), requires_grad=True)
+    for param in (frozen, trainable):
+        param._high_precision_init_val = torch.zeros(4, dtype=torch.bfloat16)
+        param.clear_high_precision_init_val = lambda param=param: setattr(param, '_high_precision_init_val', None)
+    model = torch.nn.Module()
+    model.frozen = frozen
+    model.trainable = trainable
+    assert clear_frozen_quant_init_stash([model]) == 8
+    assert frozen._high_precision_init_val is None
+    assert trainable._high_precision_init_val is not None

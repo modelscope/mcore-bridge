@@ -5,7 +5,7 @@ import dataclasses
 import torch
 from torch import Tensor
 
-from ...utils import gc_collect, get_logger, use_ngram_embedding_cpu_offload
+from ...utils import gc_collect, get_current_device, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.megatron_utils import split_cp_inputs
 from ..v41_fake_quant import fake_mxfp8_activation, v41_fake_qat_enabled
 from .engram_fp8 import CpuFp8EngramEmbedding, Fp8EngramEmbedding, fp8_quant_declared
@@ -258,7 +258,7 @@ class DeepseekV41Engram(Engram):
             for table in self.embedding.tables:
                 table.config = config
             if not config.use_cpu_initialization:
-                self.to(device=torch.cuda.current_device())
+                self.to(device=get_current_device())
         # PR #7231's DeepSeek variant predates the released V4.1 checkpoint layout.
         # Keep its initialized weights but remove parameters absent from that checkpoint.
         self.value_projection.register_parameter('bias', None)
@@ -295,7 +295,7 @@ class DeepseekV41Engram(Engram):
             for table in embedding.tables:
                 table.config = self.config
             if not self.config.use_cpu_initialization:
-                embedding.to(device=torch.cuda.current_device())
+                embedding.to(device=get_current_device())
             self.embedding = embedding
             logger.info('DeepSeek-V4.1 Engram tables are fp8-resident on CPU and not trained.')
             return

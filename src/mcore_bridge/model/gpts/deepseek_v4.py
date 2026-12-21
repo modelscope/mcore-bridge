@@ -7,6 +7,7 @@ from functools import partial
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from transformers.utils import is_torch_npu_available
 
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.model.v41_fake_quant import (store_mxfp4_in_nvfp4_param, v41_fake_qat_enabled,
@@ -762,11 +763,11 @@ class DeepseekV4Bridge(GPTBridge):
         is_fp4 = tensor.dtype == torch.int8 and tensor.shape[-1] * 2 == param.shape[-1]
         if not is_fp4:
             return super()._set_param(param, tensor, scale_inv)
-        if tensor.device.type == 'cpu' and param.device.type == 'cuda':
+        if tensor.device.type == 'cpu' and param.device.type not in ('cpu', 'meta') and not is_torch_npu_available():
             # The dequantizer expands the packed rows to fp32; on the CPU that dominated checkpoint
             # load time (~50 s per hybrid layer). Each call is one expert matrix, so staging it on
             # the device costs a few tens of MiB and is two orders of magnitude faster.
-            device = torch.cuda.current_device()
+            device = param.device
             tensor = tensor.to(device)
             scale_inv = scale_inv.to(device)
         if self._is_nvfp4_param(param) and v41_fake_qat_enabled(self.config):

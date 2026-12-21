@@ -21,7 +21,7 @@ from torch.utils.checkpoint import checkpoint
 from types import SimpleNamespace
 
 from mcore_bridge.tuners.lora import LoraParallelLinear
-from mcore_bridge.utils import get_logger
+from mcore_bridge.utils import get_current_device, get_logger
 
 try:
     from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
@@ -203,7 +203,7 @@ class Inkling2TensorLinear(MegatronModule):
 
 
 def _parameter_device(config):
-    return torch.device('cpu') if config.use_cpu_initialization else torch.cuda.current_device()
+    return torch.device('cpu') if config.use_cpu_initialization else get_current_device()
 
 
 class _Inkling2NativeModule(MegatronModule):
