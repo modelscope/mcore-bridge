@@ -91,16 +91,39 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
         self,
         base_layer,
         adapter_name: str,
-        r: int = 0,
-        lora_alpha: int = 1,
-        lora_dropout: float = 0.0,
-        fan_in_fan_out: bool = False,
-        init_lora_weights: bool = True,
-        use_rslora: bool = False,
-        use_dora: bool = False,
-        lora_bias: bool = False,
+        r: Optional[int] = None,
+        lora_alpha: Optional[int] = None,
+        lora_dropout: Optional[float] = None,
+        fan_in_fan_out: Optional[bool] = None,
+        init_lora_weights: Optional[bool] = None,
+        use_rslora: Optional[bool] = None,
+        use_dora: Optional[bool] = None,
+        lora_bias: Optional[bool] = None,
         **kwargs,
     ):
+        # peft >= 0.19 passes the LoraConfig as config= (older versions: lora_config=)
+        # when constructing the layer; explicit arguments take precedence over it.
+        lora_config = kwargs.pop('config', None)
+        if lora_config is None:
+            lora_config = kwargs.pop('lora_config', None)
+        else:
+            kwargs.pop('lora_config', None)
+        if r is None:
+            r = getattr(lora_config, 'r', 0)
+        if lora_alpha is None:
+            lora_alpha = getattr(lora_config, 'lora_alpha', 1)
+        if lora_dropout is None:
+            lora_dropout = getattr(lora_config, 'lora_dropout', 0.0)
+        if fan_in_fan_out is None:
+            fan_in_fan_out = getattr(lora_config, 'fan_in_fan_out', False)
+        if init_lora_weights is None:
+            init_lora_weights = getattr(lora_config, 'init_lora_weights', True)
+        if use_rslora is None:
+            use_rslora = getattr(lora_config, 'use_rslora', False)
+        if use_dora is None:
+            use_dora = getattr(lora_config, 'use_dora', False)
+        if lora_bias is None:
+            lora_bias = getattr(lora_config, 'lora_bias', False)
         config = base_layer.config
         super().__init__(config=config)
         with warnings.catch_warnings():
