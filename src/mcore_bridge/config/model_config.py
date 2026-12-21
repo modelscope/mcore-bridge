@@ -482,9 +482,8 @@ class ModelConfig(TransformerConfig):
             self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
         super().__post_init__()
 
-        # TE disables FlashAttention for any non-vanilla softmax (sink attention: off-by-one /
-        # learnable). A flash-only backend also zeroes NVTE_FUSED_ATTN/NVTE_UNFUSED_ATTN, leaving
-        # no backend at all; fall back to auto so TE picks fused/unfused, which support sinks.
+        # TE disables FlashAttention for non-vanilla softmax (sink attention), and a flash-only backend also
+        # zeroes the fused/unfused backends; fall back to auto so TE picks one that supports sinks.
         from megatron.core.transformer.enums import AttnBackend
         if self.softmax_type != 'vanilla' and self.attention_backend == AttnBackend.flash:
             logger.warning(
@@ -502,9 +501,8 @@ class ModelConfig(TransformerConfig):
             self.test_mm_type = getattr(self.model_meta.visual_cls, 'test_mm_type', 'image')
         else:
             self.test_mm_type = 'text'
-        # VL expert bias selects a per-image-token correction vector and needs input_ids in the
-        # router; a language-model-only (text) run has no images and threads no input_ids, so disable
-        # VL routing there. Multimodal runs keep it (the parser enables it from vision_config).
+        # VL expert bias needs input_ids in the router; a language-model-only run threads none, so disable VL
+        # routing there (multimodal runs keep it, enabled from vision_config by the parser).
         if self.language_model_only:
             self.moe_router_enable_vl_bias = False
         if self.is_multimodal and self.hf_config is None:

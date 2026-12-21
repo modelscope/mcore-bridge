@@ -383,9 +383,8 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
                 core_attn_kwargs['boundary_kv'] = boundary_kv
             if csa2_state is not None:
                 core_attn_kwargs['csa2_state'] = csa2_state
-            # CSA derives masking itself: implicit causal in the native SBHD slice, document
-            # boundaries from packed_seq_params in THD. It rejects any explicit attention_mask
-            # (csa.py forward), so the dense causal/padding mask twinkle builds must not ride here.
+            # CSA derives its own masking (causal in SBHD, document boundaries from packed_seq_params in THD)
+            # and rejects an explicit attention_mask, so twinkle's dense mask must not ride here.
             core_attn_out = self.core_attention(
                 query,
                 key,

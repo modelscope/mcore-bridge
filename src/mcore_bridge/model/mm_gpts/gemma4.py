@@ -902,9 +902,8 @@ class Gemma4Loader(ModelLoader):
     transformer_block = Gemma4TransformerBlock
 
     def build_model(self, *args, **kwargs):
-        # Full-attention layers use head_dim 512: FA2 caps at 256 and cuDNN fused has no hd512
-        # kernel, so only UnfusedDotProductAttention can run them. flash/fused backends zero
-        # NVTE_UNFUSED_ATTN, leaving no backend; fall back to auto (TE picks unfused for hd512).
+        # Full-attention layers use head_dim 512, which only UnfusedDotProductAttention supports; flash or
+        # fused backends zero NVTE_UNFUSED_ATTN and leave no backend, so fall back to auto.
         text_config = self.config.hf_config.text_config
         full_head_dim, _ = get_gemma4_attention_dims(text_config, 'full_attention')
         if full_head_dim > 256 and self.config.attention_backend in (AttnBackend.flash, AttnBackend.fused):

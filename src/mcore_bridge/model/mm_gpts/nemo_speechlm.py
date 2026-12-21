@@ -71,9 +71,8 @@ class NemoSpeechLMBridge(NemotronHBridge):
         if not to_mcore or ep_rank is None or self._peft_format:
             return super()._set_mlp_state(mg_mlp, hf_state_dict, hf_prefix, layer_idx, to_mcore, ep_rank, is_mtp)
         hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)
-        # transformers-named checkpoints store per-expert up_proj/down_proj under experts.{idx}
-        # (no NeMo fused gate_and_up_projs/down_projs); once the experts. prefix is stripped the
-        # base nemotron_h per-expert mapping handles them directly.
+        # transformers-named checkpoints store per-expert up_proj/down_proj under experts.{idx}; once that
+        # prefix is stripped the base nemotron_h per-expert mapping handles them directly.
         if 'gate_and_up_projs.weight' not in hf_state_dict and 'gate_and_up_projs' not in hf_state_dict:
             return super()._set_mlp_state(mg_mlp, hf_state_dict, '', layer_idx, to_mcore, ep_rank, is_mtp)
         num_local_experts = self.config.num_moe_experts // self.ep_size
@@ -259,9 +258,8 @@ class _TransformersPerception(torch.nn.Module):
 
     def get_audio_features(self, input_features, input_features_mask):
         output = self.encoder(input_features, input_features_mask=input_features_mask, return_dict=True)
-        # The aligner proj keeps its native fp32 weight while the audio encoder runs in the model
-        # compute dtype (bf16); align the encoder output to the proj dtype for the matmul (the
-        # result is cast back to the LLM embed dtype by the caller).
+        # The aligner proj keeps its native fp32 weight while the audio encoder runs in the compute dtype;
+        # align the encoder output to the proj dtype (the caller casts the result back to the LLM dtype).
         audio_embeds = self.proj(output.last_hidden_state.to(self.proj.weight.dtype))
         lengths = input_features_mask.sum(-1).to(torch.long)
         # Same factor as processor.subsampling_factor / the template's token estimate.

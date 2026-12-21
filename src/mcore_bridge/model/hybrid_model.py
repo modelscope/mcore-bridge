@@ -51,10 +51,8 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
             rotary_base=config.rotary_base,
             vp_stage=vp_stage,
         )
-        # Mirror GPTModel._preprocess (gpt_model.py): a frozen embedding yields a decoder input
-        # with no grad_fn, so under full recompute the reentrant checkpoint detaches every inner
-        # LoRA parameter (grad_norm=0). Mark the input as requiring grad to keep the segment in
-        # the autograd graph. Generic to any HybridModel LoRA + frozen-embedding + recompute case.
+        # Mirror GPTModel._preprocess: a frozen embedding yields a decoder input with no grad_fn, so full
+        # recompute detaches every inner LoRA parameter; mark the input requiring grad to keep the segment.
         self.decoder.register_forward_pre_hook(self._decoder_input_requires_grad, with_kwargs=True)
 
     @staticmethod

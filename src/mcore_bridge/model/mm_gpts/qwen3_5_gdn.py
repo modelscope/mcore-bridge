@@ -14,9 +14,8 @@ class Qwen3_5Bridge(Qwen3NextGDNBridgeMixin):
 
 
 class Qwen3_5MoeTextBridge(Qwen3NextGDNBridgeMixin):
-    # Text-only qwen3_5_moe_text checkpoint (Qwen3_5MoeForCausalLM): bare model.layers / embed_tokens
-    # keys (GPTBridge defaults), no language_model wrapper. Shares the qwen3_5_moe GDN conversion
-    # (base _set_linear_in_proj fuses the transformers separate in_proj_qkv/z/b/a into mcore in_proj).
+    # Text-only qwen3_5_moe_text checkpoints use bare model.layers / embed_tokens keys with no
+    # language_model wrapper, so the qwen3_5_moe GDN conversion applies unchanged.
     pass
 
 

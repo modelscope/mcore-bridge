@@ -10,10 +10,8 @@ from mcore_bridge.utils import safe_ddp_context
 
 
 def compat_torch_fx_flag():
-    # 4.x-era remote modeling files import is_torch_fx_available at module scope; transformers 5.x
-    # removed it. Shim it into this actor process (mcore counterpart of swift's
-    # ModelLoader.compat_torch_fx_flag). Process-wide and idempotent: a module imported once keeps
-    # resolving the name later, so it is deliberately never undone.
+    # 4.x remote modeling files import is_torch_fx_available, which transformers 5.x removed; shim it into
+    # this process. Idempotent and never undone: an imported module keeps resolving the name later.
     import transformers.utils.import_utils as import_utils
 
     if not hasattr(import_utils, 'is_torch_fx_available'):
@@ -38,10 +36,8 @@ def patch_get_dynamic_module():
 
 
 def mirror_legacy_flash_attn_flag(klass):
-    # transformers 5.x renamed _supports_flash_attn_2 -> _supports_flash_attn and its attention gate
-    # reads only the new name; remote vit classes declaring just the legacy flag are refused FA2 at
-    # _from_config. Mirror the declaration (idempotent, never invent support). Megatron-path counterpart
-    # of swift's compat_legacy_flash_attn_flag, applied before the tower is instantiated.
+    # transformers 5.x reads only _supports_flash_attn, so remote vit classes declaring just the legacy
+    # _supports_flash_attn_2 are refused FA2; mirror the declaration before the tower is instantiated.
     if klass.__dict__.get('_supports_flash_attn_2', False) and not klass.__dict__.get('_supports_flash_attn', False):
         klass._supports_flash_attn = True
 

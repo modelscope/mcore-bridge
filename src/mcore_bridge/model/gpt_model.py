@@ -148,10 +148,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             config.cache_mla_latents = False
             config.rotary_scaling_factor = 40
             self._init_mla_softmax_scale(config)
-        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
-        # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
-        # embedding drops output_layer entirely (below), so a tie would make
-        # shared_embedding_or_output_weight() read None.weight on the last PP stage.
+        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding: a seq_cls head keeps its
+        # own [num_labels, hidden] weight, and an embedding model drops output_layer entirely (below).
         _share_embed_output = (not config.untie_embeddings_and_output_weights
                                and config.task_type not in ('seq_cls', 'embedding'))
         # 0.20's GPTModel rejects mHC + PP>1 + MTP because upstream contracts the residual before the

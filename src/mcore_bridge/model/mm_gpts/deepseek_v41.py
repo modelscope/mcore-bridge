@@ -951,13 +951,8 @@ class DeepseekV41Loader(DeepseekV4Loader):
         # Build the spec from the *hybrid* config so the CSA2 attention sees the doubled-space
         # csa arrays. ``build_model`` caches it on ``self._hybrid_config`` first.
         if isinstance(hybrid_dsv4_stack_spec, ModuleSpec):
-            # megatron-core 0.20 ships ``hybrid_dsv4_stack_spec`` as a static ModuleSpec alias of
-            # ``hybrid_stack_spec``, not a config-driven builder. HybridModel derives the HybridStack
-            # layer_config_list from config.hybrid_layer_pattern, so the spec must stay a ModuleSpec
-            # (calling it would build HybridStack with no layer list). Copy it because the module
-            # swaps below mutate shared submodules. Its stock 'D' layer is AbsorbedMLA+DSA, so give
-            # 'D' the native DSv4 attention the passing V4 GPT path uses; the compress ratio stays
-            # array-driven via csa_compress_ratios[layer_number - 1] on the doubled hybrid config.
+            # mcore 0.20 ships hybrid_dsv4_stack_spec as a static ModuleSpec alias, so copy it (the swaps below
+            # mutate shared submodules) and give 'D' the native DSv4 attention the V4 GPT path uses.
             from megatron.core.extensions.transformer_engine import TENorm
             from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
             from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -1235,10 +1230,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return super()._set_param(param, tensor, scale_inv)
 
     def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
-        # The official V4.1 checkpoint uses V4-native root names (embed.weight/attn.wq_a/...); a
-        # transformers-saved checkpoint (e.g. the tiny fixture) uses transformers names instead.
-        # Detect that naming once on load and rename to the native roots the V4 mapping expects,
-        # leaving native checkpoints untouched. The flag drives the inverse rename on export.
+        # Detect transformers naming once on load and rename to the V4-native roots the mapping expects; the
+        # flag drives the inverse rename on export, and native checkpoints stay untouched.
         if to_mcore and ('model.embed_tokens.weight' in hf_state_dict or any('.self_attn.' in k
                                                                              for k in hf_state_dict)):
             self._hf_transformers_naming = True
@@ -1268,9 +1261,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         'model.hc_head.hc_base': 'hc_head_base',
         'model.hc_head.hc_scale': 'hc_head_scale',
     }
-    # Ordered, applied cumulatively: compressor rules precede generic self_attn rules; '.mlp.' then
-    # '.gate.e_score_correction_bias' compose. Renamed hc keys end in '_scale' (never '.scale') so the
-    # V4 scale->weight_scale_inv rewrite cannot corrupt them.
+    # Ordered and cumulative: compressor rules precede generic self_attn ones. Renamed hc keys end in
+    # '_scale' (never '.scale') so the V4 scale->weight_scale_inv rewrite cannot corrupt them.
     _TF_LAYER_RULES = (
         ('.self_attn.compressor.kv_proj.', '.attn.compressor.wkv.'),
         ('.self_attn.compressor.gate_proj.', '.attn.compressor.wgate.'),
@@ -1394,9 +1386,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return self._add_prefix(hf_state_dict, hf_prefix)
 
     def _set_final_layernorm(self, lm_model, hf_state_dict, to_mcore):
-        # HybridStack names the trailing norm final_norm and owns a learned hc_head_{base,fn,scale}
-        # output head (hybrid_block.py). Map it when the checkpoint carries it; native checkpoints
-        # without a learned hc_head keep the norm-only behavior.
+        # HybridStack names the trailing norm final_norm and owns a learned hc_head_{base,fn,scale} head; map
+        # it only when the checkpoint carries it, so norm-only checkpoints keep their behavior.
         self._set_state_dict(lm_model, 'decoder.final_norm.weight', hf_state_dict, self.hf_final_layernorm_key,
                              to_mcore)
         for key in ('hc_head_base', 'hc_head_fn', 'hc_head_scale'):
@@ -1550,9 +1541,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     def _set_router(self, mg_mlp, hf_state_dict, to_mcore, **kwargs):
         super()._set_router(mg_mlp, hf_state_dict, to_mcore, **kwargs)
         if self.config.moe_router_enable_vl_bias:
-            # transformers-naming HF gates expose only e_score_correction_bias (no VL bias weight);
-            # the router's zero-init expert_bias_vl buffer is mcore-internal, so skip the V4-native
-            # gate.bias_vl transfer on that path. Native checkpoints keep loading it unchanged.
+            # transformers-naming HF gates expose only e_score_correction_bias; expert_bias_vl is an
+            # mcore-internal zero-init buffer, so skip the V4-native gate.bias_vl transfer on that path.
             if self._hf_transformers_naming:
                 return
             self._set_state_dict(mg_mlp, 'router.expert_bias_vl', hf_state_dict, 'gate.bias_vl', to_mcore)
@@ -1779,9 +1769,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
             if has_wgate:
                 self._set_state_dict(mg_attn, 'core_attention.compressor.linear_wgate.weight', hf_state_dict,
                                      'compressor.wgate.weight', to_mcore)
-            # mcore 0.20 Compressor owns a learned positional bias `ape`; the transformers-named
-            # checkpoint calls it compressor.position_bias (renamed to compressor.ape). Gate on key
-            # presence / naming flag so real CSA2 checkpoints (no ape) stay byte-identical.
+            # mcore 0.20 Compressor owns a learned positional bias `ape`, named compressor.position_bias in
+            # transformers checkpoints; gate on key presence so CSA2 checkpoints without ape stay unchanged.
             has_ape = self._reduce_tensor_pp_group(
                 compressor is not None and getattr(compressor, 'ape', None) is not None, to_mcore)
             if has_ape and ((to_mcore and 'compressor.ape' in hf_state_dict) or
