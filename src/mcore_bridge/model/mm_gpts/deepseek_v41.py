@@ -953,6 +953,21 @@ class DeepseekV41Loader(DeepseekV4Loader):
         if isinstance(hybrid_dsv4_stack_spec, ModuleSpec):
             # mcore 0.20 ships hybrid_dsv4_stack_spec as a static ModuleSpec alias, so copy it (the swaps below
             # mutate shared submodules) and give 'D' the native DSv4 attention the V4 GPT path uses.
+            csa2_wiring = [
+                *(self.config.csa2_kv_source_layers or []),
+                *(self.config.csa2_index_source_layers or []),
+                *([] if self.config.csa2_candidate_source_layer is None else [self.config.csa2_candidate_source_layer]),
+            ]
+            if csa2_wiring:
+                # The V4 CSA builds its compressor and indexer from the compress ratio alone; the
+                # checkpoint's CSA2 layers do not follow that rule, so the built stack would not
+                # carry the checkpoint's compressor / indexer weights.
+                raise NotImplementedError(
+                    'DeepSeek-V4.1 with CSA2 cross-layer wiring (csa2_kv_source_layers, '
+                    'csa2_index_source_layers, csa2_candidate_source_layer) needs a Megatron-Core that '
+                    'ships the CSA2 hybrid stack (dev). This Megatron-Core provides only the static V4 '
+                    'hybrid spec, whose attention derives the compressor and indexer from the compress '
+                    'ratio alone and cannot load this checkpoint.')
             from megatron.core.extensions.transformer_engine import TENorm
             from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
             from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
