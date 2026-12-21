@@ -365,6 +365,18 @@ class NemotronHBridge(GPTBridge):
             hf_state_dict = self._add_prefix(hf_state_dict, hf_prefix)
         return hf_state_dict
 
+    @staticmethod
+    def _seed_init_mtp(config, modules) -> None:
+        """Seed-init the 2D weights of MTP modules whose checkpoint weights are absent.
+
+        With ``perform_initialization=False`` they stay ``torch.empty`` storage, and the MTP forward
+        turns that into NaN gradients.
+        """
+        for module in modules:
+            for param in module.parameters():
+                if param.ndim == 2:
+                    config.init_method(param.data)
+
     def _convert_mtp_layer(self, lm_model, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         """Map one MTP depth, whose inner layers span several HF indices.
 
@@ -376,13 +388,28 @@ class NemotronHBridge(GPTBridge):
         mtp_layer = lm_model.mtp.layers[layer_idx] if hasattr(lm_model, 'mtp') else None
         n_inner = len(pattern)
         exported = {}
+        if to_mcore and mtp_layer is not None:
+            prefixes = [f'{hf_prefix}{layer_idx * n_inner + i}.' for i in range(n_inner)]
+            if all(not self._remove_prefix(hf_state_dict, p) for p in prefixes):
+                # Whole MTP depth absent: the per-inner continue left torch.empty params uninitialized
+                # (perform_initialization=False), so MTP forward read allocator garbage -> NaN.
+                logger.warning(f'MTP depth {layer_idx} weights not found under {hf_prefix}{layer_idx}*; '
+                               'randomly initializing (seeded init_method).')
+                self._seed_init_mtp(mtp_layer.config, [mtp_layer])
+                return {}
         for inner_idx in range(n_inner):
             inner_prefix = f'{hf_prefix}{layer_idx * n_inner + inner_idx}.'
             if to_mcore:
                 inner_sd = self._remove_prefix(hf_state_dict, inner_prefix)
                 if not inner_sd:
-                    logger.info(f'MTP inner layer {inner_prefix} safetensors weights not found, '
-                                'this part will be randomly initialized.')
+                    # A partly absent depth leaves the same torch.empty params as a fully absent one.
+                    logger.warning(f'MTP inner layer {inner_prefix} safetensors weights not found, '
+                                   'randomly initializing (seeded init_method).')
+                    missing = [mtp_layer.mtp_model_layer.layers[inner_idx]]
+                    # enorm/hnorm/eh_proj live on the MTP layer itself and are loaded with inner 0.
+                    if inner_idx == 0:
+                        missing += [mtp_layer.enorm, mtp_layer.hnorm, mtp_layer.eh_proj]
+                    self._seed_init_mtp(mtp_layer.config, missing)
                     continue
             else:
                 inner_sd = {}
