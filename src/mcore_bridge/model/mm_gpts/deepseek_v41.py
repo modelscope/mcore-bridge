@@ -1334,8 +1334,8 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         by an explicit ``hf_key`` ('attn' or 'ffn') because each hybrid wrapper owns exactly one
         connection instead of the GPT layer's attention + FFN pair.
         """
-        if not to_mcore and self._include_module_names is not None and not (
-                {'mapping_proj', 'bias', 'alpha'} & self._include_module_names):
+        if not to_mcore and self._include_module_names is not None and not ({'mapping_proj', 'bias', 'alpha'}
+                                                                            & self._include_module_names):
             return
         self._set_state_dict(hyper_connection, 'mapping_proj.weight', hf_state_dict, f'hc_{hf_key}_fn', to_mcore)
         self._set_state_dict(hyper_connection, 'bias', hf_state_dict, f'hc_{hf_key}_base', to_mcore)

@@ -1218,8 +1218,8 @@ class GPTBridge:
         ep_rank: Optional[int] = None,
         is_mtp: bool = False,
     ):
-        if not to_mcore and self._include_module_names is not None and not (
-                {'linear_fc1', 'linear_fc2'} & self._include_module_names):
+        if not to_mcore and self._include_module_names is not None and not ({'linear_fc1', 'linear_fc2'}
+                                                                            & self._include_module_names):
             return {}
         if to_mcore:
             hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)

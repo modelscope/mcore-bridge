@@ -179,5 +179,3 @@ def bf16_only_forward(module):
 
     module.forward = forward
     return module
-
-

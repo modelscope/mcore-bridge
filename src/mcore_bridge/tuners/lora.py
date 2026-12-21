@@ -490,12 +490,11 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                 x = x.to(dtype)
 
                 # LoRA A/B run in BF16 outside TE quantization; a quantized GEMM rejects BF16 adapters.
-                quant_enabled = (getattr(self.config, 'fp8', None) or getattr(self.config, 'fp4', None)
-                                 or getattr(self.config, 'fp8_param', False)
-                                 or getattr(self.config, 'fp4_param', False))
+                quant_enabled = (
+                    getattr(self.config, 'fp8', None) or getattr(self.config, 'fp4', None)
+                    or getattr(self.config, 'fp8_param', False) or getattr(self.config, 'fp4_param', False))
                 fp8_context = (
-                    transformer_engine.pytorch.fp8_autocast(
-                        enabled=False) if quant_enabled else nullcontext())
+                    transformer_engine.pytorch.fp8_autocast(enabled=False) if quant_enabled else nullcontext())
                 with fp8_context:
                     lora_result = lora_A(dropout(x), *args, **kwargs) if isinstance(
                         lora_A, (TEGroupedLinear, NpuGroupedLoraLinear)) else lora_A(dropout(x))

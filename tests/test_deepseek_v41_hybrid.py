@@ -630,9 +630,8 @@ def test_store_mxfp4_in_nvfp4_param_round_trip():
 
 
 def test_export_weights_rejects_unmatched_include_module_names():
-    from types import SimpleNamespace
-
     import torch
+    from types import SimpleNamespace
 
     from mcore_bridge.bridge.gpt_bridge import GPTBridge
 
@@ -657,11 +656,12 @@ def _mxfp8_qdq_test_input():
     generator = torch.Generator().manual_seed(42)
     random_rows = torch.randn(37, 96, generator=generator, dtype=torch.float32)
     specials = torch.tensor([
-        0.0, 1e-6, -1e-6, torch.finfo(torch.float32).tiny, -torch.finfo(torch.float32).tiny, 448.0, -448.0,
-        448.0, 896.0, -896.0, 448.0 * 2.0**-10, 448.0 * 2.0**10, 447.999, 448.001, 2.0**-120, 2.0**-124,
-        -2.0**120, torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max, 1.0
+        0.0, 1e-6, -1e-6,
+        torch.finfo(torch.float32).tiny, -torch.finfo(torch.float32).tiny, 448.0, -448.0, 448.0, 896.0, -896.0,
+        448.0 * 2.0**-10, 448.0 * 2.0**10, 447.999, 448.001, 2.0**-120, 2.0**-124, -2.0**120,
+        torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max, 1.0
     ],
-                           dtype=torch.float32)
+                            dtype=torch.float32)
     boundary_rows = specials.repeat(5)[:96].repeat(3, 1)
     return torch.cat([random_rows, boundary_rows], dim=0)
 
@@ -673,6 +673,8 @@ def test_mxfp8_qdq_triton_matches_reference_on_cuda():
 
     if not (torch.cuda.is_available() and fq._TRITON_AVAILABLE):
         pytest.skip('requires CUDA + Triton')
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('Triton float8e4nv requires Ada/Hopper or newer')
     x = _mxfp8_qdq_test_input()
     strided = torch.randn(x.shape[0], x.shape[1] * 2, device='cuda')[:, ::2]
     for tensor in (x.cuda(), strided):
@@ -768,13 +770,12 @@ def test_v41_loader_hooks_delegate(monkeypatch):
 
 
 def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):
-    import torch
-    from types import SimpleNamespace
-
     import megatron.core.extensions.transformer_engine as te_ext
+    import torch
     import transformer_engine.pytorch.module.grouped_linear as te_grouped
     import transformer_engine.pytorch.module.layernorm_linear as te_ln
     import transformer_engine.pytorch.module.linear as te_linear
+    from types import SimpleNamespace
 
     from mcore_bridge.model import v41_fake_quant as fq
 
@@ -839,14 +840,24 @@ def test_v41_model_config_overrides_unsupported_fusions(monkeypatch):
     monkeypatch.setattr(model_mod, 'get_model_meta',
                         lambda model_type: SimpleNamespace(visual_cls=None, bridge_cls=lambda config: None))
     config = MLAModelConfig(
-        hf_model_type='deepseek_v41', llm_model_type='deepseek_v41',
-        num_layers=2, hidden_size=64, ffn_hidden_size=128,
-        num_attention_heads=4, num_query_groups=1,
-        tensor_model_parallel_size=1, pipeline_model_parallel_size=1,
-        masked_softmax_fusion=True, use_te_activation_func=True,
-        bf16=True, params_dtype='bf16', multi_latent_attention=True,
-        num_moe_experts=4, moe_ffn_hidden_size=128,
-        hf_config=SimpleNamespace(image_token_id=129264), language_model_only=True,
+        hf_model_type='deepseek_v41',
+        llm_model_type='deepseek_v41',
+        num_layers=2,
+        hidden_size=64,
+        ffn_hidden_size=128,
+        num_attention_heads=4,
+        num_query_groups=1,
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        masked_softmax_fusion=True,
+        use_te_activation_func=True,
+        bf16=True,
+        params_dtype='bf16',
+        multi_latent_attention=True,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=128,
+        hf_config=SimpleNamespace(image_token_id=129264),
+        language_model_only=True,
     )
     assert config.masked_softmax_fusion is False
     assert config.use_te_activation_func is False
@@ -854,6 +865,7 @@ def test_v41_model_config_overrides_unsupported_fusions(monkeypatch):
 
 def test_clear_frozen_quant_init_stash_releases_only_frozen():
     import torch
+
     from mcore_bridge.utils import clear_frozen_quant_init_stash
 
     frozen = torch.nn.Parameter(torch.zeros(4), requires_grad=False)

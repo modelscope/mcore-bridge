@@ -379,7 +379,11 @@ class DeepseekV41Engram(Engram):
         output = (hidden + delta) if full_output else delta
         return output.to(hidden_states.dtype).reshape(hidden_states.shape)
 
-    def forward(self, hidden_states: Tensor, input_ids: Tensor, inference_context=None, *,
+    def forward(self,
+                hidden_states: Tensor,
+                input_ids: Tensor,
+                inference_context=None,
+                *,
                 full_output: bool = False) -> Tensor:
         if inference_context is None:
             inference_context = getattr(self, '_bridge_inference_context', None)

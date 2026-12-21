@@ -101,7 +101,8 @@ if _TRITON_AVAILABLE:
     def _e2m1_value(code):
         code_i = code.to(tl.int32)
         mag = code_i & 7
-        val = tl.where(mag < 4, mag.to(tl.float32) * 0.5,
+        val = tl.where(mag < 4,
+                       mag.to(tl.float32) * 0.5,
                        tl.where(mag == 4, 2.0, tl.where(mag == 5, 3.0, tl.where(mag == 6, 4.0, 6.0))))
         return tl.where((code_i & 8) != 0, -val, val)
 
@@ -142,10 +143,19 @@ def _mxfp8_qdq_ref(x: torch.Tensor, amax_floor: float) -> torch.Tensor:
     return out.to(x.dtype).reshape(orig_shape)
 
 
+def _triton_mxfp8_available(device) -> bool:
+    if not _TRITON_AVAILABLE:
+        return False
+    try:
+        return torch.cuda.get_device_capability(device) >= (8, 9)
+    except Exception:
+        return False
+
+
 def _mxfp8_qdq(x: torch.Tensor, amax_floor: float) -> torch.Tensor:
     if not x.is_floating_point() or x.shape[-1] % 32 != 0:
         return x
-    if x.is_cuda and _TRITON_AVAILABLE and x.numel() > 0:
+    if x.is_cuda and _triton_mxfp8_available(x.device) and x.numel() > 0:
         xc = x.contiguous()
         n_rows = xc.numel() // 32
         out = torch.empty_like(xc)
@@ -244,8 +254,8 @@ def wrap_fake_mxfp8_activation_forward(module):
                 module._dsv41_fake_mxfp8_on = True
                 if not getattr(wrap_fake_mxfp8_activation_forward, '_logged', False):
                     wrap_fake_mxfp8_activation_forward._logged = True
-                    logger.info('fp8 activation emulation active: first module=%s shape=%s', type(module).__name__,
-                                tuple(getattr(weight, 'shape', ())))
+                    logger.info('fp8 activation emulation active: first module=%s shape=%s',
+                                type(module).__name__, tuple(getattr(weight, 'shape', ())))
         if active:
             if args and torch.is_tensor(args[0]):
                 args = (fake_mxfp8_activation(args[0]), ) + args[1:]
@@ -277,6 +287,7 @@ def enable_bf16_dense_under_fp4():
     from transformer_engine.pytorch.module.linear import Linear  # lazy: optional transformer_engine
 
     def _wrap(orig_init):
+
         def patched_init(self, *args, **kwargs):
             with fp8_model_init(enabled=False):
                 orig_init(self, *args, **kwargs)

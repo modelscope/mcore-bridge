@@ -10,8 +10,8 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
 from transformers.utils import is_torch_npu_available
 
 from mcore_bridge.bridge import GPTBridge
-from mcore_bridge.model.v41_fake_quant import (store_mxfp4_in_nvfp4_param, v41_fake_qat_enabled,
-                                               v41_grouped_wo_a_fp32, v41_mxfp8_activation_qdq, v41_mxfp8_kv_qdq)
+from mcore_bridge.model.v41_fake_quant import (store_mxfp4_in_nvfp4_param, v41_fake_qat_enabled, v41_grouped_wo_a_fp32,
+                                               v41_mxfp8_activation_qdq, v41_mxfp8_kv_qdq)
 from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
 
 from ..constant import ModelType
@@ -618,7 +618,8 @@ class DeepseekV4Bridge(GPTBridge):
         GroupedLinear stores per-gemm weight{i} each of shape [R, D].
         """
         o_groups = self.config.o_groups
-        if not to_mcore and self._include_module_names is not None and 'linear_o_group_proj' not in self._include_module_names:
+        if (not to_mcore and self._include_module_names is not None
+                and 'linear_o_group_proj' not in self._include_module_names):
             return
         if to_mcore:
             hf_weight = hf_state_dict['wo_a.weight'].load()
