@@ -676,7 +676,7 @@ def test_mxfp8_qdq_triton_matches_reference_on_cuda():
     if not (torch.cuda.is_available() and fq._TRITON_AVAILABLE):
         pytest.skip('requires CUDA + Triton')
     if torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip('Triton float8e4nv requires Ada/Hopper or newer')
+        pytest.skip('Triton float8e4nv is not supported on this GPU')
     x = _mxfp8_qdq_test_input()
     strided = torch.randn(x.shape[0], x.shape[1] * 2, device='cuda')[:, ::2]
     for tensor in (x.cuda(), strided):
