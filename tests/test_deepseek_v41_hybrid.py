@@ -939,7 +939,7 @@ def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):
         def __init__(self):
             super().__init__()
             self.num_gemms = 1
-            self.weight0 = torch.nn.Parameter(torch.zeros(2, 32))
+            self.weight0 = torch.nn.Parameter(torch.zeros(2, 32), requires_grad=False)
 
     monkeypatch.setattr(te_linear, 'Linear', _DummyLinear)
     monkeypatch.setattr(te_ln, 'LayerNormLinear', _DummyLinear)
@@ -970,6 +970,19 @@ def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):
     assert grouped2._dsv41_bf16_compute is True
     assert callable(grouped2._get_weight_tensors)
     assert bf16_calls == [grouped2]
+
+    # PEFT/LoRA freezes experts after the model is built, so trainability is checked at forward time.
+    lifecycle = _DummyTEGrouped()
+    lifecycle.weight0.requires_grad_(True)
+    fq.install_v41_fake_qat([torch.nn.ModuleList([lifecycle])], config)
+    lifecycle.weight0.requires_grad_(False)
+    assert lifecycle._get_weight_tensors() == [lifecycle.weight0]
+
+    trainable = _DummyTEGrouped()
+    trainable.weight0.requires_grad_(True)
+    fq.install_v41_fake_qat([torch.nn.ModuleList([trainable])], config)
+    with pytest.raises(RuntimeError, match='frozen routed experts'):
+        trainable._get_weight_tensors()
 
 
 def test_v41_model_config_overrides_unsupported_fusions(monkeypatch):

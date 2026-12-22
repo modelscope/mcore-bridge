@@ -473,7 +473,7 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
-        # Megatron-Core 0.21 renamed cp_partition_mode to attention_cp_layout; keep both spellings
+        # Megatron-Core 0.20 renamed cp_partition_mode to attention_cp_layout; keep both spellings
         # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
         if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
             default = self.__dataclass_fields__['cp_partition_mode'].default
@@ -487,6 +487,10 @@ class ModelConfig(TransformerConfig):
                     raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
                                      f'{canonical_value} are the same knob under two names; '
                                      'set only one of them.')
+        elif self.cp_partition_mode != 'zigzag':
+            raise ValueError(
+                f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
+                '(>= 0.20); older cores only support zigzag layout.')
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.

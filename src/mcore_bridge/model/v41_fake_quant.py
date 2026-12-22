@@ -343,6 +343,12 @@ def install_v41_fake_qat(models, config):
                         weights = []
                         for i in range(mod.num_gemms):
                             p = getattr(mod, f'weight{i}')
+                            if p.requires_grad:
+                                raise RuntimeError(
+                                    'DeepSeek-V4.1 fake QAT with fp4_param only supports frozen routed experts; '
+                                    'trainable experts would receive a requires_grad=False dequantized weight '
+                                    'tensor and silently lose gradients. Freeze the experts or disable fp4_param '
+                                    'fake QAT.')
                             if getattr(p, '_mxfp4_exact_stored', False):
                                 shape = tuple(p.shape)
                                 k = shape[-1]
