@@ -798,7 +798,7 @@ if _HYBRID_MODEL_AVAILABLE:
         def _build_dsv4_rotary_tables(self):
             """Build the MLA decoupled-RoPE ``main``/``compress`` tables (mirrors
             ``mcore_bridge.model.gpt_model.GPTModel`` MLA setup + ``DeepseekV4GPTModel._set_inv_freq``)."""
-            self.rotary_pos_emb = RotaryEmbedding(
+            self._dsv4_main_rotary_pos_emb = RotaryEmbedding(
                 kv_channels=self.config.qk_pos_emb_head_dim,
                 rotary_percent=1,
                 rotary_interleaved=self.config.rotary_interleaved,
@@ -808,13 +808,13 @@ if _HYBRID_MODEL_AVAILABLE:
             rope_scaling = self.config.rope_scaling
             self.config.rope_scaling = rope_scaling['main']
             new_inv_freq, attention_scaling = get_rope_inv_freq(self.config)
-            self.rotary_pos_emb.inv_freq = new_inv_freq.to(self.rotary_pos_emb.inv_freq.device)
+            self._dsv4_main_rotary_pos_emb.inv_freq = new_inv_freq.to(self._dsv4_main_rotary_pos_emb.inv_freq.device)
             self.config.attention_scaling = attention_scaling
             # compress
-            self.compress_rotary_pos_emb = copy.copy(self.rotary_pos_emb)
+            self._dsv4_compress_rotary_pos_emb = copy.copy(self._dsv4_main_rotary_pos_emb)
             self.config.rope_scaling = rope_scaling['compress']
             new_inv_freq, attention_scaling = get_rope_inv_freq(self.config)
-            self.compress_rotary_pos_emb.inv_freq = new_inv_freq
+            self._dsv4_compress_rotary_pos_emb.inv_freq = new_inv_freq
             self.config.compress_attention_scaling = attention_scaling
             self.config.rope_scaling = rope_scaling
 
@@ -834,13 +834,13 @@ if _HYBRID_MODEL_AVAILABLE:
                 if self.config.sequence_parallel:
                     rotary_seq_len *= self.config.tensor_model_parallel_size
             else:
-                rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(inference_context, self.decoder,
-                                                                        transformer_input, self.config,
-                                                                        packed_seq_params)
+                rotary_seq_len = self._dsv4_main_rotary_pos_emb.get_rotary_seq_len(inference_context, self.decoder,
+                                                                                   transformer_input, self.config,
+                                                                                   packed_seq_params)
             packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
             rotary_pos_emb = {
-                'main': self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq),
-                'compress': self.compress_rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq),
+                'main': self._dsv4_main_rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq),
+                'compress': self._dsv4_compress_rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq),
             }
             if packed_seq and not self.config.apply_rope_fusion:
                 position_ids = self._dsv4_position_ids
