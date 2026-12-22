@@ -23,7 +23,7 @@ except ImportError:
         return tensor
 
 
-from megatron.core.transformer.spec_utils import build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlock as McoreTransformerBlock
 from torch import nn
 from tqdm import tqdm
@@ -56,12 +56,16 @@ try:
 
     from ..hybrid_model import HybridModel
 
-    _HYBRID_MODEL_AVAILABLE = True
 except ImportError as error:
     if not (error.name or '').startswith('megatron.core.models.hybrid'):
         raise
     HybridModel = hybrid_dsv4_stack_spec = HyperConnectionHybridLayer = None
     _HYBRID_MODEL_AVAILABLE = False
+else:
+    # dev exposes a spec factory; releases alias hybrid_stack_spec, a callable ModuleSpec instance.
+    _HYBRID_MODEL_AVAILABLE = callable(hybrid_dsv4_stack_spec) and not isinstance(hybrid_dsv4_stack_spec, ModuleSpec)
+    if not _HYBRID_MODEL_AVAILABLE:
+        HybridModel = hybrid_dsv4_stack_spec = HyperConnectionHybridLayer = None
 
 
 def _duplicated_linear_kwargs(config):

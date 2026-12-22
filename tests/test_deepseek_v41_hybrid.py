@@ -461,6 +461,7 @@ def test_hybrid_convert_additional_layers_raises_on_last_stage_without_stack():
 # --- multimodal wrapper hosting the hybrid backbone ---------------------------------------------
 
 
+@requires_hybrid
 def test_multimodal_wrapper_hosts_hybrid_backbone():
     # The wrapper is the stock multimodal model with the language-model class swapped for the
     # PP-capable hybrid backbone; everything else (vision tower, image-embed injection) is inherited.
@@ -470,12 +471,14 @@ def test_multimodal_wrapper_hosts_hybrid_backbone():
     assert DeepseekV41MultimodalModel.language_model_cls is DeepseekV41HybridStackModel
 
 
+@requires_hybrid
 def test_hybrid_stack_exposes_extra_forward_keys():
     # ``MultimodalGPTModel.forward`` reads ``language_model.extra_forward_keys``; the hybrid backbone
     # must expose the same empty default the GPT ``GPTModel`` carries.
     assert DeepseekV41HybridStackModel.extra_forward_keys == []
 
 
+@requires_hybrid
 def test_hybrid_loader_model_cls_is_multimodal_wrapper():
     from mcore_bridge.model.mm_gpts.deepseek_v41 import DeepseekV41MultimodalModel
     assert DeepseekV41Loader.model_cls is DeepseekV41MultimodalModel

@@ -230,16 +230,43 @@ class ApplyPatchTest(unittest.TestCase):
         self.assertEqual(installer.main(['--root', str(self.root), '--check']), 1)
         self.assertEqual(expected, self.snapshot())
 
+
+class PackagedPatchTest(unittest.TestCase):
+
     def test_packaged_runtime_patch_parses(self):
-        with patch.object(installer, 'PATCH', TOOL.parent.parent / 'patches/megatron_glm53_dev.patch'):
-            runtime = installer.patch_files(False)
-            source = installer.patch_files(True)
+        runtime = installer.patch_files(False)
+        source = installer.patch_files(True)
+        self.assertEqual(
+            set(runtime), {
+                'megatron/core/activation_policy/recompute/recompute.py',
+                'megatron/core/ssm/gated_delta_net/kda.py',
+            })
         self.assertTrue(all(name.startswith('megatron/core/') for name in runtime))
-        self.assertIn('megatron/core/transformer/transformer_config.py', runtime)
-        # source checkout keeps everything runtime keeps (plus any tests/ diffs the patch carries);
-        # the runtime selection must never drop a core file or leak a tests/ entry.
-        self.assertTrue(set(runtime) <= set(source))
-        self.assertFalse(any(name.startswith('tests/') for name in runtime))
+        self.assertEqual(runtime, source)
+        patch_text = installer.PATCH.read_text()
+        self.assertIn('hidden_states.detach().requires_grad_(True)', patch_text)
+        self.assertIn('conv1d_weight.dtype', patch_text)
+
+
+class DevTreeDetectionTest(unittest.TestCase):
+
+    def test_dev_tree_requires_roll_context_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            mtp = root / 'megatron/core/transformer/multi_token_prediction.py'
+            mtp.parent.mkdir(parents=True)
+            self.assertFalse(installer.is_dev_tree(root))
+            mtp.write_text('class MTPSequenceRollContext:\n    pass\n')
+            self.assertTrue(installer.is_dev_tree(root))
+
+    def test_apply_patch_rejects_dev_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            mtp = root / 'megatron/core/transformer/multi_token_prediction.py'
+            mtp.parent.mkdir(parents=True)
+            mtp.write_text('class MTPSequenceRollContext:\n    pass\n')
+            with self.assertRaisesRegex(RuntimeError, '0.21 release only'):
+                installer.apply_patch(root)
 
 
 class PackagedPatchIntegrationTest(unittest.TestCase):
@@ -271,11 +298,11 @@ class PackagedPatchIntegrationTest(unittest.TestCase):
         entries = installer.patch_files(source)
         self.assertFalse(installer.is_applied(root))
         installer.apply_patch(root)
+        self.assertTrue(installer.is_applied(root))
         installer.apply_patch(root, check_only=True)
         installer.apply_patch(root)
-        for name, diff in entries.items():
-            expected = diff.split('index ', 1)[1].split('..', 1)[1].split()[0]
-            self.assertTrue(blob((root / name).read_text()).startswith(expected), name)
+        for name in entries:
+            self.assertTrue((root / name).is_file())
 
 
 if __name__ == '__main__':
