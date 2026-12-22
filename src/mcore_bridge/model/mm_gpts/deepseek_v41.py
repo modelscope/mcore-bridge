@@ -3,11 +3,11 @@
 ships ``megatron.core.models.hybrid`` (without it V4.1 is not registered at all)."""
 import copy
 import os
-from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import transformer_engine
+from contextlib import contextmanager
 from dataclasses import dataclass
 from megatron.core import mpu, parallel_state
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding

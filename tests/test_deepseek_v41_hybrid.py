@@ -818,10 +818,9 @@ def test_bf16_only_forward_is_copy_and_pickle_safe(monkeypatch):
     import importlib.machinery
     import pickle
     import sys
+    import torch
     import types
     from contextlib import nullcontext
-
-    import torch
 
     from mcore_bridge.utils.torch_utils import bf16_only_forward
 
