@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # The gate-precision and KPool cases are adapted from Megatron-LM #7054 / be805e55 (NVIDIA license).
 import copy
+import inspect
 import pytest
 import torch
 from megatron.core import parallel_state
@@ -9,12 +10,28 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from test_glm5_next import _parallel_context
+from test_glm5_next import _glm_numerical_patch_installed, _parallel_context
 
 pytestmark = pytest.mark.skipif(
-    'kda_two_stage_gates' not in TransformerConfig.__dataclass_fields__,
+    not _glm_numerical_patch_installed(),
     reason='requires dev pinned at 4a4de8657 with the GLM numerical patch',
 )
+
+
+def _kda_config(**kwargs):
+    """Build the layer config for both dev (fields on TransformerConfig) and 0.21 (KDALayerConfig)."""
+    try:
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig
+    except ImportError:
+        pass
+    else:
+        return KDALayerConfig(**kwargs)
+    config_fields = TransformerConfig.__dataclass_fields__
+    extra = {key: kwargs.pop(key) for key in list(kwargs) if key.startswith('kda_') and key not in config_fields}
+    config = TransformerConfig(**kwargs)
+    for key, value in extra.items():
+        setattr(config, key, value)
+    return config
 
 
 @pytest.mark.parametrize('variant', ['kda', 'kda_direct', 'gdn'])
@@ -25,7 +42,7 @@ def test_gate_precision_and_packed_boundaries(variant):
         pg = ProcessGroupCollection.use_mpu_process_groups()
         assert pg.tp.size() == pg.cp.size() == pg.pp.size() == 1
         assert parallel_state.get_context_parallel_world_size() == 1
-        config = TransformerConfig(
+        config = _kda_config(
             num_layers=1,
             hidden_size=256,
             num_attention_heads=2,
@@ -155,7 +172,19 @@ def test_kpool_causal_tail_and_packed_boundaries(lengths, dtype):
     weights = torch.ones(seq, 1, 2)
     gate, ape = torch.zeros_like(k), torch.zeros(2, 8, dtype=dtype)
     cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
-    _, indices = fused_qk_topk_kpool(q, k, weights, 4, 2, gate, ape, cu_seqlens_kv=cu)
+    kwargs = {'cu_seqlens_kv': cu}
+    if 'varlen_starts' in inspect.signature(fused_qk_topk_kpool).parameters:
+        # 0.21 selects causally only with explicit bounds; older builds derive them from cu_seqlens_kv.
+        starts, ends = [], []
+        for start, end in zip(cu[:-1].tolist(), cu[1:].tolist()):
+            for row in range(start, end):
+                starts.append(start)
+                ends.append(row + 1)
+        kwargs.update(
+            varlen_starts=torch.tensor(starts, dtype=torch.int32),
+            varlen_ends=torch.tensor(ends, dtype=torch.int32),
+            key_positions=torch.arange(seq, dtype=torch.int32))
+    _, indices = fused_qk_topk_kpool(q, k, weights, 4, 2, gate, ape, **kwargs)
     assert indices.shape == (1, seq, 5)
     for start, end in zip(cu[:-1].tolist(), cu[1:].tolist()):
         for row in range(start, end):
@@ -222,21 +251,45 @@ def test_unpatched_dev_is_rejected_at_glm_boundary(monkeypatch):
     from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
 
     fields = dict(TransformerConfig.__dataclass_fields__)
-    fields.pop('kda_two_stage_gates')
+    fields.pop('kda_two_stage_gates', None)
     monkeypatch.setattr(TransformerConfig, '__dataclass_fields__', fields)
+    try:
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig
+    except ImportError:
+        pass
+    else:
+        kda_fields = dict(KDALayerConfig.__dataclass_fields__)
+        kda_fields.pop('kda_two_stage_gates', None)
+        monkeypatch.setattr(KDALayerConfig, '__dataclass_fields__', kda_fields)
     with pytest.raises(ImportError, match='apply_megatron_patch'):
         require_glm5_hybrid()
 
 
-def test_megatron_patch_is_packaged_and_detectable():
-    """The packaged patch must expose runtime targets without requiring Megatron's test tree."""
-    from mcore_bridge.tools.apply_megatron_patch import PATCH, is_applied, patch_files
+def test_megatron_patch_is_packaged_and_detectable(tmp_path):
+    """The packaged patches must expose runtime targets without requiring Megatron's test tree."""
+    from mcore_bridge.tools.apply_megatron_patch import PATCH, PATCH_021, is_applied, patch_files
 
     entries = patch_files(source_checkout=False)
     assert 'megatron/core/transformer/transformer_config.py' in entries
     assert 'kda_two_stage_gates' in PATCH.read_text()
     assert all(name.startswith('megatron/core/') for name in entries)
     assert not is_applied(PATCH.parent / 'no-such-root')
+
+    kda_config = tmp_path / 'megatron/core/ssm/kda_layer_config.py'
+    kda_config.parent.mkdir(parents=True)
+    kda_config.write_text('kda_two_stage_gates: bool = False\n')
+    recompute = tmp_path / 'megatron/core/activation_policy/recompute/recompute.py'
+    recompute.parent.mkdir(parents=True)
+    recompute.write_text('')
+    entries = patch_files(source_checkout=False, root=tmp_path)
+    assert set(entries) == {
+        'megatron/core/activation_policy/recompute/recompute.py',
+        'megatron/core/ssm/gated_delta_net/kda.py',
+    }
+    assert 'hidden_states.detach().requires_grad_(True)' in entries[
+        'megatron/core/activation_policy/recompute/recompute.py']
+    assert 'conv1d_weight.dtype' in entries['megatron/core/ssm/gated_delta_net/kda.py']
+    assert 'conv1d_weight.dtype' in PATCH_021.read_text()
 
 
 @pytest.mark.parametrize('mode', ['full', 'selective'])
@@ -310,8 +363,12 @@ def test_bf16_wrapper_keeps_glm_router_state_in_fp32():
         router = model.language_model.decoder.layers[3].inner_layer.mlp.router
         router.expert_bias.fill_(0.12345678)
         expected = router.expert_bias.clone()
+        counts_dtype = router.local_tokens_per_expert.dtype
         Float16Module(config, model)
-        assert router.expert_bias.dtype == router.local_tokens_per_expert.dtype == torch.float32
+        assert router.expert_bias.dtype == torch.float32
+        assert router.local_tokens_per_expert.dtype == counts_dtype
+        if counts_dtype.is_floating_point:
+            assert counts_dtype == torch.float32
         torch.testing.assert_close(router.expert_bias, expected, rtol=0, atol=0)
         router.local_tokens_per_expert.fill_(256)
         routing = torch.zeros(1, config.num_moe_experts, dtype=torch.bool, device='cuda')

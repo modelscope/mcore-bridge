@@ -1,0 +1,37 @@
+diff --git a/megatron/core/activation_policy/recompute/recompute.py b/megatron/core/activation_policy/recompute/recompute.py
+--- a/megatron/core/activation_policy/recompute/recompute.py
++++ b/megatron/core/activation_policy/recompute/recompute.py
+@@ -238,6 +238,11 @@
+             input_ids,
+         )
+         if use_checkpoint:
++            if not hidden_states.requires_grad:
++                # Re-entrant checkpointing skips recompute (and drops the chunk's grads) when no
++                # input carries a gradient, e.g. a frozen embedding under LoRA.
++                hidden_states = hidden_states.detach().requires_grad_(True)
++                args = (hidden_states, *args[1:])
+             hidden_states, context = precision_aware_checkpoint(
+                 cf,
+                 self.config,
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+--- a/megatron/core/ssm/gated_delta_net/kda.py
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -679,15 +679,17 @@
+         if self.config.deterministic_mode or causal_conv1d is None:
+             qkv = qkv.transpose(1, 2).contiguous()
++            input_dtype = qkv.dtype
++            qkv = qkv.to(conv1d_weight.dtype)
+             conv_out = F.conv1d(
+                 input=qkv,
+                 weight=conv1d_weight,
+                 bias=conv1d_bias,
+                 stride=self.conv1d.stride,
+                 padding=self.conv1d.padding,
+                 dilation=self.conv1d.dilation,
+                 groups=self.conv_dim_local_tp // cp_size_headwise,
+             )
+-            qkv = self.act_fn(conv_out[..., :kernel_seq_len])
++            qkv = self.act_fn(conv_out[..., :kernel_seq_len]).to(input_dtype)
+             qkv = qkv.transpose(1, 2).contiguous()
+         else:
+             if self.activation not in ("silu", "swish"):

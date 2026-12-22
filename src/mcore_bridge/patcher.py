@@ -163,18 +163,21 @@ def _patch_mrope():
         return freqs_t
 
     # Code borrowed from NVIDIA/Megatron-LM
-    def forward(self, position_ids, mrope_section: List[int], mrope_interleaved: bool = False) -> torch.Tensor:
+    # Match the 0.21 signature; position_ids arrive already CP-sharded, so both flags are ignored.
+    def forward(self,
+                position_ids,
+                mrope_section: List[int],
+                packed_seq: bool = False,
+                cp_group=None,
+                *,
+                mrope_interleaved: bool = False) -> torch.Tensor:
         seq = position_ids.to(device=self.inv_freq.device, dtype=self.inv_freq.dtype)
 
         if self.seq_len_interpolation_factor is not None:
             seq *= 1 / self.seq_len_interpolation_factor
 
-        # shape (3, bs, dim, 1)
-        inv_freq_expanded = self.inv_freq[None, None, :, None].expand(3, seq.shape[1], -1, 1)
-        # shape (3, bs, 1, seq_length)
-        seq_expanded = seq[:, :, None, :].float()
         # shape (3, bs, seq_length, dim)
-        freqs = (inv_freq_expanded @ seq_expanded).transpose(2, 3)
+        freqs = seq[..., None].float() * self.inv_freq
         if mrope_interleaved:
             freqs = apply_interleaved_mrope(freqs, mrope_section)
             emb = torch.cat((freqs, freqs), dim=-1)

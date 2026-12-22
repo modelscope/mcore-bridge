@@ -6,9 +6,12 @@
 
 The patch (`patches/megatron_glm53_dev.patch`) is rebased onto dev c4220af3a (2026-10-29) and backports
 the unmerged Megatron-LM #7054 GLM numerics -- KDA two-stage gates, mHC precision -- plus GLM's
-parameter-free mHC output mean and KDA in_proj width derivation. KPool DSA / NoPE MLA and the two
-non-model-specific optimizer fixes are no longer in the patch: upstream a5aa637fa already carries
-them. Everything here goes away once #7054 / #7521 land upstream.
+parameter-free mHC output mean and KDA in_proj width derivation. 0.21 release trees already carry
+#7054/#7521 and only receive `patches/megatron_glm53_021.patch` (the frozen-embedding recompute guard
+and the KDA deterministic-mode FP32 conv fallback dtype alignment). dev trees still use the full
+patch, which is pinned to dev c4220af3a; newer dev checkouts need it rebased.
+KPool DSA / NoPE MLA and the two non-model-specific optimizer fixes are no longer in the patch:
+upstream a5aa637fa already carries them. Everything here goes away once #7054 / #7521 land upstream.
 
 #7054 is tracked by content, not by branch: the numerics come from its `be805e55`, and the chunked
 index-score computation from its current head `3fceb0715`. The chunking matters at real scale --
@@ -32,6 +35,7 @@ import tempfile
 from typing import Dict, Iterator, List, Optional
 
 PATCH = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_dev.patch'
+PATCH_021 = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_021.patch'
 
 
 def megatron_root() -> pathlib.Path:
@@ -52,13 +56,34 @@ def git_root(root: pathlib.Path) -> bool:
     return result.returncode == 0 and pathlib.Path(result.stdout.strip()).resolve() == root
 
 
-def patch_files(source_checkout: bool) -> Dict[str, str]:
+def is_dev_tree(root: Optional[pathlib.Path] = None) -> bool:
+    """Whether root is a dev checkout: it carries the MTP roll-context API that 0.21 lacks."""
+    root = megatron_root() if root is None else pathlib.Path(root).resolve()
+    mtp = root / 'megatron/core/transformer/multi_token_prediction.py'
+    if not mtp.is_file():
+        return False
+    text = mtp.read_text()
+    return 'MTPSequenceRollContext' in text or 'sequence_roll_context' in text
+
+
+def _patch_path(root: Optional[pathlib.Path]) -> pathlib.Path:
+    """Pick the reduced 0.21 release patch, or the legacy full dev patch."""
+    if root is not None:
+        kda_config = root / 'megatron/core/ssm/kda_layer_config.py'
+        recompute = root / 'megatron/core/activation_policy/recompute/recompute.py'
+        if (kda_config.is_file() and recompute.is_file()
+                and 'kda_two_stage_gates' in kda_config.read_text() and not is_dev_tree(root)):
+            return PATCH_021
+    return PATCH
+
+
+def patch_files(source_checkout: bool, root: Optional[pathlib.Path] = None) -> Dict[str, str]:
     """Select existing-file diffs, preserving test changes only for source checkouts."""
     entries = {}
     # The patch starts with an informational header (leading `#`/blank lines) that records the
     # tested upstream commit and the install steps. `git apply` skips it, so strip it before
     # parsing `diff --git` sections.
-    body = re.sub(r'\A(?:[ \t]*#.*\n|[ \t]*\n)+', '', PATCH.read_text())
+    body = re.sub(r'\A(?:[ \t]*#.*\n|[ \t]*\n)+', '', _patch_path(root).read_text())
     for section in re.split(r'(?=^diff --git )', body, flags=re.MULTILINE):
         if not section.strip():
             continue
@@ -146,10 +171,10 @@ def write_files(root: pathlib.Path, snapshot: pathlib.Path, originals: Dict[str,
         raise
 
 
-def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
+def apply_patch(root: pathlib.Path, check_only: bool = False, quiet: bool = False) -> None:
     root = root.resolve()
     source_checkout = git_root(root)
-    entries = patch_files(source_checkout)
+    entries = patch_files(source_checkout, root=root)
     originals = {}
     for name in entries:
         target = root / name
@@ -163,7 +188,8 @@ def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         if run_patch(snapshot, ''.join(entries.values()), reverse=True).returncode == 0:
-            print(f'already applied (all {len(entries)} files verified): {root}')
+            if not quiet:
+                print(f'already applied (all {len(entries)} files verified): {root}')
             return
         partial = any(run_patch(snapshot, hunk, reverse=True).returncode == 0 for hunk in patch_hunks(entries))
         if not source_checkout:
@@ -175,19 +201,21 @@ def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
         # A three-way application to an already merged source tree is a no-op, even when
         # unrelated edits changed the patch context and reverse dry-run could not match it.
         if all((snapshot / name).read_bytes() == content for name, content in originals.items()):
-            print(f'already applied (all {len(entries)} files verified): {root}')
+            if not quiet:
+                print(f'already applied (all {len(entries)} files verified): {root}')
             return
         if check_only:
             raise RuntimeError(f'Patch not fully applied: {root}')
         if partial:
             raise RuntimeError(f'Partially applied patch; no target files changed: {root}')
         write_files(root, snapshot, originals)
-    print(f'applied and verified all {len(entries)} files: {root}')
+    if not quiet:
+        print(f'applied and verified all {len(entries)} files: {root}')
 
 
 def is_applied(root: pathlib.Path) -> bool:
     try:
-        apply_patch(pathlib.Path(root), check_only=True)
+        apply_patch(pathlib.Path(root), check_only=True, quiet=True)
     except (RuntimeError, OSError, subprocess.CalledProcessError):
         return False
     return True

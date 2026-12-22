@@ -242,6 +242,63 @@ class ApplyPatchTest(unittest.TestCase):
         self.assertFalse(any(name.startswith('tests/') for name in runtime))
 
 
+class PatchSelectionTest(unittest.TestCase):
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name).resolve()
+
+    def test_021_tree_selects_recompute_only_patch(self):
+        before = 'context_before = 1\nuse_checkpoint = True\ncontext_after = 1\n'
+        after = before.replace('use_checkpoint = True', 'use_checkpoint = True\nguard = 1')
+        kda_config = self.root / 'megatron/core/ssm/kda_layer_config.py'
+        kda_config.parent.mkdir(parents=True)
+        kda_config.write_text('kda_two_stage_gates: bool = False\n')
+        recompute = self.root / 'megatron/core/activation_policy/recompute/recompute.py'
+        recompute.parent.mkdir(parents=True)
+        recompute.write_text(before)
+        recompute_name = 'megatron/core/activation_policy/recompute/recompute.py'
+        patch_021 = self.root / 'fixture_021.patch'
+        patch_021.write_text(make_diff(recompute_name, before, after))
+        old_name = 'megatron/core/transformer_config.py'
+        patch_dev = self.root / 'fixture_dev.patch'
+        patch_dev.write_text(make_diff(old_name, 'before = 1\n', 'before = 2\n'))
+
+        with patch.object(installer, 'PATCH', patch_dev), patch.object(installer, 'PATCH_021', patch_021):
+            self.assertEqual(installer._patch_path(self.root), patch_021)
+            self.assertEqual(list(installer.patch_files(False, root=self.root)), [recompute_name])
+            installer.apply_patch(self.root)
+            self.assertEqual(recompute.read_text(), after)
+            self.assertTrue(installer.is_applied(self.root))
+
+            # A tree without the 0.21 markers keeps the legacy full patch.
+            legacy = self.root / 'legacy'
+            legacy.mkdir()
+            self.assertEqual(installer._patch_path(legacy), patch_dev)
+            self.assertEqual(list(installer.patch_files(False, root=legacy)), [old_name])
+            self.assertEqual(installer._patch_path(None), patch_dev)
+
+            # The KDA config marker alone (no activation_policy recompute path) is not 0.21.
+            partial = self.root / 'partial'
+            (partial / 'megatron/core/ssm').mkdir(parents=True)
+            (partial / 'megatron/core/ssm/kda_layer_config.py').write_text('kda_two_stage_gates: bool = False\n')
+            self.assertEqual(installer._patch_path(partial), patch_dev)
+
+            # A newer dev checkout also carries KDALayerConfig, but its MTP roll-context API marks it as dev.
+            dev = self.root / 'dev'
+            dev_kda = dev / 'megatron/core/ssm/kda_layer_config.py'
+            dev_kda.parent.mkdir(parents=True)
+            dev_kda.write_text('kda_two_stage_gates: bool = False\n')
+            dev_recompute = dev / 'megatron/core/activation_policy/recompute/recompute.py'
+            dev_recompute.parent.mkdir(parents=True)
+            dev_recompute.write_text(before)
+            dev_mtp = dev / 'megatron/core/transformer/multi_token_prediction.py'
+            dev_mtp.parent.mkdir(parents=True)
+            dev_mtp.write_text('class MTPSequenceRollContext:\n    pass\n')
+            self.assertEqual(installer._patch_path(dev), patch_dev)
+
+
 class PackagedPatchIntegrationTest(unittest.TestCase):
     """Optionally exercise the entire bundled patch against real upstream artifacts."""
 

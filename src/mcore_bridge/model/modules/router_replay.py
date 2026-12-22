@@ -2,9 +2,12 @@
 """Mask-aware MoE routing replay for the mcore-bridge ``TopKRouter``: subclasses mcore's
 ``RouterReplay`` to blend replayed and native routes per token via ``replay_mask``.
 With ``replay_mask=None`` it behaves exactly like mcore's built-in whole-sequence replay."""
+import inspect
 import torch
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from typing import Callable, List, Optional, Tuple
+
+_SUPPORTS_MTP_TAG = 'is_mtp_layer' in inspect.signature(RouterReplay.__init__).parameters
 
 
 class MaskedRouterReplay(RouterReplay):
@@ -15,8 +18,12 @@ class MaskedRouterReplay(RouterReplay):
     replay_action`` / ``get_recorded_data`` / ``clear_global_indices`` ...) keeps working on them.
     """
 
-    def __init__(self):
-        super().__init__()  # appends self to RouterReplay.global_router_replay_instances
+    def __init__(self, is_mtp_layer: bool = False):
+        # appends self to RouterReplay.global_router_replay_instances
+        if _SUPPORTS_MTP_TAG:
+            super().__init__(is_mtp_layer=is_mtp_layer)
+        else:
+            super().__init__()
         # Per-token mask selecting which tokens replay their recorded routing (True) versus recompute
         # natively (False). Mirrored into a backward FIFO so activation recompute pops index+mask pairs.
         self.target_replay_mask: Optional[torch.Tensor] = None
@@ -67,6 +74,11 @@ class MaskedRouterReplay(RouterReplay):
             probs, top_indices = default_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
             self.record_indices(top_indices)
             return probs, top_indices
+        call_topk_idx = getattr(self, 'call_topk_idx', None)
+        if (call_topk_idx is not None
+                and action in (RouterReplayAction.REPLAY_FORWARD, RouterReplayAction.REPLAY_BACKWARD)):
+            top_indices = call_topk_idx.to(scores.device)
+            return scores.gather(1, top_indices), top_indices
         if action == RouterReplayAction.REPLAY_FORWARD:
             top_indices, replay_mask = self.target_topk_idx, self.target_replay_mask
         elif action == RouterReplayAction.REPLAY_BACKWARD:

@@ -8,6 +8,7 @@ from transformers import PretrainedConfig
 from typing import Optional
 
 from mcore_bridge.bridge import MultimodalGPTBridge
+from mcore_bridge.tools import apply_megatron_patch as megatron_patch_tools
 from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import get_logger
 
@@ -38,6 +39,10 @@ logger = get_logger()
 # an older release cannot silently turn this call site into a TypeError.
 _SELECT_PIPELINE_SEGMENT_TAKES_CONFIG = (
     select_pipeline_segment is not None and 'config' in inspect.signature(select_pipeline_segment).parameters)
+_MTP_GET_EMBEDDINGS = getattr(McoreMultiTokenPredictionLayer, '_get_embeddings', None)
+_MTP_TAKES_ROLL_CONTEXT = (
+    _MTP_GET_EMBEDDINGS is not None
+    and 'sequence_roll_context' in inspect.signature(_MTP_GET_EMBEDDINGS).parameters)
 
 # Probes for require_glm5_hybrid(): the hybrid-stack APIs this model is built on, and the
 # TransformerConfig fields that only the packaged patch provides.
@@ -69,10 +74,26 @@ def require_glm5_hybrid():
                           '  pip install -U git+https://github.com/NVIDIA/Megatron-LM.git@dev')
 
     from megatron.core.transformer.transformer_config import TransformerConfig
-    missing_fields = sorted(set(_PATCH_CONFIG_FIELDS) - TransformerConfig.__dataclass_fields__.keys())
+    config_fields = set(TransformerConfig.__dataclass_fields__)
+    try:
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig
+    except ImportError:
+        pass
+    else:
+        config_fields.update(KDALayerConfig.__dataclass_fields__)
+    missing_fields = sorted(set(_PATCH_CONFIG_FIELDS) - config_fields)
     if missing_fields:
         raise ImportError(f'GLM-5.3 requires the Megatron patch shipped with mcore-bridge, which adds '
                           f'{missing_fields}. Apply it with:\n'
+                          '  python -m mcore_bridge.tools.apply_megatron_patch')
+    root = megatron_patch_tools.megatron_root()
+    if not megatron_patch_tools.is_applied(root):
+        if megatron_patch_tools.is_dev_tree(root):
+            raise ImportError('GLM-5.3 on Megatron-LM dev requires the bundled dev patch, which is pinned to '
+                              'dev c4220af3a and does not apply to this checkout. Use megatron-core 0.21 with '
+                              'PATCH_021, or refresh megatron_glm53_dev.patch for this dev tree.')
+        raise ImportError('GLM-5.3 requires the Megatron patch shipped with mcore-bridge, which is not fully '
+                          'applied. Apply it with:\n'
                           '  python -m mcore_bridge.tools.apply_megatron_patch')
 
 
@@ -174,9 +195,11 @@ class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
             embedding=embedding,
             hidden_states=hidden_states,
             packed_seq_params=packed_seq_params,
-            padding_mask=padding_mask,
-            sequence_roll_context=sequence_roll_context,
-            roll_depth=roll_depth)
+            padding_mask=padding_mask)
+        # The sequence-roll context exists only on dev; releases do not accept it.
+        if _MTP_TAKES_ROLL_CONTEXT:
+            super_kwargs['sequence_roll_context'] = sequence_roll_context
+            super_kwargs['roll_depth'] = roll_depth
         # dev forwards `mtp_input_mask` unconditionally.
         if get_mtp_capabilities().has_layer_input_mask:
             super_kwargs['mtp_input_mask'] = mtp_input_mask
@@ -269,7 +292,14 @@ class Glm5NextHybridModel(HybridModel):
 
     @staticmethod
     def _finalize_hybrid_sublayer(sublayer, symbol, config):
-        if symbol == 'D':
+        if symbol == 'K':
+            # GLM's HF conv1d is strict-FP32; dev's KDA patch marks it, stock 0.21 leaves params_dtype.
+            conv1d = sublayer.self_attention.conv1d
+            conv1d.float()
+            mark_keep_in_fp32(conv1d.weight)
+            if conv1d.bias is not None:
+                mark_keep_in_fp32(conv1d.bias)
+        elif symbol == 'D':
             # HF runs the KPool indexer under no_grad, so it must not be counted in DDP's
             # grad-ready accounting.
             sublayer.self_attention.core_attention.indexer.requires_grad_(False)
@@ -483,6 +513,10 @@ class Glm5NextBridge(MultimodalGPTBridge):
             self._set_state_dict(indexer, mg_key, hf_state_dict, hf_key, to_mcore)
         if to_mcore:
             return {}
+        # 0.21 stores the frozen KPool ape in fp32 for scoring; HF checkpoints follow params_dtype.
+        ape_key = 'indexer.index_kpool_compress_ape'
+        if ape_key in hf_state_dict:
+            hf_state_dict[ape_key] = hf_state_dict[ape_key].to(self.config.params_dtype)
         return self._add_prefix(hf_state_dict, 'self_attn.')
 
     def _set_layer_attn(self, mg_layer, hf_state_dict, layer_idx: int, to_mcore: bool):

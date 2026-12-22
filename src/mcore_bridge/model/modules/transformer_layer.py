@@ -8,11 +8,12 @@ from megatron.core.models.common.embeddings import rope_utils
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (gather_from_sequence_parallel_region,
                                                     scatter_to_sequence_parallel_region)
-from megatron.core.transformer.enums import CudaGraphScope
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
@@ -75,9 +76,11 @@ class TransformerLayer(McoreTransformerLayer):
         # Forked body for bridge-specific MLP subclasses.
         self.submodules_config = submodules
         # GraphableMegatronModule.__init__ may read is_moe_layer, so dense layers need the
-        # default before super().__init__ runs; a no-op on mcore dev.
+        # default before it runs; a no-op on mcore dev.
         self.is_moe_layer = getattr(self, 'is_moe_layer', False)
-        super(McoreTransformerLayer, self).__init__(config=config, vp_stage=vp_stage)
+        # 0.21 TransformerLayer delegates __init__ to _TransformerLayer behind its TE graph mixin;
+        # super() from this forked body would land on _TransformerLayer.__init__ requiring submodules.
+        GraphableMegatronModule.__init__(self, config=config, vp_stage=vp_stage)
 
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -201,7 +204,7 @@ class TransformerLayer(McoreTransformerLayer):
                         self.self_attention.set_for_recompute_input_layernorm()
 
                 def can_recompute_pre_mlp_layernorm_for_cudagraph():
-                    if (not self.is_moe_layer or CudaGraphScope.moe_router not in self.config.cuda_graph_scope
+                    if (not self.is_moe_layer or CudaGraphModule.moe_router not in self.config.cuda_graph_modules
                             or self.config.cuda_graph_impl == 'local'):
                         # Not a MoE layer, or not capturing the router part.
                         return True
@@ -214,7 +217,7 @@ class TransformerLayer(McoreTransformerLayer):
                             'cudagraph + shared expert overlap. Disabling pre_mlp_layernorm '
                             'recompute.', )
                         return False
-                    if CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope and (
+                    if CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules and (
                             self.config.moe_token_dispatcher_type == 'alltoall' or self.config.moe_latent_size):
                         # Pre-mlp layernorm recompute only with preprocess capture + alltoall/latent
                         # MoE; otherwise the output gets a static cudagraph buffer, not releasable.
@@ -256,6 +259,9 @@ class TransformerLayer(McoreTransformerLayer):
         # mcore main's _apply_mlp_bda_step consults this to honor legacy _forward_post_mlp
         # overrides; mcore-bridge defines none, so None is correct. No-op on mcore dev.
         self._legacy_forward_post_mlp = None
+        if (self.config.cuda_graph_impl == 'transformer_engine'
+                and hasattr(McoreTransformerLayer, 'register_te_cuda_graph')):
+            self.register_te_cuda_graph()
 
     @contextmanager
     def _patch_apply_rotary_pos_emb(self):

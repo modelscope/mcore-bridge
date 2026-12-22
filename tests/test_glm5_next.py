@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import inspect
 import itertools
 import math
 import os
@@ -58,8 +59,8 @@ def _glm_config():
         'first_k_dense_replace':
         3,
         'layer_types': [
-            'linear_attention', 'linear_attention', 'linear_attention', 'deepseek_sparse_attention', 'linear_attention',
-            'linear_attention', 'linear_attention', 'deepseek_sparse_attention'
+            'linear_attention', 'linear_attention', 'linear_attention', 'indexed_attention', 'linear_attention',
+            'linear_attention', 'linear_attention', 'indexed_attention'
         ],
         'mlp_layer_types': ['dense', 'dense', 'dense', 'sparse', 'sparse', 'sparse', 'sparse', 'sparse'],
         'linear_attn_config': {
@@ -110,7 +111,7 @@ def _tiny_glm_config(moe=False, optimized_dsa=False):
     text_config = config.text_config
     text_config.pad_token_id = 0
     text_config.num_hidden_layers = 2
-    text_config.layer_types = ['linear_attention', 'deepseek_sparse_attention']
+    text_config.layer_types = ['linear_attention', 'indexed_attention']
     text_config.mlp_layer_types = ['dense', 'sparse' if moe else 'dense']
     text_config.indexer_types = ['full', 'full']
     text_config.linear_attn_config['kda_layers'] = [0]
@@ -128,7 +129,15 @@ def _tiny_glm_config(moe=False, optimized_dsa=False):
     return config
 
 
-def _mcore_config(hf_config, tp=1, pp=1, ep=1, cp=1, sequence_parallel=False, dtype=torch.float32, mtp=0):
+def _mcore_config(hf_config,
+                  tp=1,
+                  pp=1,
+                  ep=1,
+                  cp=1,
+                  sequence_parallel=False,
+                  dtype=torch.float32,
+                  mtp=0,
+                  deterministic=False):
     values = hf_to_mcore_config(hf_config)
     # HF `glm5_next` resolves to the multimodal type; these are language-model-only fixtures.
     values['mcore_model_type'] = 'glm5_next'
@@ -150,7 +159,10 @@ def _mcore_config(hf_config, tp=1, pp=1, ep=1, cp=1, sequence_parallel=False, dt
     )
     if mtp:
         values.update(mtp_num_layers=mtp, mtp_loss_scaling_factor=0.1)
-    return ModelConfig(**values)
+    config = ModelConfig(**values)
+    if deterministic:
+        config.deterministic_mode = True
+    return config
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -165,7 +177,17 @@ _GLM_PATCH_REASON = 'requires dev pinned at 4a4de8657 with the GLM numerical pat
 
 def _glm_numerical_patch_installed() -> bool:
     from megatron.core.transformer.transformer_config import TransformerConfig
-    return 'kda_two_stage_gates' in TransformerConfig.__dataclass_fields__
+    if 'kda_two_stage_gates' in TransformerConfig.__dataclass_fields__:
+        return True
+    try:
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig
+    except ImportError:
+        return False
+    if 'kda_two_stage_gates' not in KDALayerConfig.__dataclass_fields__:
+        return False
+    # 0.21 ships these fields natively; its reduced patch still has to be applied.
+    from mcore_bridge.tools.apply_megatron_patch import is_applied, megatron_root
+    return is_applied(megatron_root())
 
 
 @contextmanager
@@ -274,7 +296,8 @@ def _build_parity_models(moe=False,
                          ep=1,
                          sequence_parallel=False,
                          dtype=torch.float32,
-                         optimized_dsa=False):
+                         optimized_dsa=False,
+                         deterministic=False):
     # Skip when the installed transformers does not ship glm5_next.
     pytest.importorskip('transformers.models.glm5_next.modeling_glm5_next')
     from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel
@@ -288,7 +311,13 @@ def _build_parity_models(moe=False,
     lm_head = torch.randn(
         hf_config.text_config.vocab_size, hf_config.text_config.hidden_size, device='cuda', dtype=dtype) * 0.02
     checkpoint = _checkpoint_state(hf_model, lm_head)
-    config = _mcore_config(hf_config, tp=tp, pp=pp, ep=ep, sequence_parallel=sequence_parallel, dtype=dtype)
+    config = _mcore_config(hf_config,
+                           tp=tp,
+                           pp=pp,
+                           ep=ep,
+                           sequence_parallel=sequence_parallel,
+                           dtype=dtype,
+                           deterministic=deterministic)
     mcore_model = get_mcore_model(config)[0].cuda().eval()
     lazy_checkpoint = {key: _LazyTensor(value) for key, value in checkpoint.items()}
     list(config.bridge._convert([mcore_model], lazy_checkpoint, '', True, 'Loading test: '))
@@ -745,7 +774,27 @@ def test_glm5_bf16_forward_and_gradient_parity():
         assert kda.out_norm.weight.dtype == torch.bfloat16
         assert hc.mapping_proj.weight.dtype == torch.float32
         assert hc.bias.dtype == torch.float32
-        assert dsa.core_attention.indexer.index_kpool_compress_ape.dtype == torch.bfloat16
+        ape = dsa.core_attention.indexer.index_kpool_compress_ape
+        from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+        if 'sequence_roll_context' not in inspect.signature(MultiTokenPredictionLayer._get_embeddings).parameters:
+            # 0.21 release: KPool ape must stay in fp32 for indexer scoring.
+            assert getattr(ape, 'keep_in_fp32', False) is True
+            assert ape.dtype == torch.float32
+        else:
+            assert ape.dtype == (torch.float32 if getattr(ape, 'keep_in_fp32', False) else torch.bfloat16)
+
+
+def test_glm5_bf16_deterministic_kda_conv_parity():
+    if os.environ.get('GLM5_PARALLEL_TEST') is not None:
+        pytest.skip('single-rank CUDA parity test')
+    with _parallel_context():
+        hf_model, lm_head, model, _, _ = _build_parity_models(
+            moe=True, dtype=torch.bfloat16, deterministic=True)
+        input_ids, position_ids, attention_mask = _model_inputs()
+        with torch.no_grad():
+            expected = _hf_logits(hf_model, lm_head, input_ids)
+            actual = model(input_ids, position_ids, attention_mask)
+        torch.testing.assert_close(actual, expected, atol=4e-3, rtol=2e-2)
 
 
 def test_glm5_bf16_optimized_dsa_model_parity():
