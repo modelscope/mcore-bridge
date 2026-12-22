@@ -264,7 +264,8 @@ class TransformerBlock(McoreTransformerBlock):
         return hidden_states
 
     def _layer_forward(self, layer, hidden_states, **kwargs):
-        return layer(hidden_states=hidden_states, **kwargs)
+        # 0.21 TransformerLayer.forward declares `hidden_states` positional-only.
+        return layer(hidden_states, **kwargs)
 
     def forward(
         self,

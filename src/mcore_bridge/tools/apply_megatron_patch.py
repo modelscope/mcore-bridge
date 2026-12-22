@@ -1,19 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Apply the Megatron-LM patch that GLM-5.3 needs to the installed megatron.
+"""Apply the Megatron-Core 0.21 patch that GLM-5.3 needs to the installed megatron.
 
-    pip install git+https://github.com/NVIDIA/Megatron-LM.git@dev
+    pip install "megatron-core>=0.21,<0.22"
     python -m mcore_bridge.tools.apply_megatron_patch
 
-The patch (`patches/megatron_glm53_dev.patch`) is rebased onto dev c4220af3a (2026-10-29) and backports
-the unmerged Megatron-LM #7054 GLM numerics -- KDA two-stage gates, mHC precision -- plus GLM's
-parameter-free mHC output mean and KDA in_proj width derivation. KPool DSA / NoPE MLA and the two
-non-model-specific optimizer fixes are no longer in the patch: upstream a5aa637fa already carries
-them. Everything here goes away once #7054 / #7521 land upstream.
-
-#7054 is tracked by content, not by branch: the numerics come from its `be805e55`, and the chunked
-index-score computation from its current head `3fceb0715`. The chunking matters at real scale --
-with `index_n_heads=32` the un-chunked fp32 `[seqlen_q, batch, heads, seqlen_k]` tensor is 8 GiB at
-sequence 8192 and 128 GiB when packed to 32768 -- and is bit-identical to the un-chunked version.
+The patch (`patches/megatron_glm53_021.patch`) adds two runtime fixes missing from the 0.21
+release: the frozen-embedding re-entrant recompute guard (`activation_policy/recompute/recompute.py`)
+and the KDA deterministic-mode FP32 conv fallback dtype alignment (`ssm/gated_delta_net/kda.py`).
 
 Prepare an unused environment; do not apply from training ranks. Source checkouts retain
 Git three-way merge support. Wheels only receive runtime files, not Megatron's unit tests.
@@ -31,7 +24,7 @@ import sys
 import tempfile
 from typing import Dict, Iterator, List, Optional
 
-PATCH = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_dev.patch'
+PATCH = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_021.patch'
 
 
 def megatron_root() -> pathlib.Path:
@@ -50,6 +43,16 @@ def git_root(root: pathlib.Path) -> bool:
         return False
     result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=root, capture_output=True, text=True)
     return result.returncode == 0 and pathlib.Path(result.stdout.strip()).resolve() == root
+
+
+def is_dev_tree(root: Optional[pathlib.Path] = None) -> bool:
+    """Whether root is a dev checkout: it carries the MTP roll-context API that 0.21 lacks."""
+    root = megatron_root() if root is None else pathlib.Path(root).resolve()
+    mtp = root / 'megatron/core/transformer/multi_token_prediction.py'
+    if not mtp.is_file():
+        return False
+    text = mtp.read_text()
+    return 'MTPSequenceRollContext' in text or 'sequence_roll_context' in text
 
 
 def patch_files(source_checkout: bool) -> Dict[str, str]:
@@ -146,8 +149,11 @@ def write_files(root: pathlib.Path, snapshot: pathlib.Path, originals: Dict[str,
         raise
 
 
-def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
+def apply_patch(root: pathlib.Path, check_only: bool = False, quiet: bool = False) -> None:
     root = root.resolve()
+    if is_dev_tree(root):
+        raise RuntimeError('GLM-5.3 supports megatron-core 0.21 release only; '
+                           'Megatron-LM dev checkouts are not supported.')
     source_checkout = git_root(root)
     entries = patch_files(source_checkout)
     originals = {}
@@ -163,7 +169,8 @@ def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         if run_patch(snapshot, ''.join(entries.values()), reverse=True).returncode == 0:
-            print(f'already applied (all {len(entries)} files verified): {root}')
+            if not quiet:
+                print(f'already applied (all {len(entries)} files verified): {root}')
             return
         partial = any(run_patch(snapshot, hunk, reverse=True).returncode == 0 for hunk in patch_hunks(entries))
         if not source_checkout:
@@ -175,19 +182,21 @@ def apply_patch(root: pathlib.Path, check_only: bool = False) -> None:
         # A three-way application to an already merged source tree is a no-op, even when
         # unrelated edits changed the patch context and reverse dry-run could not match it.
         if all((snapshot / name).read_bytes() == content for name, content in originals.items()):
-            print(f'already applied (all {len(entries)} files verified): {root}')
+            if not quiet:
+                print(f'already applied (all {len(entries)} files verified): {root}')
             return
         if check_only:
             raise RuntimeError(f'Patch not fully applied: {root}')
         if partial:
             raise RuntimeError(f'Partially applied patch; no target files changed: {root}')
         write_files(root, snapshot, originals)
-    print(f'applied and verified all {len(entries)} files: {root}')
+    if not quiet:
+        print(f'applied and verified all {len(entries)} files: {root}')
 
 
 def is_applied(root: pathlib.Path) -> bool:
     try:
-        apply_patch(pathlib.Path(root), check_only=True)
+        apply_patch(pathlib.Path(root), check_only=True, quiet=True)
     except (RuntimeError, OSError, subprocess.CalledProcessError):
         return False
     return True

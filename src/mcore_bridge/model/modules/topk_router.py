@@ -37,7 +37,7 @@ class TopKRouter(McoreTopKRouter):
         # instance from the global registry first so it stays 1:1 per layer.
         if getattr(self, 'router_replay', None) is not None and not isinstance(self.router_replay, MaskedRouterReplay):
             RouterReplay.global_router_replay_instances.remove(self.router_replay)
-            self.router_replay = MaskedRouterReplay()
+            self.router_replay = MaskedRouterReplay(is_mtp_layer=bool(getattr(self, 'is_mtp_layer', False)))
 
     def routing(self, logits, *args, **kwargs):
         # The base ``routing`` signature differs across Megatron releases (older versions take

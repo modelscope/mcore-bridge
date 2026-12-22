@@ -20,8 +20,19 @@ def dispatch_megatron(
     target: nn.Module,
     adapter_name: str,
     lora_config=None,
+    config=None,
     **kwargs,
 ) -> Optional[nn.Module]:
+    # peft >= 0.19 passes the LoraConfig as config= (older versions: lora_config=).
+    # Forward its fields to the layer constructor; explicit kwargs win so that the
+    # per-target r/lora_alpha resolved from rank_pattern/alpha_pattern are kept.
+    if config is None:
+        config = lora_config
+    if config is not None:
+        for field in ('r', 'lora_alpha', 'lora_dropout', 'fan_in_fan_out', 'init_lora_weights', 'use_rslora',
+                      'use_dora', 'lora_bias'):
+            if field not in kwargs and hasattr(config, field):
+                kwargs[field] = getattr(config, field)
     new_module = None
 
     if isinstance(target, BaseTunerLayer):
