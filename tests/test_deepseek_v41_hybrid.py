@@ -581,23 +581,3 @@ def test_hybrid_forward_rejects_pixel_values_from_extra_block_kwargs(monkeypatch
     stack = object.__new__(DeepseekV41HybridStackModel)
     with pytest.raises(NotImplementedError, match='text-only'):
         DeepseekV41HybridStackModel.forward(stack, input_ids=1, extra_block_kwargs={'pixel_values': 1})
-
-
-def test_static_v4_spec_refuses_csa2_wiring():
-    """mcore 0.20's static hybrid spec builds the V4 CSA, whose compressor / indexer follow the
-    compress ratio alone; a CSA2 checkpoint cannot be loaded into it, so refuse before building."""
-    from megatron.core.transformer.spec_utils import ModuleSpec
-    from types import SimpleNamespace
-
-    from mcore_bridge.model.mm_gpts import deepseek_v41 as m
-    if not isinstance(m.hybrid_dsv4_stack_spec, ModuleSpec):
-        pytest.skip('this Megatron-Core ships the CSA2 hybrid stack builder')
-    loader = m.DeepseekV41Loader.__new__(m.DeepseekV41Loader)
-    loader.config = SimpleNamespace(
-        csa2_kv_source_layers=[], csa2_index_source_layers=[2], csa2_candidate_source_layer=None)
-    with pytest.raises(NotImplementedError, match='CSA2 cross-layer wiring'):
-        loader.get_transformer_layer_spec()
-    loader.config = SimpleNamespace(
-        csa2_kv_source_layers=[], csa2_index_source_layers=[], csa2_candidate_source_layer=1)
-    with pytest.raises(NotImplementedError, match='CSA2 cross-layer wiring'):
-        loader.get_transformer_layer_spec()

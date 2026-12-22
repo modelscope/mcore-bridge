@@ -56,12 +56,16 @@ try:
 
     from ..hybrid_model import HybridModel
 
-    _HYBRID_MODEL_AVAILABLE = True
 except ImportError as error:
     if not (error.name or '').startswith('megatron.core.models.hybrid'):
         raise
     HybridModel = hybrid_dsv4_stack_spec = HyperConnectionHybridLayer = None
     _HYBRID_MODEL_AVAILABLE = False
+else:
+    # dev exposes a spec factory; releases alias hybrid_stack_spec, a callable ModuleSpec instance.
+    _HYBRID_MODEL_AVAILABLE = callable(hybrid_dsv4_stack_spec) and not isinstance(hybrid_dsv4_stack_spec, ModuleSpec)
+    if not _HYBRID_MODEL_AVAILABLE:
+        HybridModel = hybrid_dsv4_stack_spec = HyperConnectionHybridLayer = None
 
 try:
     from megatron.core.pipeline_parallel.pipeline_payload import PipelinePayload as _PipelinePayload
@@ -950,55 +954,18 @@ class DeepseekV41Loader(DeepseekV4Loader):
     def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
         # Build the spec from the *hybrid* config so the CSA2 attention sees the doubled-space
         # csa arrays. ``build_model`` caches it on ``self._hybrid_config`` first.
-        if isinstance(hybrid_dsv4_stack_spec, ModuleSpec):
-            # mcore 0.20 ships hybrid_dsv4_stack_spec as a static ModuleSpec alias, so copy it (the swaps below
-            # mutate shared submodules) and give 'D' the native DSv4 attention the V4 GPT path uses.
-            csa2_wiring = [
-                *(self.config.csa2_kv_source_layers or []),
-                *(self.config.csa2_index_source_layers or []),
-                *([] if self.config.csa2_candidate_source_layer is None else [self.config.csa2_candidate_source_layer]),
-            ]
-            if csa2_wiring:
-                # The V4 CSA builds its compressor and indexer from the compress ratio alone; the
-                # checkpoint's CSA2 layers do not follow that rule, so the built stack would not
-                # carry the checkpoint's compressor / indexer weights.
-                raise NotImplementedError(
-                    'DeepSeek-V4.1 with CSA2 cross-layer wiring (csa2_kv_source_layers, '
-                    'csa2_index_source_layers, csa2_candidate_source_layer) needs a Megatron-Core that '
-                    'ships the CSA2 hybrid stack (dev). This Megatron-Core provides only the static V4 '
-                    'hybrid spec, whose attention derives the compressor and indexer from the compress '
-                    'ratio alone and cannot load this checkpoint.')
-            from megatron.core.extensions.transformer_engine import TENorm
-            from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
-            from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
-            from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention_module_specs import \
-                get_dsv4_hybrid_module_spec_for_backend  # noqa: E501
-            from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
-            spec = copy.deepcopy(hybrid_dsv4_stack_spec)
-            spec.submodules.dsa_layer = ModuleSpec(
-                module=TransformerLayer,
-                submodules=TransformerLayerSubmodules(
-                    input_layernorm=TENorm,
-                    self_attention=get_dsv4_hybrid_module_spec_for_backend(self._hybrid_config, TESpecProvider()),
-                    self_attn_bda=get_bias_dropout_add,
-                ),
-            )
-            # Reuse the V4 partial-aware fp8-parity swaps (bridge DSv4HybridSelfAttention plus the
-            # shared csa Compressor/CSAIndexer wrappers) on the new 'D' layer spec.
-            self._patch_dsv4_layer_specs([spec.submodules.dsa_layer])
-        else:
-            # Dev Megatron exposes a config-driven builder returning a CSA2-shaped 'D' layer.
-            spec = hybrid_dsv4_stack_spec(self._hybrid_config)
-            # Apply the fp8-parity module swaps on the array-driven 'D'
-            # attention layer (the only attention symbol V4.1 emits).
-            attn = spec.submodules.dsa_layer.submodules.self_attention
-            attn.module = DSv4HybridSelfAttention
-            core = attn.submodules.core_attention.submodules
-            if getattr(core, 'compressor', None) is not None:
-                core.compressor.module = CSA2Compressor
-            if getattr(core, 'indexer', None) is not None:
-                # CSA2 indexer is flat (no nested compressor).
-                core.indexer.module = CSA2Indexer
+        # Dev Megatron exposes a config-driven builder returning a CSA2-shaped 'D' layer.
+        spec = hybrid_dsv4_stack_spec(self._hybrid_config)
+        # Apply the fp8-parity module swaps on the array-driven 'D'
+        # attention layer (the only attention symbol V4.1 emits).
+        attn = spec.submodules.dsa_layer.submodules.self_attention
+        attn.module = DSv4HybridSelfAttention
+        core = attn.submodules.core_attention.submodules
+        if getattr(core, 'compressor', None) is not None:
+            core.compressor.module = CSA2Compressor
+        if getattr(core, 'indexer', None) is not None:
+            # CSA2 indexer is flat (no nested compressor).
+            core.indexer.module = CSA2Indexer
         # Attach Engram to the shared 'D' layer spec; per-layer placement is gated by
         # TransformerLayer.__init__ on layer_number in engram_config.layer_ids.
         engram_config = self._get_engram_config()
