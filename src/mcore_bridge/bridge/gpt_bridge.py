@@ -58,6 +58,7 @@ class GPTBridge:
     _support_hf_grouped_lora = True
     _only_master_rank = False
     _last_broadcast_dtype = None
+    _include_module_names = None
 
     def __deepcopy__(self, memo):
         # Bridges hold process groups; per-layer config copies must share, not copy, them.
