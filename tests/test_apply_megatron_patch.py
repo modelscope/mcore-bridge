@@ -230,6 +230,9 @@ class ApplyPatchTest(unittest.TestCase):
         self.assertEqual(installer.main(['--root', str(self.root), '--check']), 1)
         self.assertEqual(expected, self.snapshot())
 
+
+class PackagedPatchTest(unittest.TestCase):
+
     def test_packaged_runtime_patch_parses(self):
         runtime = installer.patch_files(False)
         source = installer.patch_files(True)
