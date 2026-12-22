@@ -349,6 +349,7 @@ class ModelConfig(TransformerConfig):
     persist_layer_norm: bool = True
     deallocate_pipeline_outputs: bool = True
     cp_comm_type: str = 'p2p'
+    cp_partition_mode: Literal['zigzag', 'contiguous'] = 'zigzag'
 
     # other
     task_type: Literal['causal_lm', 'seq_cls', 'embedding', 'generative_reranker'] = 'causal_lm'
@@ -472,6 +473,20 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
+        # Megatron-Core 0.21 renamed cp_partition_mode to attention_cp_layout; keep both spellings
+        # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
+        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+            default = self.__dataclass_fields__['cp_partition_mode'].default
+            alias_value, canonical_value = self.cp_partition_mode, self.attention_cp_layout
+            if alias_value != canonical_value:
+                if alias_value == default:
+                    self.cp_partition_mode = canonical_value
+                elif canonical_value == default:
+                    self.attention_cp_layout = alias_value
+                else:
+                    raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
+                                     f'{canonical_value} are the same knob under two names; '
+                                     'set only one of them.')
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.

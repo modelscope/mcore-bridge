@@ -285,3 +285,33 @@ def test_v41_unavailable_without_callable_stack_spec():
     assert ('deepseek_v41' in register.MODEL_MAPPING) is usable
     if not usable:
         assert deepseek_v41.hybrid_dsv4_stack_spec is None
+
+
+def test_cp_partition_mode_mirrors_to_attention_cp_layout():
+    from megatron.core.transformer import TransformerConfig
+    from test_glm5_next import _parallel_context
+
+    from mcore_bridge.config import ModelConfig
+
+    base = dict(
+        num_layers=1,
+        hidden_size=64,
+        ffn_hidden_size=128,
+        num_attention_heads=4,
+        num_query_groups=4,
+        padded_vocab_size=128,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        sequence_parallel=False,
+        hf_model_type='glm4',
+        llm_model_type='glm4',
+        mcore_model_type='glm4',
+    )
+    with _parallel_context(needs_glm_patch=False):
+        cfg = ModelConfig(**base, cp_partition_mode='contiguous')
+        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+            assert cfg.attention_cp_layout == 'contiguous'
+        assert cfg.cp_partition_mode == 'contiguous'
+        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+            canonical = ModelConfig(**base, attention_cp_layout='contiguous')
+            assert canonical.cp_partition_mode == 'contiguous'
