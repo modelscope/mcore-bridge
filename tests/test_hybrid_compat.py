@@ -136,8 +136,8 @@ def test_other_model_forward_backward(name):
         tokens = torch.randint(1, 128, (1, 64), device='cuda')
         positions = torch.arange(64, device='cuda')[None]
         # CompressedSparseAttention supports only an implicit causal mask (or packed input).
-        mask = (None if name == 'deepseek_v4' else
-                torch.triu(torch.ones(1, 1, 64, 64, dtype=torch.bool, device='cuda'), diagonal=1))
+        mask = (None if name == 'deepseek_v4' else torch.triu(
+            torch.ones(1, 1, 64, 64, dtype=torch.bool, device='cuda'), diagonal=1))
         logits = wrapped(tokens, positions, mask)
         assert logits.shape == (1, 64, 128)
         assert torch.isfinite(logits).all()

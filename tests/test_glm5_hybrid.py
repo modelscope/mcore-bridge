@@ -10,28 +10,15 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from test_glm5_next import _glm_numerical_patch_installed, _parallel_context
+from test_glm5_next import _GLM_PATCH_REASON, _glm_numerical_patch_installed, _parallel_context
 
-pytestmark = pytest.mark.skipif(
-    not _glm_numerical_patch_installed(),
-    reason='requires dev pinned at 4a4de8657 with the GLM numerical patch',
-)
+pytestmark = pytest.mark.skipif(not _glm_numerical_patch_installed(), reason=_GLM_PATCH_REASON)
 
 
 def _kda_config(**kwargs):
-    """Build the layer config for both dev (fields on TransformerConfig) and 0.21 (KDALayerConfig)."""
-    try:
-        from megatron.core.ssm.kda_layer_config import KDALayerConfig
-    except ImportError:
-        pass
-    else:
-        return KDALayerConfig(**kwargs)
-    config_fields = TransformerConfig.__dataclass_fields__
-    extra = {key: kwargs.pop(key) for key in list(kwargs) if key.startswith('kda_') and key not in config_fields}
-    config = TransformerConfig(**kwargs)
-    for key, value in extra.items():
-        setattr(config, key, value)
-    return config
+    """Build the KDA layer config for megatron-core 0.21."""
+    from megatron.core.ssm.kda_layer_config import KDALayerConfig
+    return KDALayerConfig(**kwargs)
 
 
 @pytest.mark.parametrize('variant', ['kda', 'kda_direct', 'gdn'])
@@ -105,7 +92,7 @@ def test_gate_precision_and_packed_boundaries(variant):
 
 @torch.compile
 def _legacy_mhc_post(comb, streams, post, output):
-    # Pins dev's original default expression; the BF16 reference must not be replaced by the FP32
+    # Pins the original default expression; the BF16 reference must not be replaced by the FP32
     # mixing formula.
     seq, batch, count, hidden = streams.shape
     mixed = torch.bmm(comb.view(seq * batch, count, count).transpose(1, 2), streams.view(seq * batch, count,
@@ -247,41 +234,23 @@ def test_mtp_pattern_uses_physical_depth_for_repeated():
     assert pattern.count('/DE') == 3
 
 
-def test_unpatched_dev_is_rejected_at_glm_boundary(monkeypatch):
+def test_missing_glm_fields_are_rejected_at_glm_boundary(monkeypatch):
+    from megatron.core.ssm.kda_layer_config import KDALayerConfig
+
     from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
 
-    fields = dict(TransformerConfig.__dataclass_fields__)
-    fields.pop('kda_two_stage_gates', None)
-    monkeypatch.setattr(TransformerConfig, '__dataclass_fields__', fields)
-    try:
-        from megatron.core.ssm.kda_layer_config import KDALayerConfig
-    except ImportError:
-        pass
-    else:
-        kda_fields = dict(KDALayerConfig.__dataclass_fields__)
-        kda_fields.pop('kda_two_stage_gates', None)
-        monkeypatch.setattr(KDALayerConfig, '__dataclass_fields__', kda_fields)
-    with pytest.raises(ImportError, match='apply_megatron_patch'):
+    kda_fields = dict(KDALayerConfig.__dataclass_fields__)
+    kda_fields.pop('kda_two_stage_gates', None)
+    monkeypatch.setattr(KDALayerConfig, '__dataclass_fields__', kda_fields)
+    with pytest.raises(ImportError, match='megatron-core 0.21'):
         require_glm5_hybrid()
 
 
-def test_megatron_patch_is_packaged_and_detectable(tmp_path):
-    """The packaged patches must expose runtime targets without requiring Megatron's test tree."""
-    from mcore_bridge.tools.apply_megatron_patch import PATCH, PATCH_021, is_applied, patch_files
+def test_021_patch_is_packaged_and_detectable():
+    """The packaged 0.21 patch must expose its two runtime targets without Megatron's test tree."""
+    from mcore_bridge.tools.apply_megatron_patch import PATCH, is_applied, patch_files
 
     entries = patch_files(source_checkout=False)
-    assert 'megatron/core/transformer/transformer_config.py' in entries
-    assert 'kda_two_stage_gates' in PATCH.read_text()
-    assert all(name.startswith('megatron/core/') for name in entries)
-    assert not is_applied(PATCH.parent / 'no-such-root')
-
-    kda_config = tmp_path / 'megatron/core/ssm/kda_layer_config.py'
-    kda_config.parent.mkdir(parents=True)
-    kda_config.write_text('kda_two_stage_gates: bool = False\n')
-    recompute = tmp_path / 'megatron/core/activation_policy/recompute/recompute.py'
-    recompute.parent.mkdir(parents=True)
-    recompute.write_text('')
-    entries = patch_files(source_checkout=False, root=tmp_path)
     assert set(entries) == {
         'megatron/core/activation_policy/recompute/recompute.py',
         'megatron/core/ssm/gated_delta_net/kda.py',
@@ -289,7 +258,8 @@ def test_megatron_patch_is_packaged_and_detectable(tmp_path):
     assert 'hidden_states.detach().requires_grad_(True)' in entries[
         'megatron/core/activation_policy/recompute/recompute.py']
     assert 'conv1d_weight.dtype' in entries['megatron/core/ssm/gated_delta_net/kda.py']
-    assert 'conv1d_weight.dtype' in PATCH_021.read_text()
+    assert 'conv1d_weight.dtype' in PATCH.read_text()
+    assert not is_applied(PATCH.parent / 'no-such-root')
 
 
 @pytest.mark.parametrize('mode', ['full', 'selective'])

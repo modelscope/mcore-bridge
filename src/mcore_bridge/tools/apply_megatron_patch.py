@@ -1,22 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Apply the Megatron-LM patch that GLM-5.3 needs to the installed megatron.
+"""Apply the Megatron-Core 0.21 patch that GLM-5.3 needs to the installed megatron.
 
-    pip install git+https://github.com/NVIDIA/Megatron-LM.git@dev
+    pip install "megatron-core>=0.21,<0.22"
     python -m mcore_bridge.tools.apply_megatron_patch
 
-The patch (`patches/megatron_glm53_dev.patch`) is rebased onto dev c4220af3a (2026-10-29) and backports
-the unmerged Megatron-LM #7054 GLM numerics -- KDA two-stage gates, mHC precision -- plus GLM's
-parameter-free mHC output mean and KDA in_proj width derivation. 0.21 release trees already carry
-#7054/#7521 and only receive `patches/megatron_glm53_021.patch` (the frozen-embedding recompute guard
-and the KDA deterministic-mode FP32 conv fallback dtype alignment). dev trees still use the full
-patch, which is pinned to dev c4220af3a; newer dev checkouts need it rebased.
-KPool DSA / NoPE MLA and the two non-model-specific optimizer fixes are no longer in the patch:
-upstream a5aa637fa already carries them. Everything here goes away once #7054 / #7521 land upstream.
-
-#7054 is tracked by content, not by branch: the numerics come from its `be805e55`, and the chunked
-index-score computation from its current head `3fceb0715`. The chunking matters at real scale --
-with `index_n_heads=32` the un-chunked fp32 `[seqlen_q, batch, heads, seqlen_k]` tensor is 8 GiB at
-sequence 8192 and 128 GiB when packed to 32768 -- and is bit-identical to the un-chunked version.
+The patch (`patches/megatron_glm53_021.patch`) adds two runtime fixes missing from the 0.21
+release: the frozen-embedding re-entrant recompute guard (`activation_policy/recompute/recompute.py`)
+and the KDA deterministic-mode FP32 conv fallback dtype alignment (`ssm/gated_delta_net/kda.py`).
 
 Prepare an unused environment; do not apply from training ranks. Source checkouts retain
 Git three-way merge support. Wheels only receive runtime files, not Megatron's unit tests.
@@ -34,8 +24,7 @@ import sys
 import tempfile
 from typing import Dict, Iterator, List, Optional
 
-PATCH = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_dev.patch'
-PATCH_021 = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_021.patch'
+PATCH = pathlib.Path(__file__).resolve().parent.parent / 'patches' / 'megatron_glm53_021.patch'
 
 
 def megatron_root() -> pathlib.Path:
@@ -66,24 +55,13 @@ def is_dev_tree(root: Optional[pathlib.Path] = None) -> bool:
     return 'MTPSequenceRollContext' in text or 'sequence_roll_context' in text
 
 
-def _patch_path(root: Optional[pathlib.Path]) -> pathlib.Path:
-    """Pick the reduced 0.21 release patch, or the legacy full dev patch."""
-    if root is not None:
-        kda_config = root / 'megatron/core/ssm/kda_layer_config.py'
-        recompute = root / 'megatron/core/activation_policy/recompute/recompute.py'
-        if (kda_config.is_file() and recompute.is_file()
-                and 'kda_two_stage_gates' in kda_config.read_text() and not is_dev_tree(root)):
-            return PATCH_021
-    return PATCH
-
-
-def patch_files(source_checkout: bool, root: Optional[pathlib.Path] = None) -> Dict[str, str]:
+def patch_files(source_checkout: bool) -> Dict[str, str]:
     """Select existing-file diffs, preserving test changes only for source checkouts."""
     entries = {}
     # The patch starts with an informational header (leading `#`/blank lines) that records the
     # tested upstream commit and the install steps. `git apply` skips it, so strip it before
     # parsing `diff --git` sections.
-    body = re.sub(r'\A(?:[ \t]*#.*\n|[ \t]*\n)+', '', _patch_path(root).read_text())
+    body = re.sub(r'\A(?:[ \t]*#.*\n|[ \t]*\n)+', '', PATCH.read_text())
     for section in re.split(r'(?=^diff --git )', body, flags=re.MULTILINE):
         if not section.strip():
             continue
@@ -173,8 +151,11 @@ def write_files(root: pathlib.Path, snapshot: pathlib.Path, originals: Dict[str,
 
 def apply_patch(root: pathlib.Path, check_only: bool = False, quiet: bool = False) -> None:
     root = root.resolve()
+    if is_dev_tree(root):
+        raise RuntimeError('GLM-5.3 supports megatron-core 0.21 release only; '
+                           'Megatron-LM dev checkouts are not supported.')
     source_checkout = git_root(root)
-    entries = patch_files(source_checkout, root=root)
+    entries = patch_files(source_checkout)
     originals = {}
     for name in entries:
         target = root / name

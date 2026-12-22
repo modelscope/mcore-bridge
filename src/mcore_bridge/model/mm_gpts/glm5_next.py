@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
-import inspect
 import torch
 import torch.nn as nn
 from copy import deepcopy
@@ -14,7 +13,7 @@ from mcore_bridge.utils import get_logger
 
 from ..constant import ModelType
 from ..mm_gpt_model import MultimodalGPTModel
-from ..mtp import get_mtp_capabilities, get_physical_mtp_depth
+from ..mtp import get_physical_mtp_depth
 from ..register import ModelLoader, ModelMeta, register_model
 from .utils import HuggingFaceVit
 
@@ -28,24 +27,14 @@ try:
 
     from ..hybrid_model import HybridModel
 except ImportError:
-    # Released Megatron lacks the hybrid stack; fall back so the package still imports, and
-    # require_glm5_hybrid() rejects a GLM config before any of this is used.
+    # Older Megatron releases lack the hybrid stack; require_glm5_hybrid() rejects a GLM config there.
     HybridModel = HybridStack = McoreMultiTokenPredictionLayer = object
     parse_hybrid_pattern = select_pipeline_segment = mark_keep_in_fp32 = None
 
 logger = get_logger()
 
-# select_pipeline_segment gained a required `config` argument in 0.20; probe the signature so
-# an older release cannot silently turn this call site into a TypeError.
-_SELECT_PIPELINE_SEGMENT_TAKES_CONFIG = (
-    select_pipeline_segment is not None and 'config' in inspect.signature(select_pipeline_segment).parameters)
-_MTP_GET_EMBEDDINGS = getattr(McoreMultiTokenPredictionLayer, '_get_embeddings', None)
-_MTP_TAKES_ROLL_CONTEXT = (
-    _MTP_GET_EMBEDDINGS is not None
-    and 'sequence_roll_context' in inspect.signature(_MTP_GET_EMBEDDINGS).parameters)
-
 # Probes for require_glm5_hybrid(): the hybrid-stack APIs this model is built on, and the
-# TransformerConfig fields that only the packaged patch provides.
+# 0.21 config fields split across TransformerConfig and KDALayerConfig.
 _HYBRID_API_PROBES = (('megatron.core.models.hybrid.hybrid_model', 'HybridModel'),
                       ('megatron.core.models.hybrid.hybrid_layer_allocation',
                        'select_pipeline_segment'), ('megatron.core.transformer.module', 'mark_keep_in_fp32'))
@@ -54,11 +43,7 @@ _PATCH_CONFIG_FIELDS = ('kda_two_stage_gates', 'mhc_norm_eps_inside_sqrt', 'mhc_
 
 
 def require_glm5_hybrid():
-    """Reject a Megatron that cannot run GLM-5.3, naming the fix rather than just the missing symbol.
-
-    The two causes need different actions: a Megatron that predates the hybrid stack (update it) and
-    a Megatron without the patch this package ships (apply it).
-    """
+    """Reject a Megatron that cannot run GLM-5.3 on megatron-core 0.21."""
     import importlib
     missing_api = []
     for module, symbol in _HYBRID_API_PROBES:
@@ -69,31 +54,30 @@ def require_glm5_hybrid():
         if not found:
             missing_api.append(f'{module}.{symbol}')
     if missing_api:
-        raise ImportError(f'GLM-5.3 requires a recent Megatron-LM dev, which is missing {missing_api}. '
-                          'Update Megatron with:\n'
-                          '  pip install -U git+https://github.com/NVIDIA/Megatron-LM.git@dev')
+        raise ImportError(f'GLM-5.3 requires megatron-core 0.21.x, which is missing {missing_api}. '
+                          'Install it with:\n'
+                          '  pip install -U "megatron-core>=0.21,<0.22"')
 
     from megatron.core.transformer.transformer_config import TransformerConfig
-    config_fields = set(TransformerConfig.__dataclass_fields__)
     try:
         from megatron.core.ssm.kda_layer_config import KDALayerConfig
     except ImportError:
-        pass
-    else:
-        config_fields.update(KDALayerConfig.__dataclass_fields__)
+        raise ImportError('GLM-5.3 requires megatron-core 0.21.x, which ships KDALayerConfig. '
+                          'Install it with:\n'
+                          '  pip install -U "megatron-core>=0.21,<0.22"') from None
+    config_fields = set(TransformerConfig.__dataclass_fields__) | set(KDALayerConfig.__dataclass_fields__)
     missing_fields = sorted(set(_PATCH_CONFIG_FIELDS) - config_fields)
     if missing_fields:
-        raise ImportError(f'GLM-5.3 requires the Megatron patch shipped with mcore-bridge, which adds '
-                          f'{missing_fields}. Apply it with:\n'
-                          '  python -m mcore_bridge.tools.apply_megatron_patch')
+        raise ImportError(f'GLM-5.3 requires megatron-core 0.21.x, which is missing config fields '
+                          f'{missing_fields}. Install it with:\n'
+                          '  pip install -U "megatron-core>=0.21,<0.22"')
     root = megatron_patch_tools.megatron_root()
+    if megatron_patch_tools.is_dev_tree(root):
+        raise ImportError('GLM-5.3 supports megatron-core 0.21 release only; the installed Megatron-LM dev '
+                          'tree is not supported. Install megatron-core>=0.21,<0.22.')
     if not megatron_patch_tools.is_applied(root):
-        if megatron_patch_tools.is_dev_tree(root):
-            raise ImportError('GLM-5.3 on Megatron-LM dev requires the bundled dev patch, which is pinned to '
-                              'dev c4220af3a and does not apply to this checkout. Use megatron-core 0.21 with '
-                              'PATCH_021, or refresh megatron_glm53_dev.patch for this dev tree.')
-        raise ImportError('GLM-5.3 requires the Megatron patch shipped with mcore-bridge, which is not fully '
-                          'applied. Apply it with:\n'
+        raise ImportError('GLM-5.3 requires the megatron-core 0.21 patch shipped with mcore-bridge, which is '
+                          'not fully applied. Apply it with:\n'
                           '  python -m mcore_bridge.tools.apply_megatron_patch')
 
 
@@ -162,8 +146,7 @@ class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
         mtp_config = copy.copy(config)
         mtp_config.enable_hyper_connections = False
         # Keep the fused `eh_proj` shape the checkpoint stores (no mHC in the MTP head).
-        if hasattr(mtp_config, 'enable_mhc_connections'):
-            mtp_config.enable_mhc_connections = False
+        mtp_config.enable_mhc_connections = False
         super().__init__(mtp_config, *args, **kwargs)
 
     def _get_embeddings(self,
@@ -173,8 +156,6 @@ class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
                         hidden_states,
                         packed_seq_params=None,
                         padding_mask=None,
-                        sequence_roll_context=None,
-                        roll_depth=0,
                         mtp_input_mask=None):
         # MTP must roll the mask beside unsharded input_ids: reconstruct the full mask only
         # around the roll, then restore the SP shard the nested HybridStack expects.
@@ -195,15 +176,8 @@ class Glm5NextMultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
             embedding=embedding,
             hidden_states=hidden_states,
             packed_seq_params=packed_seq_params,
-            padding_mask=padding_mask)
-        # The sequence-roll context exists only on dev; releases do not accept it.
-        if _MTP_TAKES_ROLL_CONTEXT:
-            super_kwargs['sequence_roll_context'] = sequence_roll_context
-            super_kwargs['roll_depth'] = roll_depth
-        # dev forwards `mtp_input_mask` unconditionally.
-        if get_mtp_capabilities().has_layer_input_mask:
-            super_kwargs['mtp_input_mask'] = mtp_input_mask
-        # dev returns six values (mask included), releases five; keep upstream's shape.
+            padding_mask=padding_mask,
+            mtp_input_mask=mtp_input_mask)
         outputs = list(super()._get_embeddings(**super_kwargs))
         # Upstream already scatters the mask under sequence parallel; chunk only if it did not.
         if (sequence_parallel_mask and outputs[2] is not None and outputs[2].shape[1] == full_padding_len):
@@ -260,10 +234,7 @@ class Glm5NextHybridModel(HybridModel):
             'dp_cp_group': pg.dp_cp,
         }
         main_pattern = parse_hybrid_pattern(pattern).main_pattern
-        if _SELECT_PIPELINE_SEGMENT_TAKES_CONFIG:
-            segment, offset = select_pipeline_segment(main_pattern, config, pg.pp, vp_stage, **segment_kwargs)
-        else:
-            segment, offset = select_pipeline_segment(main_pattern, pg.pp, vp_stage, **segment_kwargs)
+        segment, offset = select_pipeline_segment(main_pattern, config, pg.pp, vp_stage, **segment_kwargs)
         if offset % 2 or len(segment) % 2:
             raise ValueError(
                 f'Pipeline stage boundaries of the current model must fall on complete attention+FFN blocks, '
@@ -293,7 +264,7 @@ class Glm5NextHybridModel(HybridModel):
     @staticmethod
     def _finalize_hybrid_sublayer(sublayer, symbol, config):
         if symbol == 'K':
-            # GLM's HF conv1d is strict-FP32; dev's KDA patch marks it, stock 0.21 leaves params_dtype.
+            # GLM's HF conv1d is strict-FP32; stock 0.21 leaves it in params_dtype.
             conv1d = sublayer.self_attention.conv1d
             conv1d.float()
             mark_keep_in_fp32(conv1d.weight)
@@ -304,7 +275,7 @@ class Glm5NextHybridModel(HybridModel):
             # grad-ready accounting.
             sublayer.self_attention.core_attention.indexer.requires_grad_(False)
         elif symbol == 'E':
-            # ETP can differ from attention TP even at EP=1; dev's TEGroupedLinear derives
+            # ETP can differ from attention TP even at EP=1; TEGroupedLinear derives
             # allreduce from EP alone, so correct expert grad reduction/norm sharding here.
             for param in sublayer.mlp.experts.parameters():
                 param.allreduce = False

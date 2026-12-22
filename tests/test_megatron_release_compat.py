@@ -2,7 +2,6 @@
 """Release-boundary contracts for the megatron-core >=0.18,<0.22 compatibility range."""
 import copy
 import inspect
-
 import pytest
 import torch
 
@@ -49,8 +48,9 @@ def _make_mrope(rotary_interleaved=False, interpolation=None):
 
 @pytest.mark.accel(1)
 def test_mrope_wrapper_call_forms_and_numerics():
-    import mcore_bridge  # noqa: F401  -- installs the wrapper
     from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
+
+    import mcore_bridge  # noqa: F401  -- installs the wrapper
 
     section = [2, 2, 4]
     batch, seq = 2, 5
@@ -62,7 +62,8 @@ def test_mrope_wrapper_call_forms_and_numerics():
         emb = _make_mrope()
         forward = MultimodalRotaryEmbedding.forward
         assert list(inspect.signature(forward).parameters)[:5] == [
-            'self', 'position_ids', 'mrope_section', 'packed_seq', 'cp_group']
+            'self', 'position_ids', 'mrope_section', 'packed_seq', 'cp_group'
+        ]
         expected = _mrope_reference(pos, section, 16)
         forms = [
             lambda: forward(emb, pos, section),
@@ -81,16 +82,13 @@ def test_mrope_wrapper_call_forms_and_numerics():
             torch.testing.assert_close(out.double(), expected, atol=1e-4, rtol=1e-5)
 
         interleaved = forward(emb, pos, section, mrope_interleaved=True)
-        torch.testing.assert_close(interleaved.double(), _mrope_reference(pos, section, 16, interleaved=True),
-                                   atol=1e-4,
-                                   rtol=1e-5)
+        torch.testing.assert_close(
+            interleaved.double(), _mrope_reference(pos, section, 16, interleaved=True), atol=1e-4, rtol=1e-5)
         rotary = _make_mrope(rotary_interleaved=True)
         out = forward(rotary, pos, section)
         assert out.shape == (seq, batch, 1, 16)
-        torch.testing.assert_close(out.double(),
-                                   _mrope_reference(pos, section, 16, rotary_interleaved=True),
-                                   atol=1e-4,
-                                   rtol=1e-5)
+        torch.testing.assert_close(
+            out.double(), _mrope_reference(pos, section, 16, rotary_interleaved=True), atol=1e-4, rtol=1e-5)
         interp = _make_mrope(interpolation=2.0)
         out = forward(interp, pos, section)
         torch.testing.assert_close(out.double(), _mrope_reference(pos.float() / 2, section, 16), atol=1e-4, rtol=1e-5)
@@ -105,12 +103,25 @@ def test_glm5_unapplied_021_patch_is_rejected_at_glm_boundary(monkeypatch):
     try:
         from megatron.core.ssm.kda_layer_config import KDALayerConfig  # noqa: F401
     except ImportError:
-        pytest.skip('split KDALayerConfig patch boundary exists only from 0.21')
+        pytest.skip('GLM-5.3 requires megatron-core 0.21')
     root = apply_megatron_patch.megatron_root()
-    if apply_megatron_patch._patch_path(root).name != 'megatron_glm53_021.patch':
-        pytest.skip('legacy dev patch is not gated by the 0.21 patch check')
+    if apply_megatron_patch.is_dev_tree(root):
+        pytest.skip('Megatron-LM dev trees are not a supported GLM target')
     monkeypatch.setattr(apply_megatron_patch, 'is_applied', lambda root: False)
     with pytest.raises(ImportError, match='apply_megatron_patch'):
+        require_glm5_hybrid()
+
+
+def test_glm5_rejects_megatron_dev_tree(monkeypatch):
+    from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
+    from mcore_bridge.tools import apply_megatron_patch
+
+    try:
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig  # noqa: F401
+    except ImportError:
+        pytest.skip('GLM-5.3 requires megatron-core 0.21')
+    monkeypatch.setattr(apply_megatron_patch, 'is_dev_tree', lambda root: True)
+    with pytest.raises(ImportError, match='0.21 release only'):
         require_glm5_hybrid()
 
 
@@ -239,10 +250,8 @@ def test_forked_transformer_layer_and_te_graph_registration():
             llm_model_type='glm4',
             mcore_model_type='glm4',
         )
-        layer = TransformerLayer(ModelConfig(**base),
-                                 copy.deepcopy(submodules),
-                                 layer_number=1,
-                                 pg_collection=pg).cuda()
+        layer = TransformerLayer(
+            ModelConfig(**base), copy.deepcopy(submodules), layer_number=1, pg_collection=pg).cuda()
         assert type(layer.mlp) is Glm4MLP
         hidden = torch.randn(3, 1, 64, device='cuda', dtype=torch.bfloat16)
         mask = torch.triu(torch.ones(1, 1, 3, 3, device='cuda', dtype=torch.bool), diagonal=1)
@@ -254,10 +263,7 @@ def test_forked_transformer_layer_and_te_graph_registration():
         if not hasattr(McoreTransformerLayer, 'register_te_cuda_graph'):
             return
         te_config = ModelConfig(**base, cuda_graph_impl='transformer_engine', cuda_graph_modules=['attn'])
-        te_layer = TransformerLayer(te_config,
-                                    copy.deepcopy(submodules),
-                                    layer_number=1,
-                                    pg_collection=pg).cuda()
+        te_layer = TransformerLayer(te_config, copy.deepcopy(submodules), layer_number=1, pg_collection=pg).cuda()
         assert te_layer.te_cuda_graphs == []
         assert te_layer._te_cuda_graph_padding_mask_shape_seen is None
         assert te_layer._te_cuda_graph_padding_mask_shape is None
@@ -272,8 +278,9 @@ def test_v41_unavailable_without_callable_stack_spec():
     from mcore_bridge.model.mm_gpts import deepseek_v41
 
     spec = getattr(hybrid_layer_specs, 'hybrid_dsv4_stack_spec', None)
-    usable = (callable(spec) and not isinstance(spec, ModuleSpec)
-              and getattr(deepseek_v41, 'HyperConnectionHybridLayer', None) is not None)
+    usable = (
+        callable(spec) and not isinstance(spec, ModuleSpec)
+        and getattr(deepseek_v41, 'HyperConnectionHybridLayer', None) is not None)
     assert deepseek_v41._HYBRID_MODEL_AVAILABLE is usable
     assert ('deepseek_v41' in register.MODEL_MAPPING) is usable
     if not usable:
