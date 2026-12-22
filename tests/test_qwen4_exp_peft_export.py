@@ -39,6 +39,7 @@ class TestPLEPEFTConversion(unittest.TestCase):
         self.bridge._get_pp_src_rank = Mock(return_value=0)
         self.bridge._reduce_tensor_pp_group = Mock(side_effect=lambda value, to_mcore: value)
         self.bridge._set_state_dict = Mock()
+        self.bridge._keep_export = Mock(return_value=True)
         self.bridge._iter_ple_table_export = Mock(return_value=sentinel.table_iterator)
         self.bridge._pending_export_iter = sentinel.stale_iterator
         self.bridge._target_device = None
@@ -91,6 +92,16 @@ class TestPLEPEFTConversion(unittest.TestCase):
                 self.setUp()
                 state = self._export(False, True, offloaded, pp_size)
                 self._assert_exported_ngram(state, True)
+
+    def test_non_keeping_rank_skips_ngram_buffer_materialization(self):
+        for pp_size in (1, 2):
+            with self.subTest(pp_size=pp_size):
+                self.setUp()
+                self.bridge._keep_export.return_value = False
+                self.bridge._target_device = 'cpu'
+                state = self._export(False, True, False, pp_size)
+                self.assertEqual(set(state), {'lora_A.weight'})
+                self.bridge._iter_ple_table_export.assert_called_once_with(self.layer.ple, 0, 'model.layers.1.')
 
     def test_online_full_export_skips_only_offloaded_ngram(self):
         for offloaded, pp_size in product((False, True), (1, 2)):
