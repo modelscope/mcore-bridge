@@ -5,7 +5,10 @@ V4.1-specific by design; generic utilities stay in ``mcore_bridge.utils.torch_ut
 """
 from __future__ import annotations
 
+import functools
 import os
+from contextlib import contextmanager
+
 import torch
 
 from mcore_bridge.utils import get_logger
@@ -152,8 +155,18 @@ def _triton_mxfp8_available(device) -> bool:
         return False
 
 
+def _mxfp8_qdq_supported(x: torch.Tensor) -> bool:
+    if not x.is_floating_point():
+        return False
+    if x.shape[-1] % 32 == 0:
+        return True
+    logger.warning_once(f'DeepSeek-V4.1 fake MXFP8 QDQ skipped: last dim {x.shape[-1]} is not '
+                        f'a multiple of 32 (shape={tuple(x.shape)}).')
+    return False
+
+
 def _mxfp8_qdq(x: torch.Tensor, amax_floor: float) -> torch.Tensor:
-    if not x.is_floating_point() or x.shape[-1] % 32 != 0:
+    if not _mxfp8_qdq_supported(x):
         return x
     if x.is_cuda and _triton_mxfp8_available(x.device) and x.numel() > 0:
         xc = x.contiguous()
@@ -230,10 +243,33 @@ def fake_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
     the same checkpoint weights as BF16. Applying the same activation rounding in the
     trainer keeps the two forward trajectories aligned without changing weights.
     """
-    if not x.is_floating_point() or x.shape[-1] % 32 != 0:
+    if not _mxfp8_qdq_supported(x):
         return x
     _log_v41_qdq_once('mxfp8_activation')
     return _V41StraightThrough.apply(x, lambda t: _mxfp8_qdq(t, torch.finfo(torch.float32).tiny))
+
+
+def _fake_mxfp8_activation_forward_impl(module, original_forward, *args, **kwargs):
+    active = getattr(module, '_dsv41_fake_mxfp8_on', None)
+    if active is None:
+        weight = getattr(module, 'weight', None)
+        active = bool(getattr(weight, '_dsv41_fp8_act_qat', False))
+        if active:
+            module._dsv41_fake_mxfp8_on = True
+            if not getattr(wrap_fake_mxfp8_activation_forward, '_logged', False):
+                wrap_fake_mxfp8_activation_forward._logged = True
+                logger.info('fp8 activation emulation active: first module=%s shape=%s',
+                            type(module).__name__, tuple(getattr(weight, 'shape', ())))
+    if active:
+        if args and torch.is_tensor(args[0]):
+            args = (fake_mxfp8_activation(args[0]), ) + args[1:]
+        else:
+            for key in ('inp', 'input', 'x', 'hidden_states'):
+                value = kwargs.get(key)
+                if torch.is_tensor(value):
+                    kwargs[key] = fake_mxfp8_activation(value)
+                    break
+    return original_forward(*args, **kwargs)
 
 
 def wrap_fake_mxfp8_activation_forward(module):
@@ -243,34 +279,15 @@ def wrap_fake_mxfp8_activation_forward(module):
     init-time dry run may precede it). Re-check until the tag is seen rather than caching
     a negative answer.
     """
+    if getattr(module, '_dsv41_fake_mxfp8_wrapped', False):
+        return module
     original_forward = module.forward
-
-    def forward(*args, **kwargs):
-        active = getattr(module, '_dsv41_fake_mxfp8_on', None)
-        if active is None:
-            weight = getattr(module, 'weight', None)
-            active = bool(getattr(weight, '_dsv41_fp8_act_qat', False))
-            if active:
-                module._dsv41_fake_mxfp8_on = True
-                if not getattr(wrap_fake_mxfp8_activation_forward, '_logged', False):
-                    wrap_fake_mxfp8_activation_forward._logged = True
-                    logger.info('fp8 activation emulation active: first module=%s shape=%s',
-                                type(module).__name__, tuple(getattr(weight, 'shape', ())))
-        if active:
-            if args and torch.is_tensor(args[0]):
-                args = (fake_mxfp8_activation(args[0]), ) + args[1:]
-            else:
-                for key in ('inp', 'input', 'x', 'hidden_states'):
-                    value = kwargs.get(key)
-                    if torch.is_tensor(value):
-                        kwargs[key] = fake_mxfp8_activation(value)
-                        break
-        return original_forward(*args, **kwargs)
-
-    module.forward = forward
+    module.forward = functools.partial(_fake_mxfp8_activation_forward_impl, module, original_forward)
+    module._dsv41_fake_mxfp8_wrapped = True
     return module
 
 
+@contextmanager
 def enable_bf16_dense_under_fp4():
     """Build non-expert TE Linear / LayerNormLinear layers with BF16 params and BF16 forward.
 
@@ -281,6 +298,7 @@ def enable_bf16_dense_under_fp4():
     rollout_correction/kl 0.06-0.17). Routed experts stay on the grouped path
     (te.pytorch.GroupedLinear) and keep NVFP4; dense linears are created outside fp8_model_init
     and wrapped in bf16_only_forward so layer-wide NVFP4 autocast does not touch them.
+    The class-level init patch is scoped to this context and restored on exit.
     """
     from transformer_engine.pytorch import fp8_model_init  # lazy: optional transformer_engine
     from transformer_engine.pytorch.module.layernorm_linear import LayerNormLinear  # lazy: optional transformer_engine
@@ -297,10 +315,18 @@ def enable_bf16_dense_under_fp4():
         patched_init.__wrapped__ = orig_init
         return patched_init
 
-    for cls in (Linear, LayerNormLinear):
-        if getattr(cls.__init__, '_dsv41_bf16_dense', False):
-            continue
-        cls.__init__ = _wrap(cls.__init__)
+    originals = []
+    try:
+        for cls in (Linear, LayerNormLinear):
+            if getattr(cls.__init__, '_dsv41_bf16_dense', False):
+                continue
+            orig_init = cls.__init__
+            cls.__init__ = _wrap(orig_init)
+            originals.append((cls, orig_init))
+        yield
+    finally:
+        for cls, orig_init in originals:
+            cls.__init__ = orig_init
 
 
 def install_v41_fake_qat(models, config):

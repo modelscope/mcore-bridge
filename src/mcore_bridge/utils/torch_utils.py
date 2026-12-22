@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # code borrowed from modelscope/ms-swift
+import functools
 import gc
 import hashlib
 import os
@@ -161,6 +162,13 @@ def to_device(data: Any, device: Union[str, torch.device, int], non_blocking: bo
         return data
 
 
+def _bf16_only_forward_impl(module, original_forward, *args, **kwargs):
+    import transformer_engine.pytorch as te_pytorch  # lazy: optional transformer_engine
+
+    with te_pytorch.fp8_autocast(enabled=False):
+        return original_forward(*args, **kwargs)
+
+
 def bf16_only_forward(module):
     """Run a BF16-checkpoint module's forward outside TE FP8/FP4 autocast.
 
@@ -169,13 +177,9 @@ def bf16_only_forward(module):
     NVFP4 input quantizer asserts the flattened leading dim is a multiple of 16 -- which the
     CSA2 indexer key projection violates (latent rows are compressed-block counts, e.g. 104).
     """
-    import transformer_engine.pytorch as te_pytorch  # lazy: optional transformer_engine
-
+    if getattr(module, '_dsv41_bf16_only_forward', False):
+        return module
     original_forward = module.forward
-
-    def forward(*args, **kwargs):
-        with te_pytorch.fp8_autocast(enabled=False):
-            return original_forward(*args, **kwargs)
-
-    module.forward = forward
+    module.forward = functools.partial(_bf16_only_forward_impl, module, original_forward)
+    module._dsv41_bf16_only_forward = True
     return module

@@ -358,21 +358,12 @@ class DeepseekV41Engram(Engram):
 
     def _forward_v41_fake_qat(self, hidden_states, streams, memory, live, full_output):
         memory = fake_mxfp8_activation(memory)
-        key_raw = self.key_projection(memory).view_as(streams).float()
-        value = self.value_projection(memory).float()
         hidden = streams.float()
-        q_weight = self.query_norm.weight.float().view(1, 1, self.num_streams, self.hidden_size)
-        k_weight = self.key_norm.weight.float().view(1, 1, self.num_streams, self.hidden_size)
-        if getattr(self.query_norm, 'zero_centered', False):
-            q_weight = q_weight + 1.0
-        if getattr(self.key_norm, 'zero_centered', False):
-            k_weight = k_weight + 1.0
-        eps = self.query_norm.eps
-        hidden_rms = torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + eps)
-        key_rms = torch.rsqrt(key_raw.square().mean(dim=-1, keepdim=True) + eps)
-        dot = (hidden * q_weight * k_weight * key_raw).sum(dim=-1)
-        dot = dot * hidden_rms.squeeze(-1) * key_rms.squeeze(-1) / self.hidden_size**0.5
-        gate_input = dot.abs().clamp_min(1e-6).sqrt() * dot.sign()
+        key = self.key_norm(self.key_projection(memory).float()).view_as(streams)
+        query = self.query_norm(hidden_states.float()).view_as(streams)
+        value = self.value_projection(memory).float()
+        score = (key * query).sum(dim=-1) / self.hidden_size**0.5
+        gate_input = score.abs().clamp_min(1e-6).sqrt() * score.sign()
         gate = torch.sigmoid(gate_input)
         gate = torch.where(live.unsqueeze(-1), gate, torch.zeros_like(gate))
         delta = gate.unsqueeze(-1) * value.unsqueeze(2)

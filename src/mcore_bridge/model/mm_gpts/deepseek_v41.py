@@ -3,6 +3,7 @@
 ships ``megatron.core.models.hybrid`` (without it V4.1 is not registered at all)."""
 import copy
 import os
+from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -920,12 +921,23 @@ class DeepseekV41Loader(DeepseekV4Loader):
 
     model_cls = DeepseekV41MultimodalModel
 
+    @contextmanager
     def model_init_context(self):
-        if getattr(self.config, 'fp4_param', False):
-            os.environ.setdefault('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '1')
-            if v41_fake_qat_enabled(self.config):
-                enable_bf16_dense_under_fp4()
-        return super().model_init_context()
+        fp4_param = getattr(self.config, 'fp4_param', False)
+        added_env = False
+        if fp4_param and 'MEGATRON_NO_HIGH_PRECISION_INIT_VAL' not in os.environ:
+            os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] = '1'
+            added_env = True
+        try:
+            with super().model_init_context():
+                if fp4_param and v41_fake_qat_enabled(self.config):
+                    with enable_bf16_dense_under_fp4():
+                        yield
+                else:
+                    yield
+        finally:
+            if added_env:
+                os.environ.pop('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', None)
 
     def post_build_model(self, model) -> None:
         install_v41_fake_qat([model], self.config)

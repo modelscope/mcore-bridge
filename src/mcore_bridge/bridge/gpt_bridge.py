@@ -30,6 +30,7 @@ EP_PP_RANK = None
 
 
 class GPTBridge:
+    _include_module_names = None
     fp8_block_size = 128
     # Bound the per-collective GPU buffer when a full gathered tensor is
     # streamed to CPU (checkpoint save / CPU-offloaded weight sync).
@@ -58,7 +59,6 @@ class GPTBridge:
     _support_hf_grouped_lora = True
     _only_master_rank = False
     _last_broadcast_dtype = None
-    _include_module_names = None
 
     def __deepcopy__(self, memo):
         # Bridges hold process groups; per-layer config copies must share, not copy, them.
@@ -76,7 +76,6 @@ class GPTBridge:
         self._fp8_skip_modules = set()
         self._peft_format = False
         self._adapter_name = 'default'
-        self._include_module_names = None
         self._is_saving = False
         self._source_model_dir = None
         self.model_type = config.hf_model_type
@@ -2499,7 +2498,7 @@ class GPTBridge:
             skip_unsupported_export: When True, weights whose Megatron->HF export is not implemented
                 are silently skipped instead of raising (RL weight sync); checkpoint save keeps False.
             include_module_names: Optional leaf module names to export (e.g. LoRA targets for a
-                merged delta sync); None exports the whole model.
+                merged delta sync); None exports the whole model, an empty list is rejected.
 
         Yields:
             Tuple[str, torch.Tensor]: Key-value pairs of parameter names and tensors.
@@ -2511,7 +2510,9 @@ class GPTBridge:
         self._disable_tqdm = disable_tqdm
         self._is_saving = _is_saving
         self._skip_unsupported_export = skip_unsupported_export
-        self._include_module_names = set(include_module_names) if include_module_names else None
+        if include_module_names is not None and not include_module_names:
+            raise ValueError('include_module_names must be non-empty; pass None to export all weights')
+        self._include_module_names = set(include_module_names) if include_module_names is not None else None
         self._peft_target_modules = set()
         self._peft_modules_to_save = set()
         self._fp8_skip_modules = set()

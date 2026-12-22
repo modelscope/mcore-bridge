@@ -648,6 +648,8 @@ def test_export_weights_rejects_unmatched_include_module_names():
 
     bridge._convert = lambda *args, **kwargs: iter([('w', torch.zeros(1))])
     assert list(bridge.export_weights([_Model()], include_module_names=['q_proj'])) == [('w', torch.zeros(1))]
+    with pytest.raises(ValueError, match='include_module_names'):
+        list(bridge.export_weights([_Model()], include_module_names=[]))
 
 
 def _mxfp8_qdq_test_input():
@@ -743,6 +745,7 @@ def test_dequant_mxfp4_exact_cuda_kernel_matches_cpu_reference():
 
 def test_v41_loader_hooks_delegate(monkeypatch):
     import os
+    from contextlib import contextmanager
     from types import SimpleNamespace
 
     from mcore_bridge.model.mm_gpts import deepseek_v41 as hyb
@@ -753,20 +756,159 @@ def test_v41_loader_hooks_delegate(monkeypatch):
         assert value is None
 
     installed, dense_calls = [], []
+
+    @contextmanager
+    def _dense_context():
+        dense_calls.append(True)
+        yield
+
     monkeypatch.setattr(hyb, 'install_v41_fake_qat', lambda models, config: installed.append((models, config)))
-    monkeypatch.setattr(hyb, 'enable_bf16_dense_under_fp4', lambda: dense_calls.append(True))
+    monkeypatch.setattr(hyb, 'enable_bf16_dense_under_fp4', _dense_context)
     monkeypatch.setenv('MCORE_BRIDGE_V41_FAKE_QAT', '1')
     monkeypatch.delenv('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', raising=False)
     loader.config = SimpleNamespace(fp4_param=True, hf_model_type='deepseek_v41', llm_model_type='deepseek_v41_text')
     with loader.model_init_context():
-        pass
-    assert dense_calls == [True]
-    assert os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] == '1'
+        assert os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] == '1'
+        assert dense_calls == [True]
+    assert 'MEGATRON_NO_HIGH_PRECISION_INIT_VAL' not in os.environ
+    monkeypatch.setenv('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0')
+    with loader.model_init_context():
+        assert os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] == '0'
+    assert os.environ['MEGATRON_NO_HIGH_PRECISION_INIT_VAL'] == '0'
     monkeypatch.delenv('MEGATRON_NO_HIGH_PRECISION_INIT_VAL')
 
     model = object()
     loader.post_build_model(model)
     assert installed == [([model], loader.config)]
+
+
+def test_quantization_init_context_delegates_and_fails_loudly(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from mcore_bridge.model import register
+
+    cfg_none = SimpleNamespace(fp4_param=False, fp8_param=False)
+    with register._quantization_init_context(cfg_none) as value:
+        assert value is None
+
+    sentinel = object()
+    calls = []
+
+    def fake_fp8_context(config, is_init=False):
+        calls.append((config, is_init))
+        return nullcontext(sentinel)
+
+    monkeypatch.setattr('megatron.core.fp8_utils.get_fp8_context', fake_fp8_context)
+    cfg_fp8 = SimpleNamespace(fp4_param=False, fp8_param=True)
+    with register._quantization_init_context(cfg_fp8) as value:
+        assert value is sentinel
+    assert calls == [(cfg_fp8, True)]
+
+    def failing_fp8_context(config, is_init=False):
+        raise RuntimeError('fp8 init context unavailable')
+
+    monkeypatch.setattr('megatron.core.fp8_utils.get_fp8_context', failing_fp8_context)
+    with pytest.raises(RuntimeError, match='fp8 init context unavailable'):
+        register._quantization_init_context(cfg_fp8)
+
+
+def test_bf16_only_forward_is_copy_and_pickle_safe(monkeypatch):
+    import copy
+    import importlib.machinery
+    import pickle
+    import sys
+    import types
+    from contextlib import nullcontext
+
+    import torch
+
+    from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+    fake_te = types.ModuleType('transformer_engine')
+    fake_te.__spec__ = importlib.machinery.ModuleSpec('transformer_engine', loader=None, is_package=True)
+    fake_pyt = types.ModuleType('transformer_engine.pytorch')
+    fake_pyt.__spec__ = importlib.machinery.ModuleSpec('transformer_engine.pytorch', loader=None)
+    seen = []
+
+    def fake_fp8_autocast(enabled=True):
+        seen.append(enabled)
+        return nullcontext()
+
+    fake_pyt.fp8_autocast = fake_fp8_autocast
+    fake_te.pytorch = fake_pyt
+    monkeypatch.setitem(sys.modules, 'transformer_engine', fake_te)
+    monkeypatch.setitem(sys.modules, 'transformer_engine.pytorch', fake_pyt)
+
+    module = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        module.weight.fill_(1)
+    bf16_only_forward(module)
+    bf16_only_forward(module)
+    x = torch.ones(1, 2)
+    assert module(x).tolist() == [[2.0, 2.0]]
+    assert seen == [False]
+
+    copied = copy.deepcopy(module)
+    with torch.no_grad():
+        copied.weight.fill_(2)
+    assert copied(x).tolist() == [[4.0, 4.0]]
+    restored = pickle.loads(pickle.dumps(module))
+    assert restored(x).tolist() == [[2.0, 2.0]]
+
+
+def test_enable_bf16_dense_under_fp4_restores_te_inits(monkeypatch):
+    import importlib.machinery
+    import sys
+    import types
+    from contextlib import nullcontext
+
+    from mcore_bridge.model import v41_fake_quant as fq
+
+    def _module(name, is_package=False):
+        module = types.ModuleType(name)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None, is_package=is_package)
+        if is_package:
+            module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
+
+    class _FakeLinear:
+
+        def __init__(self):
+            self.weight = 1
+
+        def forward(self, x):
+            return x
+
+    class _FakeLayerNormLinear(_FakeLinear):
+        pass
+
+    te = _module('transformer_engine', is_package=True)
+    pyt = _module('transformer_engine.pytorch', is_package=True)
+    pyt_mod = _module('transformer_engine.pytorch.module', is_package=True)
+    ln_linear = _module('transformer_engine.pytorch.module.layernorm_linear')
+    linear = _module('transformer_engine.pytorch.module.linear')
+    pyt.fp8_model_init = lambda **kwargs: nullcontext()
+    pyt.fp8_autocast = lambda **kwargs: nullcontext()
+    ln_linear.LayerNormLinear = _FakeLayerNormLinear
+    linear.Linear = _FakeLinear
+    te.pytorch = pyt
+    pyt.module = pyt_mod
+    pyt_mod.layernorm_linear = ln_linear
+    pyt_mod.linear = linear
+
+    orig_linear_init = _FakeLinear.__init__
+    orig_ln_init = _FakeLayerNormLinear.__init__
+    with fq.enable_bf16_dense_under_fp4():
+        assert getattr(_FakeLinear.__init__, '_dsv41_bf16_dense', False)
+        assert getattr(_FakeLayerNormLinear.__init__, '_dsv41_bf16_dense', False)
+        wrapped = _FakeLinear()
+        assert getattr(wrapped, '_dsv41_bf16_only_forward', False)
+    assert _FakeLinear.__init__ is orig_linear_init
+    assert _FakeLayerNormLinear.__init__ is orig_ln_init
+    plain = _FakeLinear()
+    assert not getattr(plain, '_dsv41_bf16_only_forward', False)
 
 
 def test_install_v41_fake_qat_wraps_activations_without_fp4_param(monkeypatch):

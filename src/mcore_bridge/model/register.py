@@ -296,43 +296,41 @@ def _quantization_init_context(config: ModelConfig):
     fp8_param = getattr(config, 'fp8_param', False)
     if not (fp4_param or fp8_param):
         return nullcontext()
-    try:
-        if fp4_param:
-            from megatron.core.fp4_utils import get_fp4_recipe
-            from transformer_engine.pytorch import fp8_model_init
+    if fp4_param:
+        from megatron.core.fp4_utils import get_fp4_recipe
+        from transformer_engine.pytorch import fp8_model_init
 
-            preserve = torch.is_grad_enabled()
-            if os.environ.get('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0').lower() in ('1', 'true', 'yes'):
-                preserve = False
-            return fp8_model_init(
-                enabled=True,
-                recipe=get_fp4_recipe(config),
-                preserve_high_precision_init_val=preserve,
-            )
-        from megatron.core.fp8_utils import get_fp8_context
+        preserve = torch.is_grad_enabled()
+        if os.environ.get('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0').lower() in ('1', 'true', 'yes'):
+            preserve = False
+        return fp8_model_init(
+            enabled=True,
+            recipe=get_fp4_recipe(config),
+            preserve_high_precision_init_val=preserve,
+        )
+    from megatron.core.fp8_utils import get_fp8_context
 
-        return get_fp8_context(config, is_init=True)
-    except Exception:
-        logger.exception('Could not enter the fp8/fp4 parameter init context; parameters stay high precision.')
-        return nullcontext()
+    return get_fp8_context(config, is_init=True)
 
 
 def get_mcore_model(config: ModelConfig) -> List[nn.Module]:
     loader = config.model_meta.loader(config)
     model_type = ModelType.encoder_or_decoder
-    with loader.model_init_context(), _quantization_init_context(config):
-        if mpu.get_pipeline_model_parallel_world_size() > 1 and config.virtual_pipeline_model_parallel_size is not None:
-            models = []
-            for i in range(config.virtual_pipeline_model_parallel_size):
-                pre_process = mpu.is_pipeline_first_stage(ignore_virtual=False, vp_stage=i)
-                post_process = mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=i)
-                model = loader.build_model(pre_process, post_process, vp_stage=i)
-                models.append(model)
-        else:
-            pre_process = mpu.is_pipeline_first_stage()
-            post_process = mpu.is_pipeline_last_stage()
-            model = loader.build_model(pre_process=pre_process, post_process=post_process)
-            models = [model]
+    with loader.model_init_context():
+        with _quantization_init_context(config):
+            if (mpu.get_pipeline_model_parallel_world_size() > 1
+                    and config.virtual_pipeline_model_parallel_size is not None):
+                models = []
+                for i in range(config.virtual_pipeline_model_parallel_size):
+                    pre_process = mpu.is_pipeline_first_stage(ignore_virtual=False, vp_stage=i)
+                    post_process = mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=i)
+                    model = loader.build_model(pre_process, post_process, vp_stage=i)
+                    models.append(model)
+            else:
+                pre_process = mpu.is_pipeline_first_stage()
+                post_process = mpu.is_pipeline_last_stage()
+                model = loader.build_model(pre_process=pre_process, post_process=post_process)
+                models = [model]
     for model in models:
         loader.post_build_model(model)
         model.model_type = model_type
