@@ -670,10 +670,10 @@ if _HYBRID_MODEL_AVAILABLE:
     class DeepseekV41HyperConnectionHybridLayer(HyperConnectionHybridLayer):
         """Hyper-connection wrapper applying Engram on the n-stream residual before aggregation.
 
-        The base HybridStack wrapper aggregates first and its fast path skips
-        ``_maybe_apply_engram`` entirely, so Engram must be applied here on the incoming
-        n-stream ``hidden_states``. The inner layer keeps its ``engram`` module only for weight
-        load/export (no double add); only Engram-carrying wrappers are swapped to this subclass.
+        The base HybridStack wrapper aggregates first, so Engram must be applied here on the
+        incoming n-stream ``hidden_states``. The inner layer keeps its ``engram`` module only for
+        weight load/export and skips ``_maybe_apply_engram`` once rewrapped (no double add); only
+        Engram-carrying wrappers are swapped to this subclass.
         """
 
         def forward(self,
@@ -1037,6 +1037,7 @@ class DeepseekV41Loader(DeepseekV4Loader):
             if (isinstance(layer, HyperConnectionHybridLayer) and inner is not None
                     and getattr(inner, 'engram', None) is not None):
                 layer.__class__ = DeepseekV41HyperConnectionHybridLayer
+                inner._bridge_engram_handled_by_wrapper = True
 
     def build_model(self, pre_process=True, post_process=True, vp_stage: Optional[int] = None):
         """Build the multimodal wrapper around ``HybridModel``, skipping ``ModelLoader.build_model``'s

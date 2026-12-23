@@ -445,6 +445,13 @@ class DeepseekV41Engram(Engram):
 
 class _DeepseekV41EngramLayerMixin:
 
+    def _maybe_apply_engram(self, hidden_states, input_ids):
+        # The hyper-connection wrapper applies Engram on the n-stream hidden states; the inner
+        # layer then sees the aggregated stream, which is not the Engram residual layout.
+        if getattr(self, '_bridge_engram_handled_by_wrapper', False):
+            return hidden_states
+        return super()._maybe_apply_engram(hidden_states, input_ids)
+
     def _forward_attention(self, *args, **kwargs):
         engram = getattr(self, 'engram', None)
         if engram is None:
