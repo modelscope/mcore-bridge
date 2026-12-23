@@ -15,7 +15,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from typing import List, NamedTuple, Optional
 
-from ...utils import get_env_args, get_logger, use_ngram_embedding_cpu_offload
+from ...utils import get_current_device, get_env_args, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.constants import EXPORT_CHUNK_BYTES
 from ...utils.megatron_utils import get_num_samples, reconstruct_tensor_cp
 from .hyper_connection_gated import Qwen4ExpTextGroupedRMSNorm
@@ -257,7 +257,7 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
                         'weights. Populate it via bridge.load_offloaded_ple_tables(models, hf_model_dir).')
                 table = self.host_table
                 tp_start, tp_end = self.vocab_start, self.vocab_end
-                device = torch.cuda.current_device()
+                device = get_current_device()
             else:
                 table = self.ngram_embedding.weight
                 tp_start = tp_rank * self.ngram_embedding.num_embeddings_per_partition

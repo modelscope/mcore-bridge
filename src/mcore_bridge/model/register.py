@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-from contextlib import contextmanager
+import os
+import torch
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -241,6 +243,14 @@ class ModelLoader:
         self._set_linear_is_expert(model)
         return model
 
+    def model_init_context(self):
+        """Optional extra context/model setup entered around ``build_model``."""
+        return nullcontext()
+
+    def post_build_model(self, model) -> None:
+        """Model-specific fixups after ``build_model`` returns."""
+        return None
+
     # GPTModel picks its block class at construction time; swap it while the model is built.
     @contextmanager
     def _patch_transformer_block(self):
@@ -275,22 +285,54 @@ class ModelLoader:
                 module.is_expert = True
 
 
+def _quantization_init_context(config: ModelConfig):
+    """TE ``fp8/fp4 model_init`` context that turns parameters into fp8/fp4 at construction.
+
+    Megatron's own model provider enters this for ``*_param`` runs; mcore-bridge builds the
+    modules itself, so without it every parameter is created in the high-precision dtype and
+    low-precision primary weights never actually reduce memory.
+    """
+    fp4_param = getattr(config, 'fp4_param', False)
+    fp8_param = getattr(config, 'fp8_param', False)
+    if not (fp4_param or fp8_param):
+        return nullcontext()
+    if fp4_param:
+        from megatron.core.fp4_utils import get_fp4_recipe
+        from transformer_engine.pytorch import fp8_model_init
+
+        preserve = torch.is_grad_enabled()
+        if os.environ.get('MEGATRON_NO_HIGH_PRECISION_INIT_VAL', '0').lower() in ('1', 'true', 'yes'):
+            preserve = False
+        return fp8_model_init(
+            enabled=True,
+            recipe=get_fp4_recipe(config),
+            preserve_high_precision_init_val=preserve,
+        )
+    from megatron.core.fp8_utils import get_fp8_context
+
+    return get_fp8_context(config, is_init=True)
+
+
 def get_mcore_model(config: ModelConfig) -> List[nn.Module]:
     loader = config.model_meta.loader(config)
     model_type = ModelType.encoder_or_decoder
-    if mpu.get_pipeline_model_parallel_world_size() > 1 and config.virtual_pipeline_model_parallel_size is not None:
-        models = []
-        for i in range(config.virtual_pipeline_model_parallel_size):
-            pre_process = mpu.is_pipeline_first_stage(ignore_virtual=False, vp_stage=i)
-            post_process = mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=i)
-            model = loader.build_model(pre_process, post_process, vp_stage=i)
-            models.append(model)
-    else:
-        pre_process = mpu.is_pipeline_first_stage()
-        post_process = mpu.is_pipeline_last_stage()
-        model = loader.build_model(pre_process=pre_process, post_process=post_process)
-        models = [model]
+    with loader.model_init_context():
+        with _quantization_init_context(config):
+            if (mpu.get_pipeline_model_parallel_world_size() > 1
+                    and config.virtual_pipeline_model_parallel_size is not None):
+                models = []
+                for i in range(config.virtual_pipeline_model_parallel_size):
+                    pre_process = mpu.is_pipeline_first_stage(ignore_virtual=False, vp_stage=i)
+                    post_process = mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=i)
+                    model = loader.build_model(pre_process, post_process, vp_stage=i)
+                    models.append(model)
+            else:
+                pre_process = mpu.is_pipeline_first_stage()
+                post_process = mpu.is_pipeline_last_stage()
+                model = loader.build_model(pre_process=pre_process, post_process=post_process)
+                models = [model]
     for model in models:
+        loader.post_build_model(model)
         model.model_type = model_type
         model.prepare_inputs_for_generation = None
     return models

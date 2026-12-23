@@ -349,6 +349,7 @@ class ModelConfig(TransformerConfig):
     persist_layer_norm: bool = True
     deallocate_pipeline_outputs: bool = True
     cp_comm_type: str = 'p2p'
+    cp_partition_mode: Literal['zigzag', 'contiguous'] = 'zigzag'
 
     # other
     task_type: Literal['causal_lm', 'seq_cls', 'embedding', 'generative_reranker'] = 'causal_lm'
@@ -358,6 +359,16 @@ class ModelConfig(TransformerConfig):
     def __post_init__(self):
         from mcore_bridge.model import get_mcore_model_type, get_model_meta
         self._format_config()
+        if (self.hf_model_type in ('deepseek_v41', 'deepseek_v41_text')
+                or self.llm_model_type in ('deepseek_v41', 'deepseek_v41_text')):
+            # V4.1 has no MLA masked-softmax / down-proj fusion, and standalone TE SwiGLU cannot
+            # carry the required clamp; model constraints win over generic bridge defaults.
+            self.masked_softmax_fusion = False
+            if hasattr(self, 'mla_down_proj_fusion'):
+                self.mla_down_proj_fusion = False
+            if hasattr(self, 'apply_dsa_kernel_fusion'):
+                self.apply_dsa_kernel_fusion = False
+            self.use_te_activation_func = False
         if self.hf_model_type == 'glm5_next':
             from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
             require_glm5_hybrid()
@@ -462,6 +473,24 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
+        # Megatron-Core 0.20 renamed cp_partition_mode to attention_cp_layout; keep both spellings
+        # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
+        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+            default = self.__dataclass_fields__['cp_partition_mode'].default
+            alias_value, canonical_value = self.cp_partition_mode, self.attention_cp_layout
+            if alias_value != canonical_value:
+                if alias_value == default:
+                    self.cp_partition_mode = canonical_value
+                elif canonical_value == default:
+                    self.attention_cp_layout = alias_value
+                else:
+                    raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
+                                     f'{canonical_value} are the same knob under two names; '
+                                     'set only one of them.')
+        elif self.cp_partition_mode != 'zigzag':
+            raise ValueError(
+                f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
+                '(>= 0.20); older cores only support zigzag layout.')
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.

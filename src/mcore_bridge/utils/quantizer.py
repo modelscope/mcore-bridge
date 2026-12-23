@@ -93,3 +93,27 @@ def quantize_dsv41_export_value(key: str, tensor) -> Optional[dict]:
     else:
         return None
     return {key: weight, key[:-len('.weight')] + '.scale': scale}
+
+
+def clear_frozen_quant_init_stash(models, logger=None) -> int:
+    """Release the bf16 high-precision init copy TE keeps on frozen fp8/fp4 parameters.
+
+    Returns the number of bytes released. Safe on models without TE params or stashes.
+    """
+    released = 0
+    seen = set()
+    for model in models:
+        for param in model.parameters():
+            if id(param) in seen:
+                continue
+            seen.add(id(param))
+            if param.requires_grad:
+                continue
+            stash = getattr(param, '_high_precision_init_val', None)
+            if stash is None or not hasattr(param, 'clear_high_precision_init_val'):
+                continue
+            released += stash.numel() * stash.element_size()
+            param.clear_high_precision_init_val()
+    if released and logger is not None:
+        logger.info('Released %.1f GiB of frozen quant param init copies', released / 2**30)
+    return released

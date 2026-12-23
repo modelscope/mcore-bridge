@@ -489,11 +489,12 @@ class LoraParallelLinear(MegatronModule, LoraLayer):
                                                                     NpuGroupedLoraLinear)) else lora_A.weight.dtype
                 x = x.to(dtype)
 
-                # LoRA A/B are rank-sized and violate TE's FP8 GEMM divisibility rules;
-                # never run them under fp8 autocast.
+                # LoRA A/B run in BF16 outside TE quantization; a quantized GEMM rejects BF16 adapters.
+                quant_enabled = (
+                    getattr(self.config, 'fp8', None) or getattr(self.config, 'fp4', None)
+                    or getattr(self.config, 'fp8_param', False) or getattr(self.config, 'fp4_param', False))
                 fp8_context = (
-                    transformer_engine.pytorch.fp8_autocast(
-                        enabled=False) if getattr(self.config, 'fp8_param', False) else nullcontext())
+                    transformer_engine.pytorch.fp8_autocast(enabled=False) if quant_enabled else nullcontext())
                 with fp8_context:
                     lora_result = lora_A(dropout(x), *args, **kwargs) if isinstance(
                         lora_A, (TEGroupedLinear, NpuGroupedLoraLinear)) else lora_A(dropout(x))

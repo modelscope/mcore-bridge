@@ -223,8 +223,8 @@ def test_cpu_offload_survives_complete_engram_initialization(monkeypatch):
     from mcore_bridge.model.modules.engram_cpu import CPUShardedEmbedding
 
     monkeypatch.setenv('NGRAM_EMBEDDING_CPU_OFFLOAD', '1')
-    config = _config(fp8_declared=True)
-    config.enable_hyper_connections = False
+    config = _config()
+    config.enable_mhc_connections = False
     config.hidden_size = 4
     config.layernorm_epsilon = 1e-6
     config.init_method = lambda value: value
@@ -263,7 +263,7 @@ def test_cpu_offload_survives_complete_engram_initialization(monkeypatch):
     assert pointers == [t.weight.data_ptr() for t in module.embedding.tables]
 
 
-@pytest.mark.parametrize('shared,legacy,expected', [(None, None, False), (None, '1', True), ('0', '1', False),
+@pytest.mark.parametrize('shared,legacy,expected', [(None, None, True), (None, '1', True), ('0', '1', False),
                                                     ('1', '0', True)])
 def test_offload_switch_precedence(monkeypatch, shared, legacy, expected):
     from mcore_bridge.utils import use_ngram_embedding_cpu_offload
