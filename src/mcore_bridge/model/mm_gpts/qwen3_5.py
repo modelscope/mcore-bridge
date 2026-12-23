@@ -112,7 +112,28 @@ class Qwen3_5Vit(HuggingFaceVit):
         return self._hf_get_inputs_embeds(inputs_embeds, kwargs, self.visual, self.hf_config)
 
 
-class Qwen3_5Bridge(Qwen3NextBridge):
+class Qwen3_5RootPrefixMixin:
+    """Some published Qwen3.5-VL checkpoints (e.g. iic/UEmbed-2B) keep `language_model.*` / `visual.*`
+    at the root instead of under `model.`. Load and export must stay symmetric: the save restores
+    source keys that Megatron did not export, so exporting the `model.` layout would re-add every
+    source tensor (untrained) next to the trained ones."""
+
+    _source_root_layout = False
+
+    def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
+        res = super()._convert_hf_state_dict(hf_state_dict, to_mcore)
+        roots = ('language_model.', 'visual.')
+        if to_mcore:
+            if not any(k.startswith('model.') for k in res) and any(k.startswith(roots) for k in res):
+                self._source_root_layout = True
+                res = {f'model.{k}' if k.startswith(roots) else k: v for k, v in res.items()}
+        elif self._source_root_layout:
+            prefixes = tuple(f'model.{root}' for root in roots)
+            res = {k[len('model.'):] if k.startswith(prefixes) else k: v for k, v in res.items()}
+        return res
+
+
+class Qwen3_5Bridge(Qwen3_5RootPrefixMixin, Qwen3NextBridge):
     hf_layers_prefix = 'model.language_model.layers'
     hf_embed_key = 'model.language_model.embed_tokens.weight'
     hf_final_layernorm_key = 'model.language_model.norm.weight'
