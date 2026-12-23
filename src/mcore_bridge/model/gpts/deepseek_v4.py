@@ -7,8 +7,11 @@ from functools import partial
 from megatron.core import tensor_parallel
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from transformers.utils import is_torch_npu_available
 
 from mcore_bridge.bridge import GPTBridge
+from mcore_bridge.model.v41_fake_quant import (store_mxfp4_in_nvfp4_param, v41_fake_qat_enabled, v41_grouped_wo_a_fp32,
+                                               v41_mxfp8_activation_qdq, v41_mxfp8_kv_qdq)
 from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
 
 from ..constant import ModelType
@@ -62,7 +65,7 @@ def _patch_YarnRotaryEmbedding(config):
             delattr(config, attr)
 
 
-def _apply_mla_rope(t, freqs, *, config, cu_seqlens, cp_group, inverse=False):
+def _apply_mla_rope(t, freqs, *, config, cu_seqlens, cp_group, inverse=False, fp32_output=False):
     """Apply DSv4's MLA RoPE to a tensor whose frequencies are already expanded per token.
 
     `freqs` must be row-aligned with `t` (row i = token i) under every layout, so the multiply is
@@ -83,6 +86,8 @@ def _apply_mla_rope(t, freqs, *, config, cu_seqlens, cp_group, inverse=False):
     # so broadcasting cannot introduce another token axis.
     while freqs.ndim > t.ndim and freqs.shape[-2] == 1:
         freqs = freqs.squeeze(-2)
+    if fp32_output:
+        t = t.float()
     return apply_rotary_pos_emb(
         t,
         freqs,
@@ -229,17 +234,22 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             pos_dim = self.config.qk_pos_emb_head_dim
             q_no_pe, q_pos_emb = torch.split(q, [q.shape[-1] - pos_dim, pos_dim], dim=-1)
 
-            # RoPE and query (shared for wkv and latent)
-            # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
+            # RoPE and query (shared for wkv and latent). vLLM rotates in FP32 with an
+            # FP32 cos/sin cache and materializes BF16 afterwards.
+            rope_fp32 = v41_fake_qat_enabled(self.config)
             q_pos_emb = _apply_mla_rope(
                 q_pos_emb,
                 rotary_pos_emb,
                 config=self.config,
                 cu_seqlens=cu_seqlens_q,
                 cp_group=self.pg_collection.cp,
+                fp32_output=rope_fp32,
             )
             # query: [num_tokens, n, (qk_head_dim + v_head_dim)]
-            query = torch.cat([q_no_pe, q_pos_emb], dim=-1)
+            if rope_fp32:
+                query = torch.cat([q_no_pe.float(), q_pos_emb], dim=-1).to(torch.bfloat16)
+            else:
+                query = torch.cat([q_no_pe, q_pos_emb], dim=-1)
 
             kv_no_pe, k_pos_emb = torch.split(kv, [kv.size(-1) - pos_dim, pos_dim], dim=-1)
 
@@ -250,10 +260,14 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
                 config=self.config,
                 cu_seqlens=cu_seqlens_kv,
                 cp_group=self.pg_collection.cp,
+                fp32_output=rope_fp32,
             )
 
             # Single head: key = value = [num_tokens, 1, v_head_dim]
-            kv = torch.cat([kv_no_pe, k_pos_emb], dim=-1).unsqueeze(-2)
+            if rope_fp32:
+                kv = torch.cat([kv_no_pe.float(), k_pos_emb], dim=-1).unsqueeze(-2)
+            else:
+                kv = torch.cat([kv_no_pe, k_pos_emb], dim=-1).unsqueeze(-2)
             if boundary_kv_compressed is not None:
                 boundary_kv = kv[:boundary_rows]
                 kv = kv[boundary_rows:]
@@ -261,10 +275,16 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             value = kv
 
             query = query.contiguous()
-            key = key.contiguous()
-            value = value.contiguous()
+            # Sliding-window KV shares the post-RoPE latent, stored in the MXFP8 cache record;
+            # vLLM's fused KV insert rounds it through BF16 before picking block scales.
+            if rope_fp32:
+                key = key.to(torch.bfloat16)
+                if boundary_kv is not None:
+                    boundary_kv = boundary_kv.to(torch.bfloat16)
+            key = v41_mxfp8_kv_qdq(key.contiguous(), self.config)
+            value = key
             if boundary_kv is not None:
-                boundary_kv = boundary_kv.contiguous()
+                boundary_kv = v41_mxfp8_kv_qdq(boundary_kv.contiguous(), self.config)
             if boundary_kv is None:
                 return query, key, value
             return query, key, value, boundary_kv
@@ -424,6 +444,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             cu_seqlens_kv = None
 
         content_part, rot_part = torch.split(core_attn_out, [core_attn_out.size(-1) - pos_dim, pos_dim], dim=-1)
+        rope_fp32 = v41_fake_qat_enabled(self.config)
         if packed_seq:
             rot_part_in = rot_part.squeeze(1)
         else:
@@ -435,12 +456,16 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             cu_seqlens=cu_seqlens_kv,
             cp_group=self.pg_collection.cp,
             inverse=True,
+            fp32_output=rope_fp32,
         )
         if packed_seq:
             rot_part = rot_part_out.unsqueeze(1)
         else:
             rot_part = rot_part_out
-        core_attn_out = torch.cat([content_part, rot_part], dim=-1)
+        if rope_fp32:
+            core_attn_out = torch.cat([content_part.float(), rot_part], dim=-1)
+        else:
+            core_attn_out = torch.cat([content_part, rot_part], dim=-1)
         core_attn_out = core_attn_out.view(seq_len, core_attn_out.size(1), -1)
 
         # Grouped output
@@ -448,6 +473,11 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             s, b = core_attn_out.size(0), core_attn_out.size(1)
             # [s, b, G*D] -> [G, s*b, D] -> [G*s*b, D]
             core_attn_out = core_attn_out.view(s, b, self.o_local_groups, -1)
+            # vLLM's mega-attention kernel casts the (inverse-RoPE) output to MXFP8
+            # before wo_a consumes it.
+            core_attn_out = v41_mxfp8_activation_qdq(core_attn_out, self.config)
+            if rope_fp32:
+                core_attn_out = core_attn_out.to(torch.bfloat16)
             core_attn_out = core_attn_out.permute(2, 0, 1, 3).contiguous()
             core_attn_out = core_attn_out.reshape(-1, core_attn_out.size(-1))
             m_splits = [s * b] * self.o_local_groups
@@ -458,8 +488,23 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
             core_attn_out = core_attn_out.reshape(s, b, -1)
         else:
             core_attn_out = core_attn_out.view(core_attn_out.size(0), core_attn_out.size(1), self.o_local_groups, -1)
+            core_attn_out = v41_mxfp8_activation_qdq(core_attn_out, self.config)
+            if rope_fp32:
+                core_attn_out = core_attn_out.to(torch.bfloat16)
             wo_a_weight = self.linear_o_group_proj.view(self.o_local_groups, self.config.o_lora_rank, -1)
-            core_attn_out = torch.einsum('...gd,grd->...gr', core_attn_out, wo_a_weight)
+            if rope_fp32:
+                core_attn_out = v41_grouped_wo_a_fp32(core_attn_out, wo_a_weight)
+                if getattr(self.linear_proj, 'lora_A', None) is not None:
+                    # With LoRA on wo_b, vLLM's mega-attn einsum emits BF16 z (the
+                    # adapter branch needs unquantized input); the base layer quantizes
+                    # that BF16 z to MXFP8 itself. Keep the same split here.
+                    core_attn_out = core_attn_out.to(torch.bfloat16)
+                else:
+                    # Without LoRA, vLLM's fp8 einsum quantizes wo_a's FP32 accumulator
+                    # straight to wo_b's MXFP8 input, without a BF16 round-trip.
+                    core_attn_out = v41_mxfp8_activation_qdq(core_attn_out, self.config).to(torch.bfloat16)
+            else:
+                core_attn_out = torch.einsum('...gd,grd->...gr', core_attn_out, wo_a_weight)
             core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
 
         # Output. [sq, b, h]
@@ -575,6 +620,9 @@ class DeepseekV4Bridge(GPTBridge):
         GroupedLinear stores per-gemm weight{i} each of shape [R, D].
         """
         o_groups = self.config.o_groups
+        if (not to_mcore and self._include_module_names is not None
+                and 'linear_o_group_proj' not in self._include_module_names):
+            return
         if to_mcore:
             hf_weight = hf_state_dict['wo_a.weight'].load()
             hf_scale_inv = None
@@ -718,10 +766,29 @@ class DeepseekV4Bridge(GPTBridge):
         is_fp4 = tensor.dtype == torch.int8 and tensor.shape[-1] * 2 == param.shape[-1]
         if not is_fp4:
             return super()._set_param(param, tensor, scale_inv)
+        if tensor.device.type == 'cpu' and param.device.type not in ('cpu', 'meta') and not is_torch_npu_available():
+            # The dequantizer expands the packed rows to fp32; on the CPU that dominated checkpoint
+            # load time (~50 s per hybrid layer). Each call is one expert matrix, so staging it on
+            # the device costs a few tens of MiB and is two orders of magnitude faster.
+            device = param.device
+            tensor = tensor.to(device)
+            scale_inv = scale_inv.to(device)
+        if self._is_nvfp4_param(param) and v41_fake_qat_enabled(self.config):
+            store_mxfp4_in_nvfp4_param(param, tensor, scale_inv)
+            return
         tensor = fp4_to_fp8(tensor)
         tensor = tensor.reshape(*param.shape)
         scale_inv = scale_inv.reshape(-1, scale_inv.shape[-1])
         tensor = Fp8Dequantizer(block_size='auto').convert(tensor, scale_inv)
+        if self._is_nvfp4_param(param):
+            # NVFP4 primary weight: TE quantizes on copy from high precision. The stash is only
+            # consumed by the optimizer for trainable params; frozen ones get theirs cleared after
+            # load, otherwise fp4 would carry a bf16 copy and cost more than bf16 alone.
+            tensor = tensor.to(torch.bfloat16)
+            param.data.copy_(tensor)
+            if getattr(param, '_high_precision_init_val', None) is not None:
+                param._high_precision_init_val.copy_(tensor)
+            return
         if self._is_fp8_param(param):
             param._high_precision_init_val.copy_(tensor)
         param.data.copy_(tensor)

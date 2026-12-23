@@ -653,6 +653,51 @@ def _bare_engram(context_parallel_size=1, sequence_parallel=False):
     return module
 
 
+def test_fake_qat_engram_gate_uses_norm_modules(monkeypatch):
+    module = _bare_engram()
+    module.num_streams = 2
+    module.hidden_size = 4
+
+    class _AffineNorm(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, 8))
+            self.bias = torch.nn.Parameter(torch.linspace(-0.2, 0.2, 8))
+            self.eps = 1e-6
+            self.zero_centered = False
+            self.dtypes = []
+
+        def forward(self, x):
+            self.dtypes.append(x.dtype)
+            return x * self.weight + self.bias
+
+    torch.manual_seed(7)
+    module.key_projection = torch.nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+    module.value_projection = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    module.query_norm = _AffineNorm()
+    module.key_norm = _AffineNorm()
+    monkeypatch.setattr(engram_adapter, 'fake_mxfp8_activation', lambda x: x)
+
+    seq, batch = 3, 2
+    hidden_states = torch.randn(seq, batch, module.num_streams * module.hidden_size, dtype=torch.bfloat16)
+    streams = hidden_states.view(seq, batch, module.num_streams, module.hidden_size)
+    memory = torch.randn(seq, batch, 4, dtype=torch.bfloat16)
+    live = torch.ones(seq, batch, dtype=torch.bool)
+
+    output = module._forward_v41_fake_qat(hidden_states, streams, memory, live, True)
+    assert module.query_norm.dtypes == [torch.float32]
+    assert module.key_norm.dtypes == [torch.float32]
+
+    key = module.key_norm(module.key_projection(memory).float()).view_as(streams)
+    query = module.query_norm(hidden_states.float()).view_as(streams)
+    value = module.value_projection(memory).float()
+    score = (key * query).sum(dim=-1) / module.hidden_size**0.5
+    gate = torch.sigmoid(score.abs().clamp_min(1e-6).sqrt() * score.sign())
+    expected = streams.float() + gate.unsqueeze(-1) * value.unsqueeze(2)
+    torch.testing.assert_close(output, expected.to(torch.bfloat16).reshape(hidden_states.shape))
+
+
 def test_engram_context_parallel_slices_reassemble_the_global_hashes(monkeypatch):
     from mcore_bridge.utils import megatron_utils
 

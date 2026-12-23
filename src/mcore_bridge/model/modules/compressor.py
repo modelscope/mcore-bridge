@@ -13,7 +13,7 @@ class Compressor(McoreCompressor):
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
-        if getattr(config, 'fp8_param', False):
+        if getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False):
             with transformer_engine.pytorch.fp8_model_init(enabled=False):
                 self.linear_wkv = build_module(
                     submodules.linear_wkv,
@@ -37,13 +37,18 @@ class Compressor(McoreCompressor):
                     skip_weight_param_allocation=False,
                     parallel_mode='duplicated',
                 )
+            if getattr(config, 'fp4_param', False):
+                from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+                self.linear_wkv = bf16_only_forward(self.linear_wkv)
+                self.linear_wgate = bf16_only_forward(self.linear_wgate)
 
 
 class CSAIndexer(McoreCSAIndexer):
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
-        if getattr(config, 'fp8_param', False):
+        if getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False):
             with transformer_engine.pytorch.fp8_model_init(enabled=False):
                 self.linear_weights_proj = build_module(
                     submodules.linear_weights_proj,
@@ -56,3 +61,7 @@ class CSAIndexer(McoreCSAIndexer):
                     skip_weight_param_allocation=False,
                     parallel_mode='duplicated',
                 )
+            if getattr(config, 'fp4_param', False):
+                from mcore_bridge.utils.torch_utils import bf16_only_forward
+
+                self.linear_weights_proj = bf16_only_forward(self.linear_weights_proj)
