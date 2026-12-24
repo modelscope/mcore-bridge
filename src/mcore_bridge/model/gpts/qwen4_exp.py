@@ -7,6 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from contextlib import contextmanager
 from copy import deepcopy
+from megatron.core import mpu
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -254,12 +255,17 @@ class Qwen4ExpLayer(TransformerLayer):
                                'boundaries, but it is missing.')
         cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, full_len)
         hidden_tok = None if preprojected_qk is not None else hidden_states.reshape(full_len, -1)
+        cp_size = self.config.context_parallel_size
+        partition = getattr(packed_seq_params, 'cp_partition_mode', getattr(self.config, 'cp_partition_mode', 'zigzag'))
+        local_queries = cp_size > 1 and partition == 'zigzag'
         return self.self_attention.indexer.select_token_indices_thd(
             hidden_tok,
             freqs,
             cu,
-            force_materialize=self.config.context_parallel_size > 1,
+            force_materialize=cp_size > 1,
             preprojected_qk=preprojected_qk,
+            cp_size=cp_size if local_queries else 1,
+            cp_rank=mpu.get_context_parallel_rank() if local_queries else 0,
         )
 
     def _qsa_select_mask(self, hidden_states, attn_kwargs):

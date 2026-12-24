@@ -47,14 +47,28 @@ def _stable_topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
     return order[..., :k]
 
 
+def _packed_query_ranges(start, end, cp_size, cp_rank):
+    """Query rows consumed by _cp_query_global_positions_thd in global pack coordinates."""
+    if cp_size == 1 or (end - start) % (2 * cp_size):
+        return ((start, end), )
+    half = (end - start) // (2 * cp_size)
+    front = start + cp_rank * half
+    back = end - (cp_rank + 1) * half
+    return ((front, front + half), (back, back + half))
+
+
 @torch.no_grad()
-def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
+def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, cp_size=1, cp_rank=0):
     """Score each packed document against its own complete blocks.
 
     Return pack-space block IDs with the same padded width as global scoring.
     Invalid entries are identified by ``keep``, including documents without a
     complete block. Stable sorting retains the earlier block on score ties.
+    Zigzag CP keeps the original GEMM tiles for numerical parity, skips tiles
+    with no local queries and sorts only the rows consumed by this rank.
     """
+    if not 0 <= cp_rank < cp_size:
+        raise ValueError(f'Invalid context parallel rank {cp_rank} for size {cp_size}')
     total, heads, dim = q.shape
     k = min(block_topk, block_keys.shape[0])
     top_blocks = torch.zeros(total, k, dtype=torch.long, device=q.device)
@@ -70,16 +84,24 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
             keys = block_keys[block_start:block_end].float()
             block_ids = torch.arange(blocks, device=q.device)
             chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (heads * blocks * 4))
+            ranges = _packed_query_ranges(doc_start, doc_end, cp_size, cp_rank)
             for start in range(doc_start, doc_end, chunk):
                 end = min(start + chunk, doc_end)
+                spans = [(max(start, left), min(end, right)) for left, right in ranges if left < end and right > start]
+                if not spans:
+                    continue
                 scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
                 scores = torch.relu(scores).sum(dim=1) / scale
-                visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
-                valid = block_ids[None, :] < visible[:, None]
-                scores.masked_fill_(~valid, float('-inf'))
-                selected = _stable_topk_indices(scores, local_k)
-                top_blocks[start:end, :local_k] = selected + block_start
-                keep[start:end, :local_k] = valid.gather(1, selected)
+                for left, right in spans:
+                    local = scores[left - start:right - start]
+                    visible = (torch.arange(left, right, device=q.device) - doc_start + 1) // compress_ratio
+                    valid = block_ids[None, :] < visible[:, None]
+                    local.masked_fill_(~valid, float('-inf'))
+                    selected = _stable_topk_indices(local, local_k)
+                    top_blocks[left:right, :local_k] = selected + block_start
+                    keep[left:right, :local_k] = valid.gather(1, selected)
+                    del local, selected, valid
+                del scores
         block_start = block_end
     return top_blocks, keep
 
@@ -342,7 +364,10 @@ class QSAIndexer(nn.Module):
                                  freqs: torch.Tensor,
                                  cu_seqlens: torch.Tensor,
                                  force_materialize: bool = False,
-                                 preprojected_qk=None) -> torch.Tensor:
+                                 preprojected_qk=None,
+                                 *,
+                                 cp_size: int = 1,
+                                 cp_rank: int = 0) -> torch.Tensor:
         """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
         prefix is per-document (from ``cu_seqlens``) and the batch dim is flattened into ``T``.
 
@@ -354,6 +379,8 @@ class QSAIndexer(nn.Module):
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
             preprojected_qk: optional ``(q [T, nh, d], raw_keys [T, d])`` from
                 :meth:`project_qk` / :meth:`split_qk`.
+            cp_size: Zigzag context parallel group size. Above one, only local query rows are valid.
+            cp_rank: Rank within the zigzag group. The output retains global row and key numbering.
 
         Returns:
             ``[T, K]`` int64 pack-space indices (``K = block_topk*R + R``), ``-1`` unused; every
@@ -420,7 +447,8 @@ class QSAIndexer(nn.Module):
 
         # ---- score only in-document blocks, chunked over queries ----
         q_nblocks = (pos_in_doc + 1) // R  # [T]
-        top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
+        top_blocks, keep = _score_packed_blocks(
+            q, block_keys, cu_seqlens, R, self.block_topk, cp_size=cp_size, cp_rank=cp_rank)
         k = top_blocks.shape[1]
 
         # ---- top-k blocks -> token indices ----
