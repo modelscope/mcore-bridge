@@ -18,7 +18,7 @@ class Llama4Vit(HuggingFaceVit):
     def prepare_model(self, hf_config: PretrainedConfig):
         from transformers.models.llama4.modeling_llama4 import (Llama4ForConditionalGeneration,
                                                                 Llama4MultiModalProjector, Llama4VisionModel)
-        self.vision_model = Llama4VisionModel._from_config(hf_config.vision_config)
+        self.vision_model = Llama4VisionModel._from_config(hf_config.vision_config, attn_implementation='sdpa')
         self.multi_modal_projector = Llama4MultiModalProjector(hf_config).to(self.vision_model.dtype)
         self.model_cls = Llama4ForConditionalGeneration
 

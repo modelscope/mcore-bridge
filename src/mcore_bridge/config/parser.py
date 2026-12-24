@@ -90,8 +90,6 @@ config_mapping = {
     'csa2_kv_source_layers': ['kv_source_layer_ids'],
     'csa2_index_source_layers': ['index_source_layer_ids'],
     'csa2_candidate_source_layer': ['candidate_source_layer_id'],
-    'csa2_candidate_topk_blocks': ['candidate_topk_blocks'],
-    'csa2_candidate_block_size': ['candidate_block_size'],
     'o_groups': ['o_groups'],
     'o_lora_rank': ['o_lora_rank'],
     'num_residual_streams': ['hc_mult'],
@@ -259,14 +257,14 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
     moe_n_hash_layers = res.pop('moe_n_hash_layers', None)
     rope_scaling = res.get('rope_scaling') or {}
     if llm_model_type in {'qwen3', 'qwen3_moe', 'qwen3_next'} or hf_model_type in {
-            'qwen3_omni_moe', 'qwen3_omni', 'qwen3_vl', 'qwen3_vl_moe', 'qwen3_5', 'qwen3_5_moe', 'llavaonevision1_5',
-            'minicpmv4_6'
+            'qwen3_omni_moe', 'qwen3_omni', 'qwen3_vl', 'qwen3_vl_moe', 'qwen3_5', 'qwen3_5_moe', 'qwen3_5_moe_text',
+            'llavaonevision1_5', 'minicpmv4_6'
     }:
         res['qk_layernorm'] = True
     if llm_model_type in {'qwen2_moe', 'qwen3_moe', 'qwen3_next'
-                          } or hf_model_type in {'qwen3_omni_moe', 'qwen3_vl_moe', 'qwen3_5_moe'}:
+                          } or hf_model_type in {'qwen3_omni_moe', 'qwen3_vl_moe', 'qwen3_5_moe', 'qwen3_5_moe_text'}:
         res.pop('ffn_hidden_size', None)
-        if llm_model_type in {'qwen2_moe', 'qwen3_next'} or hf_model_type == 'qwen3_5_moe':
+        if llm_model_type in {'qwen2_moe', 'qwen3_next'} or hf_model_type in {'qwen3_5_moe', 'qwen3_5_moe_text'}:
             res['moe_shared_expert_gate'] = True
     if llm_model_type in {
             'deepseek', 'deepseek_v2', 'deepseek_v3', 'kimi_k2', 'deepseek_v32', 'dots1', 'deepseek_v4',
@@ -379,6 +377,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = True
         res['activation_func'] = partial(F.gelu, approximate='tanh')
+        # megatron's bias_activation_fusion only covers gelu/swiglu/quick_geglu; the gated
+        # tanh-approx gelu here is none of those, so the fusion must stay off.
+        res['bias_activation_fusion'] = False
     elif hf_model_type == 'mimo_v2':
         # Hybrid full/SWA attention, asymmetric QK/V head dims, per-layer KV heads, SWA-only
         # learnable sinks, sigmoid noaux_tc router. Input: BF16 split-q/k/v checkpoint.
@@ -436,7 +437,12 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             res.pop('num_query_groups', None)
         if llm_model_type == 'glm_moe_dsa':
             res['experimental_attention_variant'] = 'dsa'
-    elif llm_model_type == 'qwen3_next' or hf_model_type in {'qwen3_5', 'qwen3_5_moe', 'minicpmv4_6'}:
+    elif llm_model_type == 'qwen3_next' or hf_model_type in {
+            'qwen3_5',
+            'qwen3_5_moe',
+            'qwen3_5_moe_text',
+            'minicpmv4_6'  # noqa: E501
+    }:
         use_mcore_gdn = get_env_args('USE_MCORE_GDN', bool, True)
         res['layernorm_zero_centered_gamma'] = True
         res['attention_output_gate'] = True
@@ -492,6 +498,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             moe_router_load_balancing_type='none',
             moe_shared_expert_intermediate_size=None,
             use_te_activation_func=True,
+            # The custom soft-capped expert activation is not a stock fused activation; twinkle
+            # setdefaults bias_activation_fusion True, which conflicts with use_te_activation_func.
+            bias_activation_fusion=False,
         )
     elif llm_model_type == 'minimax_m2':
         res['add_qkv_bias'] = False
@@ -529,6 +538,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['swiglu'] = False
         res['gated_linear_unit'] = False
         res['activation_func'] = squared_relu
+        # megatron's bias_activation_fusion only covers gelu/swiglu/quick_geglu; squared_relu is
+        # none of those, so the fusion must stay off (twinkle otherwise setdefaults it True).
+        res['bias_activation_fusion'] = False
         res['add_bias_linear'] = False
         res['add_qkv_bias'] = False
         res['qk_layernorm'] = False

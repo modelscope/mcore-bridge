@@ -51,6 +51,16 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
             rotary_base=config.rotary_base,
             vp_stage=vp_stage,
         )
+        # Mirror GPTModel._preprocess: a frozen embedding yields a decoder input with no grad_fn, so full
+        # recompute detaches every inner LoRA parameter; mark the input requiring grad to keep the segment.
+        self.decoder.register_forward_pre_hook(self._decoder_input_requires_grad, with_kwargs=True)
+
+    @staticmethod
+    def _decoder_input_requires_grad(module, args, kwargs):
+        hidden_states = kwargs.get('hidden_states', args[0] if args else None)
+        if (module.training and torch.is_grad_enabled() and isinstance(hidden_states, torch.Tensor)
+                and not hidden_states.requires_grad):
+            hidden_states.requires_grad_(True)
 
     @staticmethod
     def _resolve_hybrid_layer_pattern(config: ModelConfig) -> Optional[str]:

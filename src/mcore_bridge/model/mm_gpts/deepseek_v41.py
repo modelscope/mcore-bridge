@@ -69,6 +69,13 @@ else:
     if not _HYBRID_MODEL_AVAILABLE:
         HybridModel = hybrid_dsv4_stack_spec = HyperConnectionHybridLayer = None
 
+try:
+    from megatron.core.pipeline_parallel.pipeline_payload import PipelinePayload as _PipelinePayload
+except ImportError:
+    # Typed-pipeline payload is a newer Megatron construct; on releases without it (e.g. 0.20) the
+    # decoder receives raw tensors, so the PP payload branch in _dsv4_rotary_pos_emb is skipped.
+    _PipelinePayload = None
+
 
 def _duplicated_linear_kwargs(config):
     return dict(
@@ -825,9 +832,9 @@ if _HYBRID_MODEL_AVAILABLE:
             per document); under CP ``position_ids`` arrives already split, so the indexed
             frequencies are rank-local while keeping absolute positions.
             """
-            from megatron.core.pipeline_parallel.pipeline_payload import PipelinePayload
             incoming = getattr(self.decoder, 'input_tensor', None)
-            if inference_context is None and packed_seq_params is None and isinstance(incoming, PipelinePayload):
+            if (inference_context is None and packed_seq_params is None and _PipelinePayload is not None
+                    and isinstance(incoming, _PipelinePayload)):
                 hidden = next(t for t, spec in zip(incoming.tensors, incoming.tensor_specs)
                               if spec.name == 'hidden_states')
                 rotary_seq_len = hidden.shape[0] * self.config.context_parallel_size
@@ -982,6 +989,7 @@ class DeepseekV41Loader(DeepseekV4Loader):
     def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
         # Build the spec from the *hybrid* config so the CSA2 attention sees the doubled-space
         # csa arrays. ``build_model`` caches it on ``self._hybrid_config`` first.
+        # Dev Megatron exposes a config-driven builder returning a CSA2-shaped 'D' layer.
         spec = hybrid_dsv4_stack_spec(self._hybrid_config)
         # Apply the fp8-parity module swaps on the array-driven 'D'
         # attention layer (the only attention symbol V4.1 emits).
@@ -997,7 +1005,6 @@ class DeepseekV41Loader(DeepseekV4Loader):
         # TransformerLayer.__init__ on layer_number in engram_config.layer_ids.
         engram_config = self._get_engram_config()
         if engram_config is not None:
-            from megatron.core.transformer.spec_utils import ModuleSpec
             dsa = spec.submodules.dsa_layer
             # The inference-aware subclass adds the ``_forward_attention`` Engram hook.
             dsa.module = DeepseekV41TransformerLayer
@@ -1261,7 +1268,15 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return super()._set_param(param, tensor, scale_inv)
 
     def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
+        # Detect transformers naming once on load and rename to the V4-native roots the mapping expects; the
+        # flag drives the inverse rename on export, and native checkpoints stay untouched.
+        if to_mcore and ('model.embed_tokens.weight' in hf_state_dict or any('.self_attn.' in k
+                                                                             for k in hf_state_dict)):
+            self._hf_transformers_naming = True
+            hf_state_dict = self._rename_tf_to_native(hf_state_dict)
         res = super()._convert_hf_state_dict(hf_state_dict, to_mcore)
+        if not to_mcore and self._hf_transformers_naming:
+            res = self._rename_native_to_tf(res)
         if to_mcore or self._peft_format or not fp8_quant_declared(self.config):
             return res
         # Restore the official quantized layout the BF16 training parameters were loaded from; gated on the
@@ -1274,6 +1289,80 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
             else:
                 requantized.update(converted)
         return requantized
+
+    _hf_transformers_naming = False
+    _TF_ROOT_MAP = {
+        'model.embed_tokens.weight': 'embed.weight',
+        'lm_head.weight': 'head.weight',
+        'model.norm.weight': 'norm.weight',
+        'model.hc_head.hc_fn': 'hc_head_fn',
+        'model.hc_head.hc_base': 'hc_head_base',
+        'model.hc_head.hc_scale': 'hc_head_scale',
+    }
+    # Ordered and cumulative: compressor rules precede generic self_attn ones. Renamed hc keys end in
+    # '_scale' (never '.scale') so the V4 scale->weight_scale_inv rewrite cannot corrupt them.
+    _TF_LAYER_RULES = (
+        ('.self_attn.compressor.kv_proj.', '.attn.compressor.wkv.'),
+        ('.self_attn.compressor.gate_proj.', '.attn.compressor.wgate.'),
+        ('.self_attn.compressor.kv_norm.', '.attn.compressor.norm.'),
+        ('.self_attn.compressor.position_bias', '.attn.compressor.ape'),
+        ('.self_attn.q_a_proj.', '.attn.wq_a.'),
+        ('.self_attn.q_b_proj.', '.attn.wq_b.'),
+        ('.self_attn.kv_proj.', '.attn.wkv.'),
+        ('.self_attn.o_a_proj.', '.attn.wo_a.'),
+        ('.self_attn.o_b_proj.', '.attn.wo_b.'),
+        ('.self_attn.q_a_norm.', '.attn.q_norm.'),
+        ('.self_attn.kv_norm.', '.attn.kv_norm.'),
+        ('.self_attn.sinks', '.attn.attn_sink'),
+        ('.mlp.', '.ffn.'),
+        ('.gate.e_score_correction_bias', '.gate.bias'),
+        ('.input_layernorm.', '.attn_norm.'),
+        ('.post_attention_layernorm.', '.ffn_norm.'),
+        ('.attn_hc.base', '.hc_attn_base'),
+        ('.attn_hc.fn', '.hc_attn_fn'),
+        ('.attn_hc.scale', '.hc_attn_scale'),
+        ('.ffn_hc.base', '.hc_ffn_base'),
+        ('.ffn_hc.fn', '.hc_ffn_fn'),
+        ('.ffn_hc.scale', '.hc_ffn_scale'),
+    )
+
+    def _rename_tf_to_native(self, hf_state_dict):
+        res = {}
+        for k, v in hf_state_dict.items():
+            if k in self._TF_ROOT_MAP:
+                k = self._TF_ROOT_MAP[k]
+            elif k.startswith('model.layers.'):
+                k = k[len('model.'):]
+                for old, new in self._TF_LAYER_RULES:
+                    k = k.replace(old, new)
+            res[k] = v
+        return res
+
+    def _rename_native_to_tf(self, hf_state_dict):
+        root = {v: k for k, v in self._TF_ROOT_MAP.items()}
+        res = {}
+        for k, v in hf_state_dict.items():
+            if k in root:
+                k = root[k]
+            elif k.startswith('layers.'):
+                for old, new in self._TF_LAYER_RULES:
+                    if new == '.gate.bias':
+                        if k.endswith(new):  # never corrupt gate.bias_vl
+                            k = k[:-len(new)] + old
+                    else:
+                        k = k.replace(new, old)
+                for w, proj in (('w1', 'gate_proj'), ('w3', 'up_proj'), ('w2', 'down_proj')):
+                    k = k.replace(f'.shared_experts.{w}.', f'.shared_experts.{proj}.')
+                k = 'model.' + k
+            res[k] = v
+        return res
+
+    def _get_hf_experts_attr(self, is_mtp: bool = False):
+        # transformers-named tiny checkpoints store fused 3-D experts (gate_up_proj/down_proj); export
+        # them in that grouped layout. Load auto-detects from keys, so this only affects export.
+        if self._hf_transformers_naming and not is_mtp:
+            return True, True
+        return super()._get_hf_experts_attr(is_mtp)
 
     @staticmethod
     def _lm(mg_model):
@@ -1335,10 +1424,14 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return self._add_prefix(hf_state_dict, hf_prefix)
 
     def _set_final_layernorm(self, lm_model, hf_state_dict, to_mcore):
-        # HybridStack names the trailing norm final_norm; single-pass mHC has no learned
-        # hc_head_* output head, so nothing else is mapped here.
+        # HybridStack names the trailing norm final_norm and owns a learned hc_head_{base,fn,scale} head; map
+        # it only when the checkpoint carries it, so norm-only checkpoints keep their behavior.
         self._set_state_dict(lm_model, 'decoder.final_norm.weight', hf_state_dict, self.hf_final_layernorm_key,
                              to_mcore)
+        for key in ('hc_head_base', 'hc_head_fn', 'hc_head_scale'):
+            if to_mcore and f'model.{key}' not in hf_state_dict:
+                continue
+            self._set_state_dict(lm_model, f'decoder.{key}', hf_state_dict, f'model.{key}', to_mcore)
 
     def _set_one_hyper_connection(self, hyper_connection, hf_state_dict, hf_key, to_mcore):
         """Bridge a single ``HyperConnectionModule`` (one wrapper == one channel).
@@ -1489,6 +1582,10 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     def _set_router(self, mg_mlp, hf_state_dict, to_mcore, **kwargs):
         super()._set_router(mg_mlp, hf_state_dict, to_mcore, **kwargs)
         if self.config.moe_router_enable_vl_bias:
+            # transformers-naming HF gates expose only e_score_correction_bias; expert_bias_vl is an
+            # mcore-internal zero-init buffer, so skip the V4-native gate.bias_vl transfer on that path.
+            if self._hf_transformers_naming:
+                return
             self._set_state_dict(mg_mlp, 'router.expert_bias_vl', hf_state_dict, 'gate.bias_vl', to_mcore)
 
     @staticmethod
@@ -1713,6 +1810,14 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
             if has_wgate:
                 self._set_state_dict(mg_attn, 'core_attention.compressor.linear_wgate.weight', hf_state_dict,
                                      'compressor.wgate.weight', to_mcore)
+            # mcore 0.20 Compressor owns a learned positional bias `ape`, named compressor.position_bias in
+            # transformers checkpoints; gate on key presence so CSA2 checkpoints without ape stay unchanged.
+            has_ape = self._reduce_tensor_pp_group(
+                compressor is not None and getattr(compressor, 'ape', None) is not None, to_mcore)
+            if has_ape and ((to_mcore and 'compressor.ape' in hf_state_dict) or
+                            (not to_mcore and self._hf_transformers_naming)):
+                self._set_state_dict(mg_attn, 'core_attention.compressor.ape', hf_state_dict, 'compressor.ape',
+                                     to_mcore)
         if has_indexer:
             self._set_state_dict(mg_attn, 'core_attention.indexer.linear_wq_b.weight', hf_state_dict,
                                  'indexer.wq_b.weight', to_mcore)
