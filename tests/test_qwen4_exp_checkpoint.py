@@ -438,6 +438,33 @@ def test_ple_checkpoint_missing_required_asset_raises(tmp_path, ple_checkpoint, 
         validate_ple_checkpoint(str(tmp_path), config, LAYERS_PREFIX)
 
 
+def test_bridge_validates_ple_before_loading_full_weights(tmp_path, ple_checkpoint, monkeypatch):
+    from mcore_bridge.model.gpts.qwen3_next import Qwen3NextBridge
+    from mcore_bridge.model.mm_gpts.qwen4_exp import Qwen4ExpMMBridge
+
+    config, tensors = ple_checkpoint
+    bridge = Qwen4ExpMMBridge.__new__(Qwen4ExpMMBridge)
+    bridge.config = config
+    loads = []
+    monkeypatch.setattr(Qwen3NextBridge, 'load_weights', lambda *args: loads.append(args))
+    models = [torch.nn.Module()]
+    save_file(tensors, tmp_path / 'model.safetensors')
+    bridge.load_weights(models, str(tmp_path))
+    assert loads.pop() == (bridge, models, str(tmp_path), False, 'default', None)
+
+    del tensors[PLE_PREFIX + 'ngram_embedding.weight_scale']
+    save_file(tensors, tmp_path / 'model.safetensors')
+    with pytest.raises(ValueError, match='Missing required PLE checkpoint tensor.*weight_scale'):
+        bridge.load_weights(models, str(tmp_path))
+    assert not loads
+
+    # Adapter files have no base PLE table. A converter may remap the incoming HF keys.
+    bridge.load_weights(models, str(tmp_path), peft_format=True, adapter_name='test')
+    assert loads.pop()[3:] == (True, 'test', None)
+    bridge.load_weights(models, str(tmp_path), converter=tuple)
+    assert loads.pop()[3:] == (False, 'default', tuple)
+
+
 def test_ple_checkpoint_index_ghost_tensor_raises(tmp_path, ple_checkpoint):
     config, tensors = ple_checkpoint
     weight_map = dict.fromkeys(tensors, 'model.safetensors')
