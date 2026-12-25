@@ -9,7 +9,7 @@ from typing import Optional
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.tools import apply_megatron_patch as megatron_patch_tools
 from mcore_bridge.tuners import LoraParallelLinear
-from mcore_bridge.utils import get_logger
+from mcore_bridge.utils import cp_partition_mode_of, get_logger
 
 from ..constant import ModelType
 from ..mm_gpt_model import MultimodalGPTModel
@@ -298,7 +298,7 @@ class Glm5NextHybridModel(HybridModel):
         assert 0 < lengths.numel() <= cu.numel() - 1
         cp_size = self.pg_collection.cp.size()
         # Under CP, cu_seqlens/seq_lens arrive FULL: build the mask over the full sequence,
-        # then zigzag-shard it to stay token-aligned with the local position_ids.
+        # then shard it like input_ids to stay token-aligned with the local position_ids.
         total = int(cu[-1])
         if cp_size == 1:
             assert total == position_ids.shape[-1]
@@ -310,7 +310,7 @@ class Glm5NextHybridModel(HybridModel):
         mask = (positions - cu[segment] >= lengths[segment])[None]
         if cp_size > 1:
             from mcore_bridge.utils import split_cp_inputs
-            mask = split_cp_inputs(mask, cu, 1)
+            mask = split_cp_inputs(mask, cu, 1, cp_partition_mode=cp_partition_mode_of(self.config))
         if self.config.sequence_parallel:
             assert mask.shape[1] % self.pg_collection.tp.size() == 0, f'padding_mask.shape: {mask.shape}'
             mask = mask.chunk(self.pg_collection.tp.size(), dim=1)[self.pg_collection.tp.rank()]

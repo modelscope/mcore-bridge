@@ -2,12 +2,11 @@
 import inspect
 import torch
 from megatron.core import mpu, tensor_parallel
-from megatron.core.ssm.mamba_context_parallel import _undo_attention_load_balancing
 from megatron.core.transformer.multi_token_prediction import roll_tensor as mcore_roll_tensor
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 from transformers import set_seed
-from typing import Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .logger import get_logger
 
@@ -18,41 +17,164 @@ _ROLL_TAKES_LIST = 'tensors' in inspect.signature(mcore_roll_tensor).parameters
 logger = get_logger()
 
 
+def cp_segments(cu_seqlens: Optional[torch.Tensor], total: int) -> List[Tuple[int, int]]:
+    """``[start, end)`` of every packed sequence; one whole-range segment when ``cu_seqlens`` is
+    ``None`` (THD callers hand over ``cu_seqlens_q_padded`` when it is set, as mcore does)."""
+    if cu_seqlens is None:
+        return [(0, total)]
+    bounds = [int(bound) for bound in cu_seqlens.tolist()]
+    return [(start, end) for start, end in zip(bounds, bounds[1:]) if end > start]
+
+
+class ContextParallelPartition:
+    """Which rows of the full sequence each context-parallel rank holds.
+
+    One subclass per layout, picked by name. Everything built on a layout (the input split, the
+    gather, the PLE window geometry) is written against :meth:`spans` alone, so a new layout only
+    has to describe where its rows are; nothing downstream branches on the layout.
+    """
+
+    _registry: Dict[str, 'ContextParallelPartition'] = {}
+    name: str = None
+
+    def __init_subclass__(cls):
+        ContextParallelPartition._registry[cls.name] = cls()
+
+    @classmethod
+    def of(cls, cp_partition_mode: str) -> 'ContextParallelPartition':
+        try:
+            return cls._registry[cp_partition_mode]
+        except KeyError:
+            raise ValueError(f'Unknown cp_partition_mode={cp_partition_mode!r}; expected one of '
+                             f'{sorted(cls._registry)}.') from None
+
+    def pieces(self, segments: Sequence[Tuple[int, int]], total: int, cp_size: int,
+               cp_rank: int) -> List[Tuple[int, int]]:
+        """``(global_start, length)`` of one rank's rows, in that rank's local order."""
+        raise NotImplementedError
+
+    def spans(self, segments: Sequence[Tuple[int, int]], total: int, cp_size: int,
+              cp_rank: int) -> List[Tuple[int, int, int]]:
+        """``(global_start, length, cp_local_start)`` of one rank's rows, in local order."""
+        spans, cursor = [], 0
+        for start, length in self.pieces(segments, total, cp_size, cp_rank):
+            spans.append((start, length, cursor))
+            cursor += length
+        return spans
+
+    def span_count(self, segments: Sequence[Tuple[int, int]], total: int, cp_size: int) -> int:
+        """Spans of the rank holding the most: a collective carries that many on every rank."""
+        return max(len(self.spans(segments, total, cp_size, cp_rank)) for cp_rank in range(cp_size))
+
+    def split(self, tensor: torch.Tensor, dim: int, segments: Sequence[Tuple[int, int]], total: int, cp_size: int,
+              cp_rank: int) -> torch.Tensor:
+        """One rank's rows of ``tensor`` along ``dim``, in local order."""
+        spans = self.spans(segments, total, cp_size, cp_rank)
+        return torch.cat([tensor.narrow(dim, start, length) for start, length, _ in spans], dim=dim)
+
+    def assemble(self, shards: torch.Tensor, dim: int, segments: Sequence[Tuple[int, int]], total: int,
+                 cp_size: int) -> torch.Tensor:
+        """Restore global order from the shards of all ranks concatenated along ``dim``.
+
+        Written by copy, so every shard keeps its autograd graph.
+        """
+        shape = [total if axis == dim else size for axis, size in enumerate(shards.shape)]
+        output = shards.new_empty(shape)
+        shard_len = total // cp_size
+        for cp_rank in range(cp_size):
+            for start, length, local_start in self.spans(segments, total, cp_size, cp_rank):
+                output.narrow(dim, start, length).copy_(shards.narrow(dim, cp_rank * shard_len + local_start, length))
+        return output
+
+    def locate(self, token: int, segments: Sequence[Tuple[int, int]], total: int, cp_size: int) -> Tuple[int, int, int]:
+        """``(cp_rank, span index, offset in span)`` of the rank holding global row ``token``."""
+        for cp_rank in range(cp_size):
+            for index, (start, length, _) in enumerate(self.spans(segments, total, cp_size, cp_rank)):
+                if start <= token < start + length:
+                    return cp_rank, index, token - start
+        raise ValueError(f'cp_partition_mode={self.name!r}: token {token} lies outside the {total} '
+                         'rows of the CP layout.')
+
+    def short_run_hint(self, cp_size: int, context_rows: int) -> str:
+        """How long a packed sequence must be for every row block to cover one context window."""
+        raise NotImplementedError
+
+
+class ZigzagPartition(ContextParallelPartition):
+    """Every sequence is cut into ``2*cp`` chunks and rank ``r`` keeps chunks ``r`` and
+    ``2*cp-1-r``: each rank gets the same share of a causal attention's triangular workload."""
+
+    name = 'zigzag'
+
+    def pieces(self, segments, total, cp_size, cp_rank):
+        if cp_size == 1:
+            # Rank 0 keeps both (adjacent) chunks, i.e. the whole sequence.
+            return [(start, end - start) for start, end in segments]
+        pieces = []
+        for start, end in segments:
+            length = end - start
+            if length % (2 * cp_size):
+                raise ValueError(f'zigzag CP slicing requires every sequence length ({length}) to be divisible '
+                                 f'by 2*cp_size={2 * cp_size}.')
+            chunk = length // (2 * cp_size)
+            pieces += [(start + cp_rank * chunk, chunk), (start + (2 * cp_size - 1 - cp_rank) * chunk, chunk)]
+        return pieces
+
+    def short_run_hint(self, cp_size, context_rows):
+        return f'a packed sequence needs about {2 * cp_size * context_rows} tokens for cp={cp_size}'
+
+
+class ContiguousPartition(ContextParallelPartition):
+    """The whole sequence is cut into ``cp`` equal blocks and rank ``r`` keeps block ``r``, cut at
+    sequence boundaries: what a kernel exchanging state between neighbouring ranks assumes."""
+
+    name = 'contiguous'
+
+    def pieces(self, segments, total, cp_size, cp_rank):
+        if total % cp_size:
+            raise ValueError(f'contiguous CP slicing requires the sequence length {total} to be divisible by '
+                             f'cp_size={cp_size}.')
+        block = total // cp_size
+        start, end = cp_rank * block, (cp_rank + 1) * block
+        pieces = []
+        for seg_start, seg_end in segments:
+            lo, hi = max(start, seg_start), min(end, seg_end)
+            if hi > lo:
+                pieces.append((lo, hi - lo))
+        return pieces
+
+    def short_run_hint(self, cp_size, context_rows):
+        return f'a sequence crossing a CP rank boundary needs about {context_rows} tokens on each side'
+
+
+def cp_partition_mode_of(config) -> str:
+    """Layout the batch was split in: the model config's ``cp_partition_mode``.
+
+    The layout is a property of the model, so every consumer (input split, gather, module that
+    re-splits) reads it off the config; it never rides on the batch.
+    """
+    return getattr(config, 'cp_partition_mode', 'zigzag')
+
+
 def split_cp_inputs(inputs: torch.Tensor,
                     cu_seqlens: Optional[torch.Tensor],
                     dim: int,
-                    cp_partition_mode: str = 'zigzag'):
+                    cp_partition_mode: str = 'zigzag',
+                    cp_size: Optional[int] = None,
+                    cp_rank: Optional[int] = None):
+    """This CP rank's rows of ``inputs`` along ``dim`` (see :class:`ContextParallelPartition`).
+
+    ``cp_size``/``cp_rank`` default to mcore's global CP state; a caller whose own DeviceMesh differs
+    from it must pass its own, or the split would follow another component's placement.
+    """
     if dim < 0:
         dim = (dim + inputs.ndim) % inputs.ndim
-    cp_size = mpu.get_context_parallel_world_size()
-    cp_rank = mpu.get_context_parallel_rank()
-    if cp_partition_mode == 'contiguous':
-        # Rank r owns contiguous block [r*local_rows, (r+1)*local_rows); must match the
-        # DSv4 THD CP forward, which assumes a single contiguous slice per rank.
-        total_rows = inputs.shape[dim]
-        assert total_rows % cp_size == 0, (
-            f'Contiguous CP slicing requires dim size={total_rows} to be divisible by cp_size={cp_size}.')
-        local_rows = total_rows // cp_size
-        slices = [slice(None)] * inputs.ndim
-        slices[dim] = slice(cp_rank * local_rows, (cp_rank + 1) * local_rows)
-        return inputs[tuple(slices)].contiguous()
-    new_inputs = []
-    for i in range(1 if cu_seqlens is None else (cu_seqlens.shape[0] - 1)):
-        if cu_seqlens is None:
-            val = inputs
-        else:
-            slices = [slice(None)] * inputs.ndim
-            slices[dim] = slice(cu_seqlens[i], cu_seqlens[i + 1])
-            val = inputs[tuple(slices)]
-        view_shape = (*inputs.shape[:dim], 2 * cp_size, val.shape[dim] // (2 * cp_size), *inputs.shape[dim + 1:])
-        val = val.view(view_shape)
-        # Keep the index on the same device as the activation. `.cuda()` sends an NPU
-        # (or CPU) tensor's index to CUDA and index_select then fails before the CP slice.
-        index = torch.tensor([cp_rank, (2 * cp_size - cp_rank - 1)], dtype=torch.long, device=val.device)
-        val = val.index_select(dim, index)
-        view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
-        new_inputs.append(val.view(view_shape))
-    return torch.cat(new_inputs, dim=dim)
+    if cp_size is None:
+        cp_size = mpu.get_context_parallel_world_size()
+    if cp_rank is None:
+        cp_rank = mpu.get_context_parallel_rank()
+    return ContextParallelPartition.of(cp_partition_mode).split(inputs, dim, cp_segments(cu_seqlens, inputs.shape[dim]),
+                                                                inputs.shape[dim], cp_size, cp_rank)
 
 
 def get_num_samples(packed_seq_params) -> int:
@@ -82,8 +204,8 @@ def reconstruct_tensor_cp(tensor, packed_seq_params, dim: int, cp_partition_mode
         packed_seq_params: ``PackedSeqParams`` for THD inputs, or ``None`` for
             regular ``[B, S, ...]`` inputs.
         dim: Sequence dimension index of ``tensor`` (default: 1).
-        cp_partition_mode: CP partition layout, either ``zigzag`` or ``contiguous``.
-            It must match the mode used by ``split_cp_inputs``.
+        cp_partition_mode: CP partition layout (see ``ContextParallelPartition``), from
+            :func:`cp_partition_mode_of`; it must match the one ``split_cp_inputs`` used.
 
     Returns:
         torch.Tensor: Full-sequence tensor with the same shape as ``tensor``
@@ -107,18 +229,15 @@ def reconstruct_tensor_cp(tensor, packed_seq_params, dim: int, cp_partition_mode
     output_list[cp_rank] = tensor
     gathered = torch.cat(output_list, dim=dim)
 
-    if cp_partition_mode == 'contiguous':
-        # Rank r owns block r, so concatenating the shards in rank order already
-        # restores the original token order.
-        return gathered
-
-    # `_undo_attention_load_balancing` assumes sequence dim is 0; transpose if needed.
-    if dim != 0:
-        gathered = gathered.transpose(0, dim).contiguous()
-    out = _undo_attention_load_balancing(gathered, cp_size, packed_seq_params)
-    if dim != 0:
-        out = out.transpose(0, dim).contiguous()
-    return out
+    cu_seqlens = None
+    if packed_seq_params is not None:
+        # The split followed cu_seqlens_q; mcore reads the padded one when the kernel pads between sequences.
+        cu_seqlens = getattr(packed_seq_params, 'cu_seqlens_q_padded', None)
+        if cu_seqlens is None:
+            cu_seqlens = getattr(packed_seq_params, 'cu_seqlens_q', None)
+    total = gathered.shape[dim]
+    return ContextParallelPartition.of(cp_partition_mode).assemble(gathered, dim, cp_segments(cu_seqlens, total), total,
+                                                                   cp_size)
 
 
 # Upstream slices inside get_gpt_decoder_block_spec and exposes no helper; mirror that slice here.

@@ -4,8 +4,9 @@
 PLE is token-local up to a bounded left window, so each CP rank computes its own rows plus the
 tail the preceding rank publishes: the gradient of a token near a shard boundary is partly
 produced on another CP rank. The test drives the real ``Qwen4ExpTextPLELayer.forward`` on real
-NCCL ranks and compares the local input gradient against a cp=1 run of the same layer. A negative
-control zeroes the published tails (the ``reconstruct_tensor_cp`` semantics) and must fail.
+NCCL ranks and compares the local input gradient against a cp=1 run of the same layer, for both CP
+layouts. A negative control zeroes the published tails (the ``reconstruct_tensor_cp`` semantics) and
+must fail.
 """
 import itertools
 import os
@@ -25,7 +26,7 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requir
 requires_nccl = pytest.mark.skipif(not dist.is_nccl_available(), reason='requires NCCL')
 
 
-def _config(cp_size):
+def _config(cp_size, cp_partition_mode):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=8,
@@ -46,11 +47,13 @@ def _config(cp_size):
     config.padded_vocab_size = 64
     config.ngram_vocab_size_base = 31
     config.make_ngram_vocab_size_divisible_by = 4
+    # A non-packed (sbhd) batch carries no layout; the layer then reads the model config's.
+    config.cp_partition_mode = cp_partition_mode
     return config
 
 
-def _layer(cp_size, device):
-    layer = ple_module.Qwen4ExpTextPLELayer(_config(cp_size), ple_layer_index=0).to(device)
+def _layer(cp_size, device, cp_partition_mode):
+    layer = ple_module.Qwen4ExpTextPLELayer(_config(cp_size, cp_partition_mode), ple_layer_index=0).to(device)
     generator = torch.Generator(device='cpu').manual_seed(2026)
     with torch.no_grad():
         for name, param in layer.named_parameters():
@@ -92,10 +95,11 @@ def _inputs(layout, cp_size, device):
     return hidden, probe, input_ids, packed
 
 
-def _run_cp(layer, hidden, probe, input_ids, packed):
+def _run_cp(layer, hidden, probe, input_ids, packed, cp_partition_mode):
     cu = None if packed is None else packed.cu_seqlens_q
-    local_hidden = split_cp_inputs(hidden, cu, dim=0).detach().clone().requires_grad_(True)
-    local_ids = split_cp_inputs(input_ids, cu, dim=1)
+    local_hidden = split_cp_inputs(hidden, cu, dim=0, cp_partition_mode=cp_partition_mode)
+    local_hidden = local_hidden.detach().clone().requires_grad_(True)
+    local_ids = split_cp_inputs(input_ids, cu, dim=1, cp_partition_mode=cp_partition_mode)
     exchanges = []
     exchange = layer._exchange_halo
 
@@ -107,7 +111,7 @@ def _run_cp(layer, hidden, probe, input_ids, packed):
     try:
         layer.zero_grad(set_to_none=True)
         local_out = layer(local_hidden, local_ids, packed)
-        (local_out * split_cp_inputs(probe, cu, dim=0)).sum().backward()
+        (local_out * split_cp_inputs(probe, cu, dim=0, cp_partition_mode=cp_partition_mode)).sum().backward()
     finally:
         layer._exchange_halo = exchange
     assert exchanges, 'the windowed forward must use the tail exchange path'
@@ -146,10 +150,10 @@ def _cp_grad_worker(rank, world_size, init_file):
             world_size=world_size,
             timeout=timedelta(seconds=120))
         parallel_state.initialize_model_parallel(context_parallel_size=world_size)
-        for layout, fused in itertools.product(('sbhd', 'thd'), ('1', '0')):
+        for layout, fused, mode in itertools.product(('sbhd', 'thd'), ('1', '0'), ('zigzag', 'contiguous')):
             os.environ['PLE_FUSED_KERNEL'] = fused
-            case = f'layout={layout} fused={fused} cp={world_size}'
-            layer = _layer(world_size, device)
+            case = f'layout={layout} fused={fused} cp={world_size} cp_partition_mode={mode}'
+            layer = _layer(world_size, device, mode)
             hidden, probe, input_ids, packed = _inputs(layout, world_size, device)
             cu = None if packed is None else packed.cu_seqlens_q
 
@@ -159,10 +163,10 @@ def _cp_grad_worker(rank, world_size, init_file):
             full_out = layer._forward_impl(full_hidden, input_ids, packed)
             (full_out * probe).sum().backward()
             ref_grads = {name: param.grad.detach().clone() for name, param in layer.named_parameters()}
-            ref_out = split_cp_inputs(full_out.detach(), cu, dim=0)
-            ref_hidden_grad = split_cp_inputs(full_hidden.grad, cu, dim=0)
+            ref_out = split_cp_inputs(full_out.detach(), cu, dim=0, cp_partition_mode=mode)
+            ref_hidden_grad = split_cp_inputs(full_hidden.grad, cu, dim=0, cp_partition_mode=mode)
 
-            out, hidden_grad, param_grads = _run_cp(layer, hidden, probe, input_ids, packed)
+            out, hidden_grad, param_grads = _run_cp(layer, hidden, probe, input_ids, packed, mode)
             torch.testing.assert_close(
                 out, ref_out, atol=1e-5, rtol=1e-5, msg=lambda m, case=case: f'{case} output: {m}')
             torch.testing.assert_close(
@@ -181,7 +185,7 @@ def _cp_grad_worker(rank, world_size, init_file):
             original = ple_module._PleHaloGather
             ple_module._PleHaloGather = _NoHalo
             try:
-                _, bad_hidden_grad, _ = _run_cp(layer, hidden, probe, input_ids, packed)
+                _, bad_hidden_grad, _ = _run_cp(layer, hidden, probe, input_ids, packed, mode)
             finally:
                 ple_module._PleHaloGather = original
             error = (bad_hidden_grad - ref_hidden_grad).abs().max()
@@ -207,7 +211,8 @@ def _cp_grad_worker(rank, world_size, init_file):
 @requires_nccl
 @pytest.mark.parametrize('world_size', [2, 4])
 def test_ple_cp_backward_matches_cp1(tmp_path, world_size):
-    """Real NCCL CP ranks: PLE output, input gradient and summed parameter gradients match cp=1."""
+    """Real NCCL CP ranks: for either CP layout, PLE output, input gradient and summed parameter
+    gradients match cp=1."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f'requires {world_size} CUDA devices')
     init_file = str(tmp_path / f'ple-cp{world_size}-init')

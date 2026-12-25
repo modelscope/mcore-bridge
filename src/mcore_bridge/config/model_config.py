@@ -501,24 +501,27 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
-        # Megatron-Core 0.20 renamed cp_partition_mode to attention_cp_layout; keep both spellings
-        # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            default = self.__dataclass_fields__['cp_partition_mode'].default
-            alias_value, canonical_value = self.cp_partition_mode, self.attention_cp_layout
-            if alias_value != canonical_value:
-                if alias_value == default:
-                    self.cp_partition_mode = canonical_value
-                elif canonical_value == default:
-                    self.attention_cp_layout = alias_value
-                else:
-                    raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
-                                     f'{canonical_value} are the same knob under two names; '
-                                     'set only one of them.')
-        elif self.cp_partition_mode != 'zigzag':
-            raise ValueError(
-                f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
-                '(>= 0.20); older cores only support zigzag layout.')
+        # Megatron-Core 0.20 split cp_partition_mode into one layout per layer family: linear_cp_layout
+        # is the layout the batch is cut in, attention_cp_layout the one softmax attention expects.
+        # Keep them one knob: the data pipeline cuts the batch in cp_partition_mode, so every core
+        # layout has to agree with it -- a mismatch reorders tokens silently instead of raising.
+        default = self.__dataclass_fields__['cp_partition_mode'].default
+        for name in ('linear_cp_layout', 'attention_cp_layout'):
+            if name not in TransformerConfig.__dataclass_fields__:
+                if name == 'attention_cp_layout' and self.cp_partition_mode != default:
+                    raise ValueError(f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with "
+                                     'attention_cp_layout (>= 0.20); older cores only support zigzag layout.')
+                continue
+            layout = getattr(self, name)
+            if layout == self.cp_partition_mode:
+                continue
+            if self.cp_partition_mode == default:
+                self.cp_partition_mode = layout
+            elif layout == 'zigzag':
+                setattr(self, name, self.cp_partition_mode)
+            else:
+                raise ValueError(f'cp_partition_mode={self.cp_partition_mode!r} and {name}={layout!r} are the '
+                                 'same knob under two names; set only one of them.')
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.

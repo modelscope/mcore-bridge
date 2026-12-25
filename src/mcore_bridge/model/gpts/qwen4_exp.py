@@ -23,7 +23,7 @@ from transformers.utils import is_torch_npu_available
 from typing import List, Optional
 
 from mcore_bridge.utils import get_env_args, get_logger
-from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
+from mcore_bridge.utils.megatron_utils import cp_partition_mode_of, reconstruct_tensor_cp
 
 from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
@@ -192,8 +192,9 @@ class Qwen4ExpLayer(TransformerLayer):
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         if self.config.context_parallel_size > 1:
             qk_local = self.self_attention.indexer.project_qk_raw(hidden_states)
-            qk_full = reconstruct_tensor_cp(qk_local, None, dim=0)
-            rotary_pos_emb = reconstruct_tensor_cp(rotary_pos_emb, None, dim=0)
+            qk_full = reconstruct_tensor_cp(qk_local, None, dim=0, cp_partition_mode=cp_partition_mode_of(self.config))
+            rotary_pos_emb = reconstruct_tensor_cp(
+                rotary_pos_emb, None, dim=0, cp_partition_mode=cp_partition_mode_of(self.config))
             preprojected_qk = self.self_attention.indexer.split_qk(qk_full)
             return self.self_attention.indexer.selection_as_token_indices(
                 None, rotary_pos_emb, preprojected_qk=preprojected_qk)
@@ -204,6 +205,8 @@ class Qwen4ExpLayer(TransformerLayer):
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         psp_for_cp = None
         preprojected_qk = None
+        # The layout the inputs were split in; the gather has to undo exactly that one.
+        cp_partition_mode = cp_partition_mode_of(self.config)
         if self.config.context_parallel_size > 1:
             # TE's packed CP partition requires int32 cu_seqlens; normalize callers
             # that hand us int64.
@@ -217,7 +220,7 @@ class Qwen4ExpLayer(TransformerLayer):
                 psp_for_cp = packed_seq_params
             local_len = hidden_states.shape[0]
             qk_local = self.self_attention.indexer.project_qk_raw(hidden_states)
-            qk_full = reconstruct_tensor_cp(qk_local, psp_for_cp, dim=0)
+            qk_full = reconstruct_tensor_cp(qk_local, psp_for_cp, dim=0, cp_partition_mode=cp_partition_mode)
             full_len = qk_full.shape[0]
             preprojected_qk = self.self_attention.indexer.split_qk(qk_full.reshape(full_len, -1))
         else:
@@ -234,10 +237,10 @@ class Qwen4ExpLayer(TransformerLayer):
                     raise RuntimeError('QSA thd selection under CP needs position_ids to index the fused rotary '
                                        'table (apply_rope_fusion=true hands over the raw table, not per-token '
                                        'freqs). Pass position_ids, or set --apply_rope_fusion false.')
-                pos = reconstruct_tensor_cp(position_ids, psp_for_cp, dim=1)
+                pos = reconstruct_tensor_cp(position_ids, psp_for_cp, dim=1, cp_partition_mode=cp_partition_mode)
                 freqs = freqs[pos.reshape(-1)]
             else:
-                freqs = reconstruct_tensor_cp(freqs, psp_for_cp, dim=0)
+                freqs = reconstruct_tensor_cp(freqs, psp_for_cp, dim=0, cp_partition_mode=cp_partition_mode)
         else:
             fused_table = freqs.shape[0] != full_len
             if fused_table:

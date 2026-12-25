@@ -6,7 +6,6 @@ import torch.nn.functional as F
 from megatron.core import parallel_state
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.mamba_context_parallel import _undo_attention_load_balancing
 from megatron.core.tensor_parallel import VocabParallelEmbedding
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.utils import (ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint,
@@ -17,7 +16,8 @@ from typing import List, NamedTuple, Optional
 
 from ...utils import get_current_device, get_env_args, get_logger, use_ngram_embedding_cpu_offload
 from ...utils.constants import EXPORT_CHUNK_BYTES
-from ...utils.megatron_utils import get_num_samples, reconstruct_tensor_cp
+from ...utils.megatron_utils import (ContextParallelPartition, cp_partition_mode_of, get_num_samples,
+                                     reconstruct_tensor_cp)
 from .hyper_connection_gated import Qwen4ExpTextGroupedRMSNorm
 from .kernels import gather_ple_rows, ple_gate_conv_triton
 
@@ -676,92 +676,44 @@ class Qwen4ExpTextPLELayer(nn.Module):
         max_len = int(max_seqlen_q.item() if torch.is_tensor(max_seqlen_q) else max_seqlen_q)
         return get_num_samples(packed_seq_params) * max_len
 
-    def _cp_chunks(self, doc_length: int) -> List[tuple]:
-        """``(slot, cp-local offset, global offset, length)`` of this rank's two halves of a
-        document: CP splits it into ``2*cp`` chunks and keeps ``cp_rank`` / ``2*cp-1-cp_rank``."""
-        if self.cp_size == 1:
-            return [(0, 0, 0, doc_length)]
-        if doc_length % (2 * self.cp_size):
-            raise ValueError(f'PLE cannot shard a document of {doc_length} tokens into '
-                             f'2*cp={2 * self.cp_size} CP chunks.')
-        piece = doc_length // (2 * self.cp_size)
-        return [(0, 0, self.cp_rank * piece, piece), (1, piece, (2 * self.cp_size - 1 - self.cp_rank) * piece, piece)]
-
-    def _cp_local_offsets(self, documents: List[tuple]) -> List[int]:
-        """Offset of each document inside the CP-local tensor."""
-        offsets, cursor = [], 0
-        for doc_start, doc_end in documents:
-            offsets.append(cursor)
-            cursor += sum(chunk[3] for chunk in self._cp_chunks(doc_end - doc_start))
-        return offsets
-
-    def _local_runs(self, total: int, documents: List[tuple], tp_rank: Optional[int] = None) -> List[tuple]:
+    def _local_runs(self, total: int, spans: List[tuple], tp_rank: Optional[int] = None) -> List[tuple]:
         """``[(local_start, run_len, global_start, slot), ...]`` in local row order: the TP slice of
-        the CP-local tensor intersected with the per-document chunks."""
+        each CP span (``(global_start, length, cp_local_start)`` from ``ContextParallelPartition.spans``)."""
         if total % (self.sp_size * self.cp_size):
             raise ValueError(f'PLE needs the gathered sequence length {total} to be divisible by '
                              f'sp*cp={self.sp_size * self.cp_size}.')
         tp_rank = self.tp_rank if tp_rank is None else tp_rank
         local_len = total // (self.sp_size * self.cp_size)
         k0 = tp_rank * local_len
-        offsets = self._cp_local_offsets(documents)
         runs = []
-        for doc_index, (doc_start, doc_end) in enumerate(documents):
-            for slot, local_offset, global_offset, piece in self._cp_chunks(doc_end - doc_start):
-                cp_start = offsets[doc_index] + local_offset
-                lo, hi = max(k0, cp_start), min(k0 + local_len, cp_start + piece)
-                if hi > lo:
-                    runs.append((lo - k0, hi - lo, doc_start + global_offset + (lo - cp_start), 2 * doc_index + slot))
-        runs.sort(key=lambda run: run[0])
+        for slot, (global_start, length, cp_start) in enumerate(spans):
+            lo, hi = max(k0, cp_start), min(k0 + local_len, cp_start + length)
+            if hi > lo:
+                runs.append((lo - k0, hi - lo, global_start + lo - cp_start, slot))
         return runs
 
-    def _owner_of(self, token: int, total: int, documents: List[tuple]) -> tuple:
+    def _owner_of(self, token: int, total: int, documents: List[tuple], partition: ContextParallelPartition,
+                  spans: List[tuple]) -> tuple:
         """``(tp_rank, cp_rank, slot)`` owning global ``token``, i.e. the tail that ends after it."""
-        offsets = self._cp_local_offsets(documents)
+        cp_rank, slot, offset = partition.locate(token, documents, total, self.cp_size)
+        cp_local = partition.spans(documents, total, self.cp_size, cp_rank)[slot][2] + offset
         local_len = total // (self.sp_size * self.cp_size)
-        for doc_index, (doc_start, doc_end) in enumerate(documents):
-            if token >= doc_end:
-                continue
-            offset = token - doc_start
-            if self.cp_size == 1:
-                cp_rank, half, cp_local = 0, 0, offsets[doc_index] + offset
-            else:
-                piece = (doc_end - doc_start) // (2 * self.cp_size)
-                chunk = offset // piece
-                half = 0 if chunk < self.cp_size else 1
-                cp_rank = chunk if half == 0 else 2 * self.cp_size - 1 - chunk
-                cp_local = offsets[doc_index] + half * piece + offset % piece
-            return cp_local // local_len, cp_rank, 2 * doc_index + half
-        raise ValueError(f'PLE: global token {token} lies outside the documents.')
+        return cp_local // local_len, cp_rank, slot
 
-    def _halo_shortfall(self, total: int, documents: List[tuple]) -> Optional[str]:
+    def _halo_shortfall(self, total: int, documents: List[tuple], partition: ContextParallelPartition,
+                        spans: List[tuple]) -> Optional[str]:
         """Why the tail exchange cannot be used for this microbatch, ``None`` when it can.
         Geometry only, so every rank picks the same branch (different collectives would deadlock)."""
         local_len = total // (self.sp_size * self.cp_size)
-        shortest = min(run[1] for tp_rank in range(self.sp_size) for run in self._local_runs(total, documents, tp_rank))
+        shortest = min(run[1] for tp_rank in range(self.sp_size) for run in self._local_runs(total, spans, tp_rank))
         if shortest < self.context_rows:
-            return (
-                f'the shortest run is {shortest} rows, below the {self.context_rows}-row window '
-                f'(a packed document needs about {2 * self.cp_size * self.context_rows} tokens for cp={self.cp_size})')
-        slots = 2 * len(documents) * self.context_rows
+            return (f'the shortest run is {shortest} rows, below the {self.context_rows}-row window '
+                    f'({partition.short_run_hint(self.cp_size, self.context_rows)})')
+        slot_count = partition.span_count(documents, total, self.cp_size)
+        slots = slot_count * self.context_rows
         if slots > local_len:
-            return f'the {2 * len(documents)} published tails ({slots} rows) exceed the {local_len}-row local block'
+            return f'the {slot_count} published tails ({slots} rows) exceed the {local_len}-row local block'
         return None
-
-    def _cp_local_pieces(self, documents: List[tuple]) -> List[tuple]:
-        """This CP rank's chunks as ``(cp_local_start, length, global_start)``."""
-        offsets = self._cp_local_offsets(documents)
-        pieces = []
-        for doc_index, (doc_start, doc_end) in enumerate(documents):
-            for _slot, local_offset, global_offset, piece_len in self._cp_chunks(doc_end - doc_start):
-                pieces.append((offsets[doc_index] + local_offset, piece_len, doc_start + global_offset))
-        return pieces
-
-    @staticmethod
-    def _cp_partition_mode(packed_seq_params) -> str:
-        """CP split layout. It rides on the batch (mcore's ``PackedSeqParams`` has no such field,
-        ms-swift attaches it); the geometry below is zigzag only, so contiguous must be rejected."""
-        return getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
 
     @staticmethod
     def _document_start(token: int, documents: List[tuple]) -> int:
@@ -770,15 +722,16 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 return doc_start
         raise ValueError(f'PLE: global token {token} lies outside the documents.')
 
-    def _exchange_halo(self, hidden_states: torch.Tensor, runs: List[tuple], documents: List[tuple]) -> torch.Tensor:
-        """Publish each local run's trailing ``context_rows`` rows -> ``[tp*cp, 2*docs, rows, ...]``."""
-        tails = hidden_states.new_zeros((2 * len(documents), self.context_rows) + tuple(hidden_states.shape[1:]))
+    def _exchange_halo(self, hidden_states: torch.Tensor, runs: List[tuple], slot_count: int) -> torch.Tensor:
+        """Publish each local run's trailing ``context_rows`` rows -> ``[tp*cp, slots, rows, ...]``."""
+        tails = hidden_states.new_zeros((slot_count, self.context_rows) + tuple(hidden_states.shape[1:]))
         for local_start, run_len, _global_start, slot in runs:
             take = min(self.context_rows, run_len)
             tails[slot, self.context_rows - take:] = hidden_states[local_start + run_len - take:local_start + run_len]
         return _PleHaloGather.apply(tails, parallel_state.get_tensor_and_context_parallel_group())
 
-    def _gather_full(self, hidden_states: torch.Tensor, packed_seq_params) -> torch.Tensor:
+    def _gather_full(self, hidden_states: torch.Tensor, documents: List[tuple], total: int,
+                     partition: ContextParallelPartition) -> torch.Tensor:
         """Materialise the whole sequence: the fallback when a local block is shorter than one window."""
         if self.sp_size > 1:
             hidden_states = gather_from_sequence_parallel_region(
@@ -786,9 +739,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         if self.cp_size > 1:
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, tensor_parallel_output_grad=True, group=parallel_state.get_context_parallel_group())
-            hidden_states = _undo_attention_load_balancing(hidden_states,
-                                                           parallel_state.get_context_parallel_world_size(),
-                                                           packed_seq_params)
+            hidden_states = partition.assemble(hidden_states, 0, documents, total, self.cp_size)
         return hidden_states
 
     def _global_input_ids(self, input_ids: torch.Tensor, packed_seq_params, total: int) -> torch.Tensor:
@@ -797,7 +748,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
             return input_ids
         if self.cp_size > 1:
             ids = reconstruct_tensor_cp(
-                input_ids, packed_seq_params, dim=1, cp_partition_mode=self._cp_partition_mode(packed_seq_params))
+                input_ids, packed_seq_params, dim=1, cp_partition_mode=cp_partition_mode_of(self.config))
             if ids.shape[-1] == total:
                 return ids
         raise ValueError(f'PLE needs the full (unsharded) input_ids: got {input_ids.shape[-1]} tokens for a '
@@ -822,20 +773,20 @@ class Qwen4ExpTextPLELayer(nn.Module):
             # offset; align it once against the gathered total for the gather and the ids.
             psp = copy.copy(packed_seq_params)
             psp.cu_seqlens_q = self._normalize_cu_seqlens(packed_seq_params.cu_seqlens_q, total)
-        if self.cp_size > 1 and self._cp_partition_mode(psp) != 'zigzag':
-            raise NotImplementedError(f'PLE windowed forward supports the zigzag CP partition only, got '
-                                      f'cp_partition_mode={self._cp_partition_mode(psp)!r}.')
         ids = self._global_input_ids(input_ids, psp, total)
         documents = self._document_bounds(psp, total)
-        runs = self._local_runs(total, documents)
+        partition = ContextParallelPartition.of(cp_partition_mode_of(self.config))
+        spans = partition.spans(documents, total, self.cp_size, self.cp_rank)
+        runs = self._local_runs(total, spans)
 
         sharded = self.sp_size > 1 or self.cp_size > 1
         # SP off with TP > 1 duplicates the compute, so every copy would consume the same tail and
         # the reduce-scatter would count its gradient tp times.
         tp_duplicated = self.tp_size > 1 and self.sp_size == 1
-        shortfall = self._halo_shortfall(total, documents) if sharded and not tp_duplicated else None
+        shortfall = self._halo_shortfall(total, documents, partition, spans) if sharded and not tp_duplicated else None
         if sharded and shortfall is None and not tp_duplicated:
-            source, halo, source_is_global = hidden_states, self._exchange_halo(hidden_states, runs, documents), False
+            slot_count = partition.span_count(documents, total, self.cp_size)
+            source, halo, source_is_global = hidden_states, self._exchange_halo(hidden_states, runs, slot_count), False
         elif sharded:
             reason = shortfall if shortfall is not None else (
                 f'sequence parallelism is off while tp={self.config.tensor_model_parallel_size} duplicates the '
@@ -845,7 +796,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 'an O(sequence) peak in this step; pad or merge the short documents of the pack (or keep '
                 'sequence_parallel on) to get the windowed path back.',
                 hash_id='ple-halo-shortfall')
-            source, halo, source_is_global = self._gather_full(hidden_states, psp), None, True
+            source, halo, source_is_global = self._gather_full(hidden_states, documents, total, partition), None, True
         else:
             source, halo, source_is_global = hidden_states, None, True
 
@@ -853,7 +804,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         for local_start, run_len, global_start, _slot in runs:
             owner = slot = 0
             if halo is not None and global_start > 0:
-                owner_tp, owner_cp, slot = self._owner_of(global_start - 1, total, documents)
+                owner_tp, owner_cp, slot = self._owner_of(global_start - 1, total, documents, partition, spans)
                 owner = owner_tp + self.tp_cp_stride * owner_cp
             for doc_start, doc_end in documents:
                 if doc_end <= global_start:
@@ -877,9 +828,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
         # TP, so every TP rank must feed the same ids, and each piece is preceded by the
         # `ngram_size - 1` eos ids that keep documents from leaking into each other's hash.
         eos = self.ple_embedding.eos_token_id
-        cp_pieces = self._cp_local_pieces(documents)
         blocks, window_starts = [], []
-        for _cp_start, piece_len, global_start in cp_pieces:
+        for global_start, piece_len, _cp_start in spans:
             context = min(self.context_rows, global_start - self._document_start(global_start, documents))
             window_starts.append(global_start - context)
             blocks.append(
@@ -889,7 +839,8 @@ class Qwen4ExpTextPLELayer(nn.Module):
                 ],
                           dim=1))
         width = sum(block.shape[1] for block in blocks)
-        capacity = total // self.cp_size + 2 * len(documents) * (self.context_rows + self.ngram_size - 1)
+        capacity = total // self.cp_size + partition.span_count(documents, total, self.cp_size) * (
+            self.context_rows + self.ngram_size - 1)
         if width > capacity:
             raise ValueError(f'PLE windowed block ({width} rows) exceeds its geometry bound ({capacity}).')
         feed = blocks + ([ids.new_full((ids.shape[0], capacity - width), eos)] if width < capacity else [])
@@ -904,7 +855,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         # Rows still holding fp32 kernel state. `_PLEGateConv` saves `conv_pre` per call, so the
         # *total* has to stay in budget: a pack of short documents would otherwise never checkpoint.
         retained = 0
-        for (cp_start, piece_len, _global_start), block, window_start in zip(cp_pieces, blocks, window_starts):
+        for (_global_start, piece_len, cp_start), block, window_start in zip(spans, blocks, window_starts):
             window = embeddings[:, embedding_offset:embedding_offset + block.shape[1]].contiguous()
             embedding_offset += block.shape[1]
             for piece in plan:

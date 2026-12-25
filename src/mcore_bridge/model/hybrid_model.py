@@ -8,7 +8,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from typing import Optional
 
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import split_cp_inputs
+from mcore_bridge.utils import cp_partition_mode_of, split_cp_inputs
 
 from .gpt_model import PeftHeadShardedStateDictMixin
 from .mtp import get_physical_mtp_depth
@@ -81,9 +81,9 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
             return None
         padding_mask = ~attention_mask.bool() if attention_mask.dim() == 2 else attention_mask.all(dim=(1, 2))
         if self.config.context_parallel_size > 1 and attention_mask.dim() == 2:
-            # A dense 4-D mask arrives already CP-local (the data pipeline zigzag-cuts both axes
-            # like input_ids); splitting it again would double-split the local sequence.
-            padding_mask = split_cp_inputs(padding_mask, None, 1)
+            # A dense 4-D mask arrives already CP-local (the data pipeline cuts both axes like
+            # input_ids); splitting it again would double-split the local sequence.
+            padding_mask = split_cp_inputs(padding_mask, None, 1, cp_partition_mode=cp_partition_mode_of(self.config))
         tp_size = self.config.tensor_model_parallel_size
         if self.config.sequence_parallel and tp_size > 1:
             assert padding_mask.shape[1] % tp_size == 0, f'padding_mask.shape: {padding_mask.shape}'

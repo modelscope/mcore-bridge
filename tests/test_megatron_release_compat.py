@@ -287,7 +287,7 @@ def test_v41_unavailable_without_callable_stack_spec():
         assert deepseek_v41.hybrid_dsv4_stack_spec is None
 
 
-def test_cp_partition_mode_mirrors_to_attention_cp_layout():
+def test_cp_partition_mode_mirrors_to_core_cp_layouts():
     from megatron.core.transformer import TransformerConfig
     from test_glm5_next import _parallel_context
 
@@ -310,8 +310,15 @@ def test_cp_partition_mode_mirrors_to_attention_cp_layout():
     with _parallel_context(needs_glm_patch=False):
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
         if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+            # The batch is cut in linear_cp_layout, so it follows the one knob as well.
             assert cfg.attention_cp_layout == 'contiguous'
+            assert cfg.linear_cp_layout == 'contiguous'
         assert cfg.cp_partition_mode == 'contiguous'
         if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
             canonical = ModelConfig(**base, attention_cp_layout='contiguous')
             assert canonical.cp_partition_mode == 'contiguous'
+            by_data_layout = ModelConfig(**base, linear_cp_layout='contiguous')
+            assert by_data_layout.cp_partition_mode == 'contiguous'
+            assert by_data_layout.attention_cp_layout == 'contiguous'
+        # Untouched: the default stays zigzag on every spelling.
+        assert ModelConfig(**base).cp_partition_mode == 'zigzag'
