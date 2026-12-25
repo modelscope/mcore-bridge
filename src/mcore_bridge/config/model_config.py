@@ -145,6 +145,24 @@ def _resolve_dsa_kernel_backend() -> str:
     return 'cudnn'
 
 
+def _grad_accum_fusion_available() -> bool:
+    """Whether apex's ``fused_weight_gradient_mlp_cuda`` CUDA extension is importable.
+
+    Reuses megatron's own predicate so the two cannot disagree; cores that do not expose it
+    are probed with the same import megatron performs at module load.
+    """
+    try:
+        from megatron.core.tensor_parallel.layers import _grad_accum_fusion_available as available
+        return available
+    except ImportError:
+        pass
+    try:
+        import fused_weight_gradient_mlp_cuda  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 @dataclass
 class ModelConfig(TransformerConfig):
     mcore_model_type: Optional[str] = None  # Inferred from hf_model_type by default
@@ -509,6 +527,14 @@ class ModelConfig(TransformerConfig):
                 and 'apply_dsa_kernel_fusion' not in TransformerConfig.__dataclass_fields__
                 and self.dsa_kernel_backend is None):
             self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
+        # apex's fused_weight_gradient_mlp_cuda is an optional CUDA extension; megatron raises in
+        # ColumnParallelLinear.__init__ when the flag is on without it. Resolve before the upstream
+        # __post_init__ so its validation (e.g. defer_embedding_wgrad_compute) sees the final value.
+        if self.gradient_accumulation_fusion and not _grad_accum_fusion_available():
+            logger.warning_once('gradient_accumulation_fusion=True requires the apex CUDA extension '
+                                'fused_weight_gradient_mlp_cuda, which is not installed; disabling the fusion. '
+                                'Install apex with --cpp_ext --cuda_ext to enable it.')
+            self.gradient_accumulation_fusion = False
         super().__post_init__()
 
         # TE disables FlashAttention for non-vanilla softmax (sink attention), and a flash-only backend also

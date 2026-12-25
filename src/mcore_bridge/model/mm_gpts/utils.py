@@ -6,7 +6,7 @@ from megatron.core.models.huggingface import HuggingFaceModule as _HuggingFaceMo
 from transformers import PretrainedConfig, dynamic_module_utils
 
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import safe_ddp_context
+from mcore_bridge.utils import get_logger, safe_ddp_context
 
 
 def compat_torch_fx_flag():
@@ -94,9 +94,54 @@ class HuggingFaceVit(_HuggingFaceModule, ABC):
         pass
 
     def prepare_attn_impl(self):
-        vit_attn_impl = self.config.vit_attn_impl or 'flash_attention_2'
-        if self.config.attention_backend.name == 'flash':
-            self.hf_config._attn_implementation = vit_attn_impl
+        from transformers.utils import import_utils as _import_utils
+
+        # transformers' own per-version predicates: FA3 ships as flash_attn_interface, FA4 shares
+        # the flash_attn module with FA2 under a different distribution name, so a single FA2 probe
+        # misjudges FA3/FA4-only environments. Older transformers only expose the FA2 probe.
+        _fa_probes = {
+            2: getattr(_import_utils, 'is_flash_attn_2_available', None),
+            3: getattr(_import_utils, 'is_flash_attn_3_available', None),
+            4: getattr(_import_utils, 'is_flash_attn_4_available', None),
+        }
+
+        def _flash_available(version):
+            probe = _fa_probes.get(version)
+            return bool(probe is not None and probe())
+
+        vit_attn_impl = self.config.vit_attn_impl
+        if vit_attn_impl is None:
+            if self.config.attention_backend.name == 'flash':
+                # FA2 first for legacy parity; an FA3/FA4-only environment still gets a flash kernel.
+                vit_attn_impl = next((f'flash_attention_{v}' for v in (2, 3, 4) if _flash_available(v)), 'sdpa')
+            else:
+                vit_attn_impl = 'sdpa'
+        if 'flash' in vit_attn_impl:
+            suffix = vit_attn_impl.rsplit('_', 1)[-1]
+            version = int(suffix) if suffix.isdigit() else 2
+            if not _flash_available(version):
+                # transformers 5.x answers a missing flash_attn with a kernels-community hub download,
+                # which fails on trust verification or an unreachable hub; sdpa runs everywhere.
+                get_logger().warning_once(
+                    f'vit_attn_impl={vit_attn_impl!r} requested but flash-attn v{version} is not installed; '
+                    'falling back to sdpa for the HuggingFace towers.')
+                vit_attn_impl = 'sdpa'
+        # The towers are built from the sub-configs (_from_config(vision_config)), which do not
+        # inherit the top-level choice. Only a choice that differs from transformers' own default
+        # needs to reach them: an explicit vit_attn_impl, or the no-flash fallback (left unset,
+        # transformers 5.x resolves a hub kernel). The implicit flash_attention_2 is what
+        # transformers picks for a flash-capable tower anyway, and forcing it onto a tower without
+        # flash support (audio encoders) would be refused. An explicit attn_implementation kwarg in
+        # prepare_model still wins over all of this.
+        if self.config.vit_attn_impl is not None or vit_attn_impl != 'flash_attention_2':
+
+            def _set_impl(config):
+                config._attn_implementation = vit_attn_impl
+                for value in vars(config).values():
+                    if isinstance(value, PretrainedConfig):
+                        _set_impl(value)
+
+            _set_impl(self.hf_config)
 
     @abstractmethod
     def get_inputs_embeds(self, inputs_embeds, **kwargs):

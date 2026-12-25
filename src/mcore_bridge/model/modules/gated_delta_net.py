@@ -18,15 +18,7 @@ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx
 from typing import List, Optional
 
 from mcore_bridge.config import ModelConfig
-
-try:
-    from fla.modules.convolution import causal_conv1d
-    from fla.modules.l2norm import l2norm
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-except ImportError:
-    causal_conv1d = None
-    l2norm = None
-    chunk_gated_delta_rule = None
+from mcore_bridge.utils.fla_compat import causal_conv1d, chunk_gated_delta_rule, l2norm
 
 
 # Code borrowed from NVIDIA/Megatron-LM

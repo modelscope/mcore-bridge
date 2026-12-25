@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import importlib
 import inspect
 import peft
 import sys
@@ -28,6 +29,39 @@ def _patch_flash_attn():
     if is_flash_attn_3_available():
         import flash_attn_interface
         sys.modules['flash_attn_3.flash_attn_interface'] = flash_attn_interface
+
+
+def _patch_fla():
+    """Alias the fla 0.5.x module paths megatron-core still imports onto the installed fla.
+
+    fla 0.6 moved ``causal_conv1d`` out of ``fla.modules.convolution`` and ``l2norm`` out of
+    ``fla.modules.l2norm`` while keeping the kernel signatures. megatron-core's gated_delta_net
+    imports those two old paths and sets ``HAVE_FLA=False`` when they fail, which aborts every GDN
+    model at construction. Only the paths upstream is known to import are aliased, each to the
+    kernel fla_compat resolved; nothing is invented for paths no consumer uses. No-op when fla is
+    absent, already exposes the old paths (0.5.x), or the kernel itself could not be resolved.
+    """
+    try:
+        import fla.modules
+    except ImportError:
+        return
+    import types
+
+    from mcore_bridge.utils import fla_compat
+
+    for mod_name, attr in (('fla.modules.convolution', 'causal_conv1d'), ('fla.modules.l2norm', 'l2norm')):
+        fn = getattr(fla_compat, attr)
+        if fn is None or mod_name in sys.modules:
+            continue
+        try:
+            importlib.import_module(mod_name)
+            continue  # real module present (fla 0.5.x): leave it untouched
+        except ImportError:
+            pass
+        shim = types.ModuleType(mod_name)
+        setattr(shim, attr, fn)
+        sys.modules[mod_name] = shim
+        setattr(fla.modules, mod_name.rsplit('.', 1)[-1], shim)
 
 
 def _patch_transformer_engine():
@@ -394,6 +428,7 @@ def _patch_mamba_mixer_lora():
 
 def apply_patch():
     _patch_flash_attn()
+    _patch_fla()
     _patch_transformer_engine()
     # patch peft
     try:
