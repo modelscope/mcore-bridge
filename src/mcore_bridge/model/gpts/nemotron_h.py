@@ -38,10 +38,15 @@ class NemotronHMambaMixer(MambaMixer):
     their gradients are unaffected.
     """
 
-    def _ssm_training(self, zxBCdt, packed_seq_params=None):
+    def _ssm_training(self, zxBCdt, packed_seq_params=None, runtime_cp=None, batch_first=False):
+        # The caller resolves a per-microbatch CP group and a batch-first layout and hands both down;
+        # reading self.cp instead would scan with the wrong group's shards and sequence length.
+        cp = self.cp if runtime_cp is None else runtime_cp
         dtype = zxBCdt.dtype
-        zxBCdt = rearrange(zxBCdt, 'l b d -> b l d').contiguous().float()
-        A = -torch.exp(self.cp.get_A_log().float())
+        if not batch_first:
+            zxBCdt = rearrange(zxBCdt, 'l b d -> b l d').contiguous()
+        zxBCdt = zxBCdt.float()
+        A = -torch.exp(cp.get_A_log().float())
         seq_idx = None
         if packed_seq_params is not None:
             from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
@@ -57,22 +62,24 @@ class NemotronHMambaMixer(MambaMixer):
         state_dtype_kwarg = {'state_dtype': torch.float32} if MAMBA_HAS_STATE_DTYPE else {}
         y = mamba_split_conv1d_scan_combined(
             zxBCdt,
-            rearrange(self.cp.get_conv1d_weight().float(), 'd 1 w -> d w'),
-            self.cp.get_conv1d_bias().float(),
-            self.cp.get_dt_bias().float(),
+            rearrange(cp.get_conv1d_weight().float(), 'd 1 w -> d w'),
+            cp.get_conv1d_bias().float(),
+            cp.get_dt_bias().float(),
             A,
-            D=(rearrange(self.cp.get_D().float(), '(h p) -> h p', p=self.headdim)
-               if self.D_has_hdim else self.cp.get_D().float()),
+            D=(rearrange(cp.get_D().float(), '(h p) -> h p', p=self.headdim)
+               if self.D_has_hdim else cp.get_D().float()),
             chunk_size=self.chunk_size,
             activation=self.activation,
             headdim=None if self.D_has_hdim else self.headdim,
-            ngroups=self.cp.ngroups_local_tpcp,
+            ngroups=cp.ngroups_local_tpcp,
             norm_before_gate=self.norm_before_gate,
             seq_idx=seq_idx,
             **state_dtype_kwarg,
         )
-        y = rearrange(y, 'b l d -> l b d').contiguous().to(dtype)
-        y = self.cp.post_conv_ssm(y, packed_seq_params)
+        if not batch_first:
+            y = rearrange(y, 'b l d -> l b d').contiguous()
+        y = y.to(dtype)
+        y = cp.post_conv_ssm(y, packed_seq_params)
         if self.rmsnorm:
             y = self.norm(y)
         return y
@@ -132,6 +139,9 @@ class NemotronHBridge(GPTBridge):
         if mg_key is not None and mg_key.split('.', 1)[0] in {'linear_fc1', 'linear_fc1_up'}:
             # relu^2 is non-gated, so linear_fc1 is a plain [ffn, hidden] column-parallel
             # weight. The base class returns 1 because it assumes the gated [2, X, Y] layout.
+            # LoRA A is [r, hidden] and stays replicated, which is what the base class returns.
+            if 'lora_A' in mg_key:
+                return super()._get_tp_split_dim(mg_key)
             return 0
         return super()._get_tp_split_dim(mg_key)
 
@@ -315,7 +325,9 @@ class NemotronHBridge(GPTBridge):
         else:
             hf_state_dict = {}
         is_expert = ep_rank is not None
-        if not self._peft_format:
+        if self._peft_format:
+            self._set_mlp_lora_state(mg_mlp, hf_state_dict, to_mcore, is_expert, ep_rank)
+        else:
             if is_expert:
                 num_local_experts = self.config.num_moe_experts // self.ep_size
                 start_idx = ep_rank * num_local_experts
@@ -366,6 +378,59 @@ class NemotronHBridge(GPTBridge):
         else:
             hf_state_dict = self._add_prefix(hf_state_dict, hf_prefix)
         return hf_state_dict
+
+    def _set_mlp_lora_state(self, mg_mlp, hf_state_dict, to_mcore: bool, is_expert: bool, ep_rank) -> None:
+        """LoRA factors of the non-gated channel mixer: linear_fc1 <-> up_proj, linear_fc2 <-> down_proj.
+
+        The base class splits fc1's LoRA B into gate_proj/up_proj halves; relu^2 has no gate half,
+        so each factor maps 1:1 and experts keep one module per expert.
+        """
+        if (not to_mcore and self._include_module_names is not None
+                and not ({'linear_fc1', 'linear_fc2'} & self._include_module_names)):
+            return
+        num_local_experts = 1 if self.config.num_moe_experts is None else self.config.num_moe_experts // self.ep_size
+        # fc1 keys use the same alias as the merged-weight branch: _get_weight reshapes any
+        # 'linear_fc1.*' key with a TP dim into the gated [2, X, Y] layout, which relu^2 does not have.
+        for mg_name, hf_name, tp_name in (('linear_fc1', 'up_proj', 'linear_fc1_up'), ('linear_fc2', 'down_proj',
+                                                                                       'linear_fc2')):
+            mg_linear = None if mg_mlp is None else getattr(mg_mlp, mg_name)
+            # Export needs one agreement across ep/pp ranks because only the owner holds the module;
+            # import loads each rank's own shard, so the local check is enough (as in the base class).
+            is_lora = isinstance(mg_linear, LoraParallelLinear)
+            if not to_mcore:
+                is_lora = self._reduce_lora_flag(is_lora, is_expert=is_expert)
+            if not is_lora:
+                continue
+            for part in ('A', 'B'):
+                mg_key = f'{tp_name}.lora_{part}.{self._adapter_name}.weight'
+                hf_keys = ([
+                    f'{i + ep_rank * num_local_experts}.{hf_name}.lora_{part}.weight' for i in range(num_local_experts)
+                ] if is_expert else [f'{hf_name}.lora_{part}.weight'])
+                if to_mcore:
+                    if mg_linear is None or not all(key in hf_state_dict for key in hf_keys):
+                        continue
+                    value = [hf_state_dict[key].load() for key in hf_keys]
+                    mg_lora = getattr(mg_linear, f'lora_{part}')[self._adapter_name]
+                    mg_lora = ([getattr(mg_lora, f'weight{i}')
+                                for i in range(num_local_experts)] if is_expert else mg_lora.weight)
+                    self._set_weight(
+                        mg_lora, torch.concat(value, dim=0) if is_expert else value[0], mg_key, is_expert=is_expert)
+                else:
+                    if mg_linear is None:
+                        mg_lora = None
+                    else:
+                        mg_lora = getattr(mg_linear, f'lora_{part}')[self._adapter_name]
+                        mg_lora = ([getattr(mg_lora, f'weight{i}').data
+                                    for i in range(num_local_experts)] if is_expert else mg_lora.weight.data)
+                    value, _ = self._get_weight(mg_lora, mg_key, is_expert=is_expert)
+                    if value is None:
+                        continue
+                    if is_expert:
+                        for i, key in enumerate(hf_keys):
+                            hf_state_dict[key] = value[i].clone()
+                    else:
+                        hf_state_dict[hf_keys[0]] = value.clone()
+                    self._peft_target_modules.add(hf_name)
 
     @staticmethod
     def _seed_init_mtp(config, modules) -> None:
