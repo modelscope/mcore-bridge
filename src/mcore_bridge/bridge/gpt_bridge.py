@@ -21,6 +21,7 @@ from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import (Fp8Dequantizer, MxFp4Dequantizer, PackedDequantizer, SafetensorLazyLoader,
                                 StreamingSafetensorSaver, deep_getattr, gc_collect, get_logger, is_master)
 from mcore_bridge.utils.constants import EXPORT_CHUNK_BYTES
+from mcore_bridge.utils.moe_lora_layout import fuse_packed_expert_lora, has_fused_expert_lora, split_fused_expert_lora
 
 logger = get_logger()
 
@@ -1461,9 +1462,8 @@ class GPTBridge:
                 if hf_grouped:
                     logger.warning_once(
                         'Since this model\'s transformers and megatron have different expert weight organization '
-                        'methods, LoRA weights may not be available for inference. It is recommended to set '
-                        '`--merge_lora true`. You can also manually merge LoRA weights using the '
-                        '`megatron export` command.')
+                        'methods, the LoRA weights of the experts are saved stacked per layer, the way PEFT and vLLM '
+                        'load them for a fused-expert model.')
                 if mg_mlp is None:
                     lora_A = None
                     lora_B = None
@@ -2452,6 +2452,11 @@ class GPTBridge:
         self._is_saving = False
         with torch.no_grad(), SafetensorLazyLoader(hf_model_dir, peft_format=peft_format) as loader:
             state_dict = loader.get_state_dict()
+            if peft_format and has_fused_expert_lora(state_dict):
+                # An adapter written for PEFT stacks the experts of a layer, so its rows and columns count
+                # experts; the model holds one expert segment per rank. Split it before the converter,
+                # which sizes a factor by its rank.
+                state_dict = split_fused_expert_lora(state_dict, self.config.num_moe_experts)
             if converter:
                 new_state_dict = {}
                 for k, v in state_dict.items():
@@ -2566,21 +2571,30 @@ class GPTBridge:
                 absent from the exported weights, such as submodules Megatron does not support. Pass a
                 path to specify the source checkpoint, otherwise the one recorded by `load_weights` is
                 used. Ignored when `peft_format` is True.
+
+        Returns:
+            The keys that were written.
         """
         gc_collect()
         saver = StreamingSafetensorSaver(save_dir=output_dir, max_shard_size=max_shard_size, peft_format=peft_format)
         mg_models = unwrap_model(mg_models)
         saved_keys = set()
-        for k, v in self.export_weights(
-                mg_models,
-                target_device='cpu',
-                only_master_rank=True,
-                peft_format=peft_format,
-                adapter_name=adapter_name,
-                converter=converter,
-                tqdm_desc='Saving: ',
-                disable_tqdm=False,
-                _is_saving=True):
+        exported = self.export_weights(
+            mg_models,
+            target_device='cpu',
+            only_master_rank=True,
+            peft_format=peft_format,
+            adapter_name=adapter_name,
+            converter=converter,
+            tqdm_desc='Saving: ',
+            disable_tqdm=False,
+            _is_saving=True)
+        if peft_format:
+            # LoRA on the experts of a fused-expert model is written the way PEFT loads it (one
+            # stacked pair per layer, see fuse_packed_expert_lora). Stacking regroups a whole layer,
+            # so the adapter is collected first; an adapter is small next to the model.
+            exported = iter(fuse_packed_expert_lora(dict(exported))[0].items())
+        for k, v in exported:
             saver.add_tensor(k, v)
             saved_keys.add(k)
         if save_missing_weights and not peft_format:
@@ -2588,6 +2602,7 @@ class GPTBridge:
             self._save_missing_weights(saver, saved_keys, source_model_dir)
         saver.finalize()
         dist.barrier()  # Ensure all weights are saved completely
+        return saved_keys
 
     def _normalize_missing_weight_key(self, key: str) -> str:
         """Return the identity used to detect aliases while restoring source-only weights."""
