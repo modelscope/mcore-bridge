@@ -53,7 +53,13 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
         return tensors, False
 
     fused = dict(tensors)
+    did_fuse = False
     for prefix in sorted({key[0] for key in groups}):
+        # No gate_up_proj at all means this model's experts are not the fused gate_up/down pair (e.g.
+        # nemotron_h keeps per-expert up_proj/down_proj). Its per-expert keys are already the layout
+        # PEFT loads, so leave them; only an incomplete gate_up set below is a real corruption.
+        if (prefix, 'gate_up_proj', 'lora_A') not in groups:
+            continue
         names: Dict[Tuple[str, str], Dict[int, str]] = {}
         for projection in _PROJECTIONS:
             for factor in _FACTORS:
@@ -104,8 +110,9 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
         fused[f'{prefix}.lora_A.weight'] = stacked[('down_proj', 'lora_A')].reshape(rank * num_experts, -1)
         down_b_stacked = stacked[('down_proj', 'lora_B')]
         fused[f'{prefix}.lora_B.weight'] = down_b_stacked.reshape(down_b.shape[0], rank * num_experts)
+        did_fuse = True
 
-    return fused, True
+    return fused, did_fuse
 
 
 def split_fused_expert_lora(tensors: Dict[str, torch.Tensor], num_experts: int) -> Dict[str, torch.Tensor]:
