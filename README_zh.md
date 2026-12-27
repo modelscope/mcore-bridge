@@ -156,7 +156,7 @@ uv pip install -e . --torch-backend=auto
 ### GLM-5.4（`glm_loop`）V1 说明
 
 - 需要 megatron-core >= 0.21；V1 不支持默认的 MXFP8 checkpoint，请使用 BF16 权重。
-- 仅训练文本塔（视觉权重会告警忽略）；BF16/FP32；要求 `pipeline_model_parallel_size=1`、`context_parallel_size=1`，最多一个非共享 MTP step。
+- 仅训练文本塔（视觉权重会告警忽略）；BF16/FP32；要求 `pipeline_model_parallel_size=1`；支持 CP（`context_parallel_size > 1` 需要 `cp_comm_type='allgather'` 与 zigzag CP 布局）；最多一个非共享 MTP step。
 - `recompute_granularity` 支持 `'full'` 或 `None`（按 slot 做 checkpoint）；DSA indexer 冻结且不进入 LoRA，`loop_gates` 仅全参训练（不是 LoRA 目标）。
 
 

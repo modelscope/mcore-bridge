@@ -275,12 +275,23 @@ def test_config_guards():
             MLAModelConfig(**_values(recompute_granularity='full'))
         with pytest.raises(NotImplementedError, match='pipeline_model_parallel_size=1'):
             MLAModelConfig(**_values(pipeline_model_parallel_size=2))
-        with pytest.raises(NotImplementedError, match='context_parallel_size=1'):
+        # Context parallelism needs DSA's all-gather protocol and zigzag layout; both are valid then.
+        with pytest.raises(NotImplementedError, match='cp_comm_type'):
             MLAModelConfig(**_values(context_parallel_size=2))
+        with pytest.raises(NotImplementedError, match=r"got \['contiguous'\]"):
+            MLAModelConfig(**_values(context_parallel_size=2, cp_comm_type='allgather', cp_partition_mode='contiguous'))
+        with pytest.raises(NotImplementedError, match=r"got \['contiguous'\]"):
+            MLAModelConfig(
+                **_values(context_parallel_size=2, cp_comm_type='allgather', attention_cp_layout='contiguous'))
+        cp_cfg = MLAModelConfig(**_values(context_parallel_size=2, cp_comm_type='allgather'))
+        assert cp_cfg.context_parallel_size == 2
         with pytest.raises(ValueError, match='hetereogenous_dist_checkpoint'):
             MLAModelConfig(**_values(hetereogenous_dist_checkpoint=False))
         with pytest.raises(ValueError, match='dsa_kernel_backend'):
             MLAModelConfig(**_values(dsa_kernel_backend=None))
+        with pytest.raises(ValueError, match='disable_parameter_transpose_cache'):
+            MLAModelConfig(**_values(disable_parameter_transpose_cache=False))
+        assert cp_cfg.disable_parameter_transpose_cache is True
 
         hf_config = _TinyGlmConfig(name_or_path='')
         hf_config.quantization_config = {'quant_method': 'mxfp8'}

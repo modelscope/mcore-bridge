@@ -484,6 +484,9 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         mcore_fields = TransformerConfig.__dataclass_fields__
         glm_loop_knobs = {
             'hetereogenous_dist_checkpoint': True,
+            # A loop layer runs twice per forward: TE must accumulate its weight gradient instead of
+            # overwriting it on the first pass.
+            'disable_parameter_transpose_cache': True,
             'dsa_indexer_rotate_activation': True,
             'dsa_indexer_scoring_relu': True,
             'dsa_indexer_k_norm_epsilon': 1e-6,

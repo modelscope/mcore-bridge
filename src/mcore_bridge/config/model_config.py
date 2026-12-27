@@ -146,6 +146,32 @@ def _resolve_dsa_kernel_backend() -> str:
     return 'cudnn'
 
 
+def validate_glm_loop_cp_config(config) -> None:
+    """Validate the context-parallel settings GLM-5.4's loop and DSA attention support.
+
+    Megatron-Core's DSA context parallelism gathers keys across CP ranks and expects the
+    zigzag token layout; the loop's slot state (cycle-0 key/top-k) is stacked along the batch
+    dim before that gather, so it rides the same all-gather path.
+    """
+    if int(getattr(config, 'context_parallel_size', 1) or 1) <= 1:
+        return
+    cp_comm_type = getattr(config, 'cp_comm_type', None)
+    comm_types = cp_comm_type if isinstance(cp_comm_type, (list, tuple)) else [cp_comm_type]
+    if not comm_types or not all(
+            isinstance(kind, str) and kind.replace('_', '').lower() == 'allgather' for kind in comm_types):
+        raise NotImplementedError(
+            "GLM-5.4 loop context parallelism requires cp_comm_type='allgather': megatron-core's DSA CP "
+            f'gathers keys across CP ranks; got cp_comm_type={cp_comm_type!r}.')
+    layouts = {
+        layout
+        for layout in (getattr(config, 'attention_cp_layout', None), getattr(config, 'cp_partition_mode', None))
+        if layout is not None
+    }
+    if layouts and layouts != {'zigzag'}:
+        raise NotImplementedError("GLM-5.4 loop context parallelism supports attention_cp_layout='zigzag' only "
+                                  f"(megatron-core DSA's CP layout); got {sorted(layouts)}.")
+
+
 @dataclass
 class ModelConfig(TransformerConfig):
     mcore_model_type: Optional[str] = None  # Inferred from hf_model_type by default
@@ -514,6 +540,10 @@ class ModelConfig(TransformerConfig):
             raise ValueError(
                 f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
                 '(>= 0.20); older cores only support zigzag layout.')
+        if self.hf_model_type == 'glm_loop' or self.llm_model_type in ('glm_loop', 'glm_loop_text'):
+            # Run after the cp_partition_mode/attention_cp_layout aliases are synced, and before
+            # megatron-core's own assertions so the error names the GLM-5.4 constraint.
+            validate_glm_loop_cp_config(self)
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.
@@ -647,11 +677,13 @@ class ModelConfig(TransformerConfig):
             raise NotImplementedError(
                 'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
                 'do not cross pipeline stages.')
-        if self.context_parallel_size > 1:
-            # Fail before Megatron's cp_comm_type assertion so the reason names the model constraint.
-            raise NotImplementedError(
-                'GLM-5.4 loop requires context_parallel_size=1: two-bank window attention and slot top-k '
-                'sharing are not wired under context parallelism.')
+        if not hasattr(self, 'disable_parameter_transpose_cache'):
+            raise NotImplementedError('GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig field '
+                                      "'disable_parameter_transpose_cache'; upgrade megatron-core.")
+        if not self.disable_parameter_transpose_cache:
+            raise ValueError(
+                'GLM-5.4 loop requires disable_parameter_transpose_cache=True: a loop layer runs twice in one '
+                'forward, and Transformer Engine would overwrite its weight gradient instead of accumulating it.')
 
     def _format_config(self):
         if self.window_size is not None:

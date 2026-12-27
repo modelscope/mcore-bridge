@@ -158,7 +158,7 @@ The following is the list of models supported by MCore-Bridge:
 ### GLM-5.4 (`glm_loop`) V1 notes
 
 - Requires megatron-core >= 0.21. The default MXFP8 checkpoint is not supported in V1; use BF16 weights.
-- Text tower only (vision tensors are ignored with a warning); BF16/FP32 training; `pipeline_model_parallel_size=1`, `context_parallel_size=1`, at most one non-shared MTP step.
+- Text tower only (vision tensors are ignored with a warning); BF16/FP32 training; `pipeline_model_parallel_size=1`; context parallelism (`context_parallel_size > 1`) is supported with `cp_comm_type='allgather'` and the zigzag CP layout; at most one non-shared MTP step.
 - `recompute_granularity` supports `'full'` or `None` (per-slot checkpointing); the DSA indexer is frozen and excluded from LoRA, and `loop_gates` are full-parameter only (not LoRA targets).
 
 

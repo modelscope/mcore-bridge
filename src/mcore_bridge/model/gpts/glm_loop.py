@@ -17,6 +17,7 @@ from megatron.core.transformer.transformer_block import TransformerBlockSubmodul
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import MLAModelConfig
+from mcore_bridge.config.model_config import validate_glm_loop_cp_config
 from mcore_bridge.utils import get_logger
 
 from ..constant import ModelType
@@ -135,10 +136,7 @@ class GlmLoopLoader(ModelLoader):
             raise NotImplementedError(
                 'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
                 'do not cross pipeline stages.')
-        if config.context_parallel_size > 1:
-            raise NotImplementedError(
-                'GLM-5.4 loop requires context_parallel_size=1: two-bank window attention and slot top-k '
-                'sharing are not wired under context parallelism.')
+        validate_glm_loop_cp_config(config)
         if (getattr(config, 'enable_hyper_connections', False) or getattr(config, 'enable_mhc_connections', False)
                 or (getattr(config, 'hc_count', 0) or 0) > 1 or getattr(config, 'runtime_generic_hc', False)):
             raise NotImplementedError('GLM-5.4 loop does not support hyper-connections / mHC; disable them.')

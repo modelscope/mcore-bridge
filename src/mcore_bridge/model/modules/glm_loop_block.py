@@ -33,6 +33,8 @@ from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_
 from torch.utils.checkpoint import checkpoint
 from typing import List, Optional, Set, Union, cast
 
+from mcore_bridge.config.model_config import validate_glm_loop_cp_config
+
 from .glm_loop_attention import SlotContext, glm_loop_dsa_hooks, slot_context
 from .glm_loop_layout import GlmLoopLayout, GlmLoopSlot, build_slot_table, resolve_glm_loop_layout
 from .topk_router import TopKRouter
@@ -138,9 +140,7 @@ class GlmLoopBlock(TransformerBlock):
         if config.pipeline_model_parallel_size > 1:
             raise NotImplementedError('GLM-5.4 loop requires pipeline_model_parallel_size=1: region boundaries and '
                                       'cross-cycle KV banks do not cross pipeline stages.')
-        if config.context_parallel_size > 1:
-            raise NotImplementedError('GLM-5.4 loop requires context_parallel_size=1: cross-slot KV bank and window '
-                                      'shared attention are not wired under context parallelism.')
+        validate_glm_loop_cp_config(config)
         if len(self.layers) != layout.physical_layers:
             raise ValueError(f'GLM-5.4 loop layout expects {layout.physical_layers} physical layers '
                              f'(P={layout.prelude_layers}+L={layout.loop_layers}+C={layout.coda_layers}), '
