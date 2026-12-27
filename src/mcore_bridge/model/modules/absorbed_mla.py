@@ -237,10 +237,15 @@ class AbsorbedMLASelfAttention(McoreAbsorbedMLASelfAttention):
 
         # Core attention computation
         if self.config.experimental_attention_variant == 'dsa':
-            if packed_seq_params is None:
-                packed_seq_params = PackedSeqParams()
-            # for easy injection of rotary_pos_emb (patch)
-            packed_seq_params.rotary_pos_emb = rotary_pos_emb
+            indexer = getattr(self.core_attention, 'indexer', None)
+            # Only the bridge DSAIndexer reads its rope from a packed carrier; Megatron-Core's
+            # indexer (glm_loop) and shared layers with no indexer need the caller's
+            # packed_seq_params untouched (a synthetic non-packed carrier breaks its RoPE length).
+            if getattr(indexer, 'requires_packed_rotary_pos_emb', False):
+                if packed_seq_params is None:
+                    packed_seq_params = PackedSeqParams()
+                # for easy injection of rotary_pos_emb (patch)
+                packed_seq_params.rotary_pos_emb = rotary_pos_emb
             if self.config.llm_model_type == 'glm_moe_dsa':
                 topk_holder = (
                     self.core_attention._get_index_share_topk_holder(packed_seq_params, attention_mask)

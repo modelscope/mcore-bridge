@@ -363,6 +363,153 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         # moe_layer_freq above already encodes mlp_layer_types; keep the generic
         # first_k_dense_replace expansion at the end of this function from overwriting it.
         first_k_dense_replace = None
+    elif hf_model_type == 'glm_loop':
+        # GLM-5.4 LoopLM: DSA sparse attention + MoE with a repeated loop segment (P+L+C
+        # physical layers, P+K*L+C effective slots). See model/modules/glm_loop_layout.py.
+        text_config = getattr(hf_config, 'text_config', None)
+        if text_config is None:
+            raise ValueError('glm_loop config must provide `text_config`.')
+        rope_params = getattr(text_config, 'rope_parameters', None) or getattr(hf_config, 'rope_parameters', None)
+        if not isinstance(rope_params, dict):
+            raise ValueError('glm_loop config must provide `rope_parameters` (dict).')
+        rope_type = rope_params.get('rope_type', 'default')
+        if rope_type != 'default':
+            raise ValueError(f"glm_loop requires rope_type='default', got {rope_type!r}.")
+        extra_rope = sorted(set(rope_params) - {'rope_type', 'rope_theta', 'mrope_section', 'partial_rotary_factor'})
+        if extra_rope:
+            raise NotImplementedError(f'glm_loop V1 does not support rope_parameters keys {extra_rope}.')
+        partial_rotary_factor = rope_params.get('partial_rotary_factor', 1.0)
+        if partial_rotary_factor != 1.0:
+            raise ValueError(f'glm_loop requires partial_rotary_factor=1.0, got {partial_rotary_factor}.')
+        mrope_section = list(rope_params.get('mrope_section') or [])
+        qk_rope_head_dim = int(text_config.qk_rope_head_dim)
+        if len(mrope_section) != 3 or any(section <= 0 for section in mrope_section):
+            raise ValueError(f'glm_loop requires a three-axis positive mrope_section, got {mrope_section}.')
+        if 2 * sum(mrope_section) != qk_rope_head_dim:
+            raise ValueError(f'2 * sum(mrope_section)={2 * sum(mrope_section)} must equal '
+                             f'qk_rope_head_dim={qk_rope_head_dim}.')
+        if getattr(text_config, 'loop_swa_sink', None) not in (None, 0):
+            raise NotImplementedError('glm_loop V1 does not support loop_swa_sink != 0.')
+        if not (getattr(text_config, 'rope_interleave', True)
+                and getattr(text_config, 'indexer_rope_interleave', True)):
+            raise ValueError('glm_loop requires rope_interleave=True and indexer_rope_interleave=True.')
+        layer_types = list(getattr(text_config, 'layer_types', None) or [])
+        if any(kind != 'indexed_attention' for kind in layer_types):
+            raise ValueError(f'glm_loop requires every layer_types entry to be "indexed_attention", got '
+                             f'{sorted(set(layer_types))}.')
+        num_layers = int(text_config.num_hidden_layers)
+        raw_indexer_types = getattr(text_config, 'indexer_types', None)
+        schedule_keys = ('index_topk_pattern', 'index_topk_freq', 'index_skip_topk_offset')
+        if raw_indexer_types is not None:
+            indexer_types = list(raw_indexer_types)
+        elif not any(hasattr(text_config, key) for key in schedule_keys):
+            indexer_types = ['full' if i < 3 or i % 4 == 2 else 'shared' for i in range(num_layers)]
+        elif getattr(text_config, 'index_topk_pattern', None) is not None:
+            pattern = text_config.index_topk_pattern
+            indexer_types = ([{
+                'F': 'full',
+                'S': 'shared'
+            }[c] for c in pattern] if isinstance(pattern, str) else list(pattern))
+        else:
+            freq = max(int(getattr(text_config, 'index_topk_freq', 1) or 1), 1)
+            offset = int(getattr(text_config, 'index_skip_topk_offset', 2))
+            indexer_types = ['full' if (max(i - offset + 1, 0) % freq) == 0 else 'shared' for i in range(num_layers)]
+        if any(kind not in ('full', 'shared') for kind in indexer_types):
+            raise ValueError(f'glm_loop indexer_types entries must be "full" or "shared", '
+                             f'got {sorted(set(indexer_types))}.')
+        raw_mlp_layer_types = getattr(text_config, 'mlp_layer_types', None)
+        if raw_mlp_layer_types is not None:
+            mlp_layer_types = list(raw_mlp_layer_types)
+        else:
+            n_dense = min(int(getattr(text_config, 'first_k_dense_replace', 0) or 0), num_layers)
+            mlp_layer_types = ['dense'] * n_dense + ['sparse'] * (num_layers - n_dense)
+        if len(indexer_types) != num_layers or len(mlp_layer_types) != num_layers:
+            raise ValueError('glm_loop indexer_types / mlp_layer_types must list every physical layer.')
+        n_shared_experts = getattr(text_config, 'n_shared_experts', None)
+        moe_intermediate_size = int(text_config.moe_intermediate_size)
+        res.update(
+            num_layers=num_layers,
+            multi_latent_attention=True,
+            kv_channels=int(text_config.qk_nope_head_dim),
+            qk_head_dim=int(text_config.qk_nope_head_dim),
+            qk_pos_emb_head_dim=qk_rope_head_dim,
+            v_head_dim=int(text_config.v_head_dim),
+            q_lora_rank=int(text_config.q_lora_rank),
+            kv_lora_rank=int(text_config.kv_lora_rank),
+            qk_layernorm=True,
+            add_qkv_bias=False,
+            add_bias_linear=False,
+            swiglu=True,
+            attention_dropout=float(getattr(text_config, 'attention_dropout', 0.0)),
+            layernorm_epsilon=float(text_config.rms_norm_eps),
+            max_position_embeddings=int(text_config.max_position_embeddings),
+            untie_embeddings_and_output_weights=not bool(getattr(text_config, 'tie_word_embeddings', False)),
+            experimental_attention_variant='dsa',
+            dsa_indexer_n_heads=int(text_config.index_n_heads),
+            dsa_indexer_head_dim=int(text_config.index_head_dim),
+            dsa_indexer_topk=int(text_config.index_topk),
+            dsa_indexer_rotary_interleaved=bool(getattr(text_config, 'indexer_rope_interleave', True)),
+            dsa_indexer_topk_freq=1,
+            dsa_indexer_skip_topk_offset=0,
+            dsa_indexer_loss_coeff=0.0,
+            dsa_indexer_use_sparse_loss=False,
+            moe_router_score_function=text_config.scoring_func,
+            moe_router_load_balancing_type='none',
+            moe_router_enable_expert_bias=True,
+            moe_router_dtype='fp32',
+            moe_router_topk_scaling_factor=text_config.routed_scaling_factor,
+            moe_router_pre_softmax=not bool(text_config.norm_topk_prob),
+            moe_ffn_hidden_size=moe_intermediate_size,
+            moe_shared_expert_intermediate_size=(int(n_shared_experts)
+                                                 * moe_intermediate_size if n_shared_experts is not None else None),
+            moe_shared_expert_gate=False,
+            moe_layer_freq='[' + ','.join('0' if kind == 'dense' else '1' for kind in mlp_layer_types) + ']',
+            rotary_base=int(rope_params.get('rope_theta', 8_000_000)),
+            position_embedding_type='mrope',
+            mrope_section=mrope_section,
+            mrope_interleaved=False,
+            glm_loop_mrope=True,
+            glm_loop_prelude_layers=int(text_config.loop_prelude_layers),
+            glm_loop_layers=int(text_config.loop_layers),
+            glm_loop_cycles=int(text_config.loop_cycles),
+            glm_loop_coda_layers=int(text_config.loop_coda_layers),
+            glm_loop_swa_window=int(text_config.loop_swa_window),
+            glm_loop_indexer_types=indexer_types,
+            glm_loop_mlp_layer_types=mlp_layer_types,
+        )
+        # GLM-5.4 indexer (HF GlmLoopIndexer): Hadamard-rotated q/k, ReLU scoring, FP32
+        # LayerNorm(k) eps=1e-6, FP32 weights_proj, MLA-interleaved RoPE, PyTorch DSA backend.
+        # Emit into the config (not post-init) so MegatronConfig validates the resulting values.
+        from megatron.core.transformer.transformer_config import TransformerConfig
+        mcore_fields = TransformerConfig.__dataclass_fields__
+        glm_loop_knobs = {
+            'hetereogenous_dist_checkpoint': True,
+            'dsa_indexer_rotate_activation': True,
+            'dsa_indexer_scoring_relu': True,
+            'dsa_indexer_k_norm_epsilon': 1e-6,
+            'dsa_indexer_k_norm_fp32': True,
+            'dsa_indexer_weights_proj_use_quantization': False,
+            'dsa_indexer_weights_proj_output_dtype': 'fp32',
+            'dsa_indexer_rope_interleaved': bool(getattr(text_config, 'indexer_rope_interleave', True)),
+            'dsa_kernel_backend': 'none',
+        }
+        missing_mcore_fields = sorted(key for key in glm_loop_knobs if key not in mcore_fields)
+        if missing_mcore_fields:
+            raise NotImplementedError(
+                f'GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig fields {missing_mcore_fields}; '
+                'upgrade megatron-core.')
+        res.update(glm_loop_knobs)
+        # Keep partial_rotary_factor unset: `rope.py::_get_dummy_config` then derives the RoPE
+        # head dim from qk_pos_emb_head_dim (64), not kv_channels. partial_rotary_factor=1.0 is
+        # validated above and is the transformers default when the attribute is absent.
+        res.pop('partial_rotary_factor', None)
+        if getattr(text_config, 'n_group', None) in (None, 1):
+            res.pop('moe_router_num_groups', None)
+        if getattr(text_config, 'topk_group', None) in (None, 1):
+            res.pop('moe_router_group_topk', None)
+        # moe_layer_freq already encodes mlp_layer_types; keep the generic
+        # first_k_dense_replace expansion at the end of this function from overwriting it.
+        first_k_dense_replace = None
     elif llm_model_type in {'ernie4_5', 'ernie4_5_moe', 'glm4'}:
         res['rotary_interleaved'] = True
     elif hf_model_type in {'gemma4', 'gemma4_unified'}:

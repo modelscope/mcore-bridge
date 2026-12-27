@@ -10,7 +10,7 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding, RotaryEmbedding
 from megatron.core.models.gpt import GPTModel as McoreGPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import (copy_to_tensor_model_parallel_region,
@@ -183,13 +183,22 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                     config.enable_mhc_connections and config.recompute_granularity == 'selective'
                     and 'mhc' in config.recompute_modules)
         if config.multi_latent_attention:
-            self.rotary_pos_emb = RotaryEmbedding(
-                kv_channels=config.qk_pos_emb_head_dim,
-                rotary_percent=1,
-                rotary_interleaved=config.rotary_interleaved,
-                rotary_base=config.rotary_base,
-                use_cpu_initialization=config.use_cpu_initialization,
-            )
+            if config.position_embedding_type == 'mrope':
+                self.rotary_pos_emb = MultimodalRotaryEmbedding(
+                    kv_channels=config.qk_pos_emb_head_dim,
+                    rotary_percent=1,
+                    rotary_interleaved=config.rotary_interleaved,
+                    rotary_base=config.rotary_base,
+                )
+                self.mrope_section = config.mrope_section
+            else:
+                self.rotary_pos_emb = RotaryEmbedding(
+                    kv_channels=config.qk_pos_emb_head_dim,
+                    rotary_percent=1,
+                    rotary_interleaved=config.rotary_interleaved,
+                    rotary_base=config.rotary_base,
+                    use_cpu_initialization=config.use_cpu_initialization,
+                )
             # save memory
             for i in range(len(self.decoder.layers)):
                 if hasattr(self.decoder.layers[i].self_attention, 'rotary_pos_emb'):
@@ -351,6 +360,7 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                         position_ids,
                         mrope_section=self.mrope_section,
                         mrope_interleaved=self.config.mrope_interleaved,
+                        glm_mrope=getattr(self.config, 'glm_loop_mrope', False),
                     )
                 else:
                     packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'

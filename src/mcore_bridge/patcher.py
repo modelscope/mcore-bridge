@@ -23,6 +23,25 @@ from mcore_bridge.utils import get_logger, is_flash_attn_3_available
 logger = get_logger()
 
 
+def build_glm_mrope_axis_map(mrope_section: List[int]) -> List[int]:
+    """Select one T/H/W axis per rotary frequency pair using GLM's lane order.
+
+    Each lane starts at ``lane % 3`` and advances past exhausted sections. Mirrors
+    vLLM's common ``rotary_embedding/mrope.py::build_glm_mrope_axis_map``.
+    """
+    if (len(mrope_section) != 3 or any(section < 0 for section in mrope_section) or sum(mrope_section) == 0):
+        raise ValueError('GLM MRoPE requires three nonnegative T/H/W sections with a positive sum.')
+    remaining = list(mrope_section)
+    axes = []
+    for lane in range(sum(mrope_section)):
+        axis = lane % 3
+        while remaining[axis] == 0:
+            axis = (axis + 1) % 3
+        axes.append(axis)
+        remaining[axis] -= 1
+    return axes
+
+
 def _patch_flash_attn():
     # flash_attention_3
     if is_flash_attn_3_available():
@@ -170,7 +189,8 @@ def _patch_mrope():
                 packed_seq: bool = False,
                 cp_group=None,
                 *,
-                mrope_interleaved: bool = False) -> torch.Tensor:
+                mrope_interleaved: bool = False,
+                glm_mrope: bool = False) -> torch.Tensor:
         seq = position_ids.to(device=self.inv_freq.device, dtype=self.inv_freq.dtype)
 
         if self.seq_len_interpolation_factor is not None:
@@ -178,7 +198,20 @@ def _patch_mrope():
 
         # shape (3, bs, seq_length, dim)
         freqs = seq[..., None].float() * self.inv_freq
-        if mrope_interleaved:
+        if glm_mrope:
+            if freqs.shape[0] != 3:
+                raise ValueError(f'GLM MRoPE expects three-axis position_ids, got shape '
+                                 f'{tuple(position_ids.shape)}.')
+            axes = build_glm_mrope_axis_map(mrope_section)
+            if len(axes) != freqs.shape[-1]:
+                raise ValueError(f'GLM MRoPE axis map length {len(axes)} must equal the rotary '
+                                 f'frequency count {freqs.shape[-1]}.')
+            axis_index = torch.tensor(axes, dtype=torch.long, device=freqs.device)
+            index = axis_index.view(1, 1, 1, -1).expand(1, *freqs.shape[1:])
+            selected = freqs.gather(0, index).squeeze(0)
+            # First half lanes are duplicated so `_apply_rotary_pos_emb_bshd` sees [f, f].
+            emb = torch.cat((selected, selected), dim=-1)
+        elif mrope_interleaved:
             freqs = apply_interleaved_mrope(freqs, mrope_section)
             emb = torch.cat((freqs, freqs), dim=-1)
         else:

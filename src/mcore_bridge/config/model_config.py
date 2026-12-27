@@ -2,6 +2,7 @@
 import copy
 import os
 import re
+import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
 from megatron.core import mpu
@@ -281,6 +282,16 @@ class ModelConfig(TransformerConfig):
     dsa_indexer_topk_freq: int = 1
     dsa_indexer_skip_topk_offset: int = 0
 
+    # glm_loop: P + L + C physical layers run as P + K*L + C slots; see glm_loop_layout.py.
+    glm_loop_prelude_layers: Optional[int] = None
+    glm_loop_layers: Optional[int] = None
+    glm_loop_cycles: Optional[int] = None
+    glm_loop_coda_layers: Optional[int] = None
+    glm_loop_swa_window: Optional[int] = None
+    glm_loop_indexer_types: Optional[List[str]] = None
+    glm_loop_mlp_layer_types: Optional[List[str]] = None
+    glm_loop_mrope: bool = False
+
     # deepseek-v4
     csa_window_size: int = 128
     csa_compress_ratios: Optional[List[int]] = None
@@ -382,6 +393,8 @@ class ModelConfig(TransformerConfig):
         if self.hf_model_type == 'glm5_next':
             from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
             require_glm5_hybrid()
+        if self.hf_model_type == 'glm_loop' or self.llm_model_type in ('glm_loop', 'glm_loop_text'):
+            self._validate_glm_loop_config()
         if isinstance(self.moe_router_dtype, str) and self.moe_router_dtype.lower() == 'none':
             self.moe_router_dtype = None
         if self.moe_shared_expert_intermediate_size == 0:
@@ -538,6 +551,107 @@ class ModelConfig(TransformerConfig):
             raise ValueError('Multimodal model must specify hf_config.')
         self.is_moe_model = self.num_moe_experts is not None
         self.bridge = self.model_meta.bridge_cls(self)
+
+    def _validate_glm_loop_config(self):
+        required = {
+            'glm_loop_prelude_layers': self.glm_loop_prelude_layers,
+            'glm_loop_layers': self.glm_loop_layers,
+            'glm_loop_cycles': self.glm_loop_cycles,
+            'glm_loop_coda_layers': self.glm_loop_coda_layers,
+            'glm_loop_swa_window': self.glm_loop_swa_window,
+            'glm_loop_indexer_types': self.glm_loop_indexer_types,
+            'glm_loop_mlp_layer_types': self.glm_loop_mlp_layer_types,
+        }
+        missing = [name for name, value in required.items() if value is None]
+        if missing:
+            raise ValueError(f'glm_loop config is missing required fields: {missing}.')
+        prelude, loop = self.glm_loop_prelude_layers, self.glm_loop_layers
+        cycles, coda = self.glm_loop_cycles, self.glm_loop_coda_layers
+        if not (prelude >= 0 and loop > 0 and cycles >= 2 and coda >= 0):
+            raise ValueError(f'invalid GLM Loop layout P={prelude} L={loop} K={cycles} C={coda}.')
+        if prelude + loop + coda != self.num_layers:
+            raise ValueError(f'GLM Loop P+L+C={prelude + loop + coda} must equal num_layers={self.num_layers}.')
+        if self.glm_loop_swa_window <= 0:
+            raise ValueError('glm_loop_swa_window must be positive.')
+        indexer_types = self.glm_loop_indexer_types
+        if len(indexer_types) != self.num_layers:
+            raise ValueError('glm_loop_indexer_types must list every physical layer.')
+        if any(kind not in ('full', 'shared') for kind in indexer_types):
+            raise ValueError('glm_loop_indexer_types entries must be "full" or "shared".')
+        if indexer_types[0] != 'full':
+            raise ValueError('the first GLM Loop layer must run the indexer (indexer_types[0] == "full").')
+        mlp_types = self.glm_loop_mlp_layer_types
+        if len(mlp_types) != self.num_layers:
+            raise ValueError('glm_loop_mlp_layer_types must list every physical layer.')
+        if any(kind not in ('dense', 'sparse') for kind in mlp_types):
+            raise ValueError('glm_loop_mlp_layer_types entries must be "dense" or "sparse".')
+        dense_count = mlp_types.count('dense')
+        if any(kind == 'dense' for kind in mlp_types[dense_count:]):
+            raise ValueError('glm_loop_mlp_layer_types must have every dense layer as a prefix.')
+        if isinstance(self.moe_layer_freq, list) and list(
+                self.moe_layer_freq) != [0 if kind == 'dense' else 1 for kind in mlp_types]:
+            raise ValueError('moe_layer_freq must mirror glm_loop_mlp_layer_types (0 dense, 1 sparse).')
+        mrope_section = self.mrope_section
+        if (not isinstance(mrope_section, (list, tuple)) or len(mrope_section) != 3
+                or any(section <= 0 for section in mrope_section)):
+            raise ValueError('glm_loop requires a three-axis positive mrope_section.')
+        if 2 * sum(mrope_section) != self.qk_pos_emb_head_dim:
+            raise ValueError(f'2 * sum(mrope_section)={2 * sum(mrope_section)} must equal '
+                             f'qk_pos_emb_head_dim={self.qk_pos_emb_head_dim}.')
+        if self.dsa_indexer_topk is None or self.dsa_indexer_topk <= 0:
+            raise ValueError(f'glm_loop requires a positive dsa_indexer_topk, got {self.dsa_indexer_topk}.')
+        if (self.dsa_indexer_head_dim < self.qk_pos_emb_head_dim
+                or self.dsa_indexer_head_dim & (self.dsa_indexer_head_dim - 1)):
+            raise ValueError('glm_loop index_head_dim must be a power of two covering qk_rope_head_dim '
+                             f'(got index_head_dim={self.dsa_indexer_head_dim}, '
+                             f'qk_rope_head_dim={self.qk_pos_emb_head_dim}).')
+        if self.moe_router_num_groups not in (None, 1) or self.moe_router_group_topk not in (None, 1):
+            raise ValueError('glm_loop requires moe_router_num_groups and moe_router_group_topk to be 1.')
+        indexer_knobs = {
+            'dsa_indexer_rotate_activation': True,
+            'dsa_indexer_scoring_relu': True,
+            'dsa_indexer_k_norm_epsilon': 1e-6,
+            'dsa_indexer_k_norm_fp32': True,
+            'dsa_indexer_weights_proj_use_quantization': False,
+            'dsa_indexer_weights_proj_output_dtype': 'fp32',
+            'dsa_indexer_rope_interleaved': bool(self.dsa_indexer_rotary_interleaved),
+        }
+        missing_knobs = [name for name in indexer_knobs if not hasattr(self, name)]
+        if missing_knobs:
+            raise NotImplementedError(
+                f'GLM-5.4 loop requires megatron-core DSA indexer options {missing_knobs}; upgrade megatron-core.')
+        wrong_knobs = {
+            name: getattr(self, name)
+            for name, expected in indexer_knobs.items() if getattr(self, name) != expected
+        }
+        if wrong_knobs:
+            raise ValueError(f'GLM-5.4 loop requires DSA indexer options {indexer_knobs}; got {wrong_knobs}.')
+        if getattr(self, 'mscale', 1.0) != 1.0 or getattr(self, 'mscale_all_dim', 0.0) != 0.0:
+            raise ValueError('glm_loop requires unscaled RoPE (mscale=1.0, mscale_all_dim=0.0).')
+        for name, expected in (('hetereogenous_dist_checkpoint', True), ('dsa_kernel_backend', 'none')):
+            if not hasattr(self, name):
+                raise NotImplementedError(
+                    f'GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig field {name!r}; '
+                    'upgrade megatron-core.')
+            value = getattr(self, name)
+            if value != expected:
+                raise ValueError(f'GLM-5.4 loop requires {name}={expected!r}, got {value!r}.')
+        if self.recompute_granularity not in (None, 'full'):
+            raise NotImplementedError(
+                "GLM-5.4 loop supports recompute_granularity in ('full', None); selective recompute is "
+                'not wired to the slot scheduler.')
+        if self.recompute_granularity == 'full' and self.params_dtype == torch.float32:
+            raise NotImplementedError('GLM-5.4 loop fp32 attention cannot be recomputed with early_stop=False; '
+                                      'use recompute_granularity=None for fp32 audits.')
+        if self.pipeline_model_parallel_size > 1:
+            raise NotImplementedError(
+                'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
+                'do not cross pipeline stages.')
+        if self.context_parallel_size > 1:
+            # Fail before Megatron's cp_comm_type assertion so the reason names the model constraint.
+            raise NotImplementedError(
+                'GLM-5.4 loop requires context_parallel_size=1: two-bank window attention and slot top-k '
+                'sharing are not wired under context parallelism.')
 
     def _format_config(self):
         if self.window_size is not None:
