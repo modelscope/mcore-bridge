@@ -1,12 +1,12 @@
 import re
 import torch
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 # Per-expert packed MoE LoRA keys, e.g.
 # ``base_model.model.model.layers.0.mlp.experts.7.gate_up_proj.lora_A.weight``.
-_PACKED_EXPERT_LORA_RE = re.compile(
-    r'^(?P<prefix>.+\.experts)\.(?P<index>\d+)\.(?P<projection>gate_up_proj|down_proj)\.'
-    r'(?P<factor>lora_A|lora_B)\.weight$')
+_PACKED_EXPERT_LORA_RE = re.compile(r'^(?P<prefix>.+\.experts)\.(?P<index>\d+)\.'
+                                    r'(?P<projection>gate_up_proj|gate_proj|up_proj|down_proj)\.'
+                                    r'(?P<factor>lora_A|lora_B)\.weight$')
 _PER_EXPERT_KEY_RE = re.compile(r'^(?P<prefix>.+\.experts)\.\d+\.')
 _FUSED_EXPERT_LORA_RE = re.compile(r'^(?P<prefix>.+\.experts)(?:\.base_layer)?\.lora_(?P<factor>A|B)\.weight$')
 _PROJECTIONS = ('gate_up_proj', 'down_proj')
@@ -31,6 +31,65 @@ def has_fused_expert_lora(tensors: Dict[str, torch.Tensor]) -> bool:
     return any(_FUSED_EXPERT_LORA_RE.match(name) for name in tensors)
 
 
+def _fold_split_gate_up(tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Rewrite per-expert ``gate_proj``/``up_proj`` LoRA into the ``gate_up_proj`` spelling.
+
+    Some families name the two row halves of the packed fc1 separately while the HF base stores one
+    ``gate_up_proj`` parameter. Megatron's fc1 has ONE lora_A shared by both halves, so the folded
+    pair keeps that A and concatenates the B rows. Halves with different A cannot be expressed by
+    one fused pair, so they are refused instead of silently dropping one half's delta.
+    """
+    groups: Dict[Tuple[str, str, str], Dict[int, str]] = {}
+    for name in tensors:
+        match = _PACKED_EXPERT_LORA_RE.match(name)
+        if match is None or match['projection'] not in ('gate_proj', 'up_proj'):
+            continue
+        groups.setdefault((match['prefix'], match['projection'], match['factor']), {})[int(match['index'])] = name
+    # No gate_proj anywhere means these experts are not the gated pair (nemotron_h keeps up/down).
+    if not any(projection == 'gate_proj' for _, projection, _ in groups):
+        return tensors
+
+    folded = dict(tensors)
+    for prefix in sorted({key[0] for key in groups}):
+        members = {
+            (projection, factor): found
+            for (owner, projection, factor), found in groups.items() if owner == prefix
+        }
+        if not any(projection == 'gate_proj' for projection, _ in members):
+            continue
+        experts = sorted({index for found in members.values() for index in found})
+        if experts != list(range(len(experts))):
+            raise ValueError(f'MoE LoRA for {prefix} must cover experts 0..{len(experts) - 1}, got {experts[:8]}')
+        for index in experts:
+            a_names = [
+                members[(projection, 'lora_A')][index] for projection in ('gate_proj', 'up_proj')
+                if (projection, 'lora_A') in members and index in members[(projection, 'lora_A')]
+            ]
+            if not a_names:
+                raise ValueError(f'MoE LoRA for {prefix} expert {index} carries lora_B but no lora_A')
+            factor_a = tensors[a_names[0]]
+            for other in a_names[1:]:
+                if not torch.equal(factor_a, tensors[other]):
+                    raise ValueError(f'MoE LoRA for {prefix} expert {index}: gate_proj and up_proj must share one '
+                                     'lora_A inside the packed fc1; differing A cannot be folded into one pair')
+            b_names = {
+                projection: members[(projection, 'lora_B')][index]
+                for projection in ('gate_proj', 'up_proj')
+                if (projection, 'lora_B') in members and index in members[(projection, 'lora_B')]
+            }
+            if not b_names:
+                raise ValueError(f'MoE LoRA for {prefix} expert {index} carries lora_A but no lora_B member')
+            reference = tensors[next(iter(b_names.values()))]
+            # A half that was not adapted contributes no delta, the same semantics the load side uses.
+            b_gate = tensors[b_names['gate_proj']] if 'gate_proj' in b_names else torch.zeros_like(reference)
+            b_up = tensors[b_names['up_proj']] if 'up_proj' in b_names else torch.zeros_like(reference)
+            for name in a_names + list(b_names.values()):
+                folded.pop(name, None)
+            folded[f'{prefix}.{index}.gate_up_proj.lora_A.weight'] = factor_a
+            folded[f'{prefix}.{index}.gate_up_proj.lora_B.weight'] = torch.concat([b_gate, b_up], dim=0)
+    return folded
+
+
 def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str, torch.Tensor], bool]:
     """Rewrite per-expert packed MoE LoRA tensors into the fused (3D) layout.
 
@@ -42,6 +101,7 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
     layout this function must produce: ``lora_A`` rows are expert-major (``expert * rank + r``)
     and ``lora_B`` columns are rank-major (``r * num_experts + expert``).
     """
+    tensors = _fold_split_gate_up(tensors)
     groups: Dict[Tuple[str, str, str], Dict[int, str]] = {}
     for name in tensors:
         match = _PACKED_EXPERT_LORA_RE.match(name)
@@ -61,7 +121,10 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
         if (prefix, 'gate_up_proj', 'lora_A') not in groups:
             continue
         names: Dict[Tuple[str, str], Dict[int, str]] = {}
-        for projection in _PROJECTIONS:
+        # Adapting only one of the two projections is a legal LoRA target choice: each projection
+        # present must carry both factors, but the absent one is simply not adapted.
+        projections = [p for p in _PROJECTIONS if any((prefix, p, f) in groups for f in _FACTORS)]
+        for projection in projections:
             for factor in _FACTORS:
                 found = groups.get((prefix, projection, factor))
                 if found is None:
@@ -72,44 +135,43 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
                 names[(projection, factor)] = found
 
         num_experts = len(names[('gate_up_proj', 'lora_A')])
-        gate_up_a = tensors[names[('gate_up_proj', 'lora_A')][0]]
-        gate_up_b = tensors[names[('gate_up_proj', 'lora_B')][0]]
-        down_a = tensors[names[('down_proj', 'lora_A')][0]]
-        down_b = tensors[names[('down_proj', 'lora_B')][0]]
-        rank = gate_up_a.shape[0]
-        if not (gate_up_b.shape[1] == rank and down_a.shape[0] == rank and down_b.shape[1] == rank):
-            raise ValueError(f'MoE LoRA for {prefix} mixes ranks: gate_up A {tuple(gate_up_a.shape)}, '
-                             f'gate_up B {tuple(gate_up_b.shape)}, down A {tuple(down_a.shape)}, '
-                             f'down B {tuple(down_b.shape)}')
+        rank = tensors[names[('gate_up_proj', 'lora_A')][0]].shape[0]
+        for (projection, factor), found in names.items():
+            if len(found) != num_experts:
+                raise ValueError(f'MoE LoRA for {prefix} adapts {projection} on {len(found)} experts '
+                                 f'but gate_up_proj on {num_experts}')
+            shape = tensors[found[0]].shape
+            inner = shape[0] if factor == 'lora_A' else shape[1]
+            if inner != rank:
+                raise ValueError(f'MoE LoRA for {prefix} mixes ranks: {projection}.{factor} {tuple(shape)} '
+                                 f'has inner dim {inner}, expected {rank}')
 
-        stacked = {
-            ('gate_up_proj', 'lora_A'):
-            torch.empty((num_experts, rank, gate_up_a.shape[1]), dtype=gate_up_a.dtype, device=gate_up_a.device),
-            ('gate_up_proj', 'lora_B'):
-            torch.empty((gate_up_b.shape[0], rank, num_experts), dtype=gate_up_b.dtype, device=gate_up_b.device),
-            ('down_proj', 'lora_A'):
-            torch.empty((num_experts, rank, down_a.shape[1]), dtype=down_a.dtype, device=down_a.device),
-            ('down_proj', 'lora_B'):
-            torch.empty((down_b.shape[0], rank, num_experts), dtype=down_b.dtype, device=down_b.device),
-        }
-        for index in range(num_experts):
-            stacked[('gate_up_proj', 'lora_A')][index] = fused.pop(names[('gate_up_proj', 'lora_A')][index])
-            stacked[('gate_up_proj', 'lora_B')][:, :, index] = fused.pop(names[('gate_up_proj', 'lora_B')][index])
-            stacked[('down_proj', 'lora_A')][index] = fused.pop(names[('down_proj', 'lora_A')][index])
-            stacked[('down_proj', 'lora_B')][:, :, index] = fused.pop(names[('down_proj', 'lora_B')][index])
+        stacked: Dict[Tuple[str, str], torch.Tensor] = {}
+        for projection in projections:
+            a = tensors[names[(projection, 'lora_A')][0]]
+            b = tensors[names[(projection, 'lora_B')][0]]
+            stacked[(projection, 'lora_A')] = torch.empty((num_experts, rank, a.shape[1]),
+                                                          dtype=a.dtype,
+                                                          device=a.device)
+            stacked[(projection, 'lora_B')] = torch.empty((b.shape[0], rank, num_experts),
+                                                          dtype=b.dtype,
+                                                          device=b.device)
+            for index in range(num_experts):
+                stacked[(projection, 'lora_A')][index] = fused.pop(names[(projection, 'lora_A')][index])
+                stacked[(projection, 'lora_B')][:, :, index] = fused.pop(names[(projection, 'lora_B')][index])
 
         leftover = [name for name in fused if _PER_EXPERT_KEY_RE.match(name) and name.startswith(prefix + '.')]
         if leftover:
             raise ValueError(f'{prefix} mixes packed and split per-expert MoE LoRA layouts, e.g. {leftover[:2]}')
 
-        fused[f'{prefix}.base_layer.lora_A.weight'] = stacked[('gate_up_proj',
-                                                               'lora_A')].reshape(rank * num_experts, -1)
-        fused[f'{prefix}.base_layer.lora_B.weight'] = stacked[('gate_up_proj',
-                                                               'lora_B')].reshape(gate_up_b.shape[0],
-                                                                                  rank * num_experts)
-        fused[f'{prefix}.lora_A.weight'] = stacked[('down_proj', 'lora_A')].reshape(rank * num_experts, -1)
-        down_b_stacked = stacked[('down_proj', 'lora_B')]
-        fused[f'{prefix}.lora_B.weight'] = down_b_stacked.reshape(down_b.shape[0], rank * num_experts)
+        # A wrapper PEFT puts around gate_up_proj becomes the base_layer of the down_proj wrapper.
+        infix = {'gate_up_proj': '.base_layer', 'down_proj': ''}
+        for projection in projections:
+            a_stacked = stacked[(projection, 'lora_A')]
+            b_stacked = stacked[(projection, 'lora_B')]
+            fused[f'{prefix}{infix[projection]}.lora_A.weight'] = a_stacked.reshape(rank * num_experts, -1)
+            fused[f'{prefix}{infix[projection]}.lora_B.weight'] = b_stacked.reshape(b_stacked.shape[0],
+                                                                                    rank * num_experts)
         did_fuse = True
 
     return fused, did_fuse
@@ -125,22 +187,25 @@ def split_fused_expert_lora(tensors: Dict[str, torch.Tensor], num_experts: int) 
     prefixes = sorted({match['prefix'] for name in tensors if (match := _FUSED_EXPERT_LORA_RE.match(name))})
     for prefix in prefixes:
         pair = {}
-        for wrapper, factor in _FUSED_PARAMETER:
-            name = f'{prefix}{wrapper}.lora_{factor}.weight'
-            if name not in fused:
-                raise ValueError(f'fused MoE LoRA for {prefix} is missing {name}')
-            tensor = fused.pop(name)
-            pair[(_FUSED_PARAMETER[(wrapper, factor)], f'lora_{factor}')] = (
-                tensor.load() if hasattr(tensor, 'load') else tensor)
+        # Mirror fuse: only the adapted projections are present, each still carrying both factors.
+        wrappers = [w for w in ('.base_layer', '') if any(f'{prefix}{w}.lora_{f}.weight' in fused for f in ('A', 'B'))]
+        for wrapper in wrappers:
+            for factor in ('A', 'B'):
+                name = f'{prefix}{wrapper}.lora_{factor}.weight'
+                if name not in fused:
+                    raise ValueError(f'fused MoE LoRA for {prefix} is missing {name}')
+                tensor = fused.pop(name)
+                pair[(_FUSED_PARAMETER[(wrapper, factor)], f'lora_{factor}')] = (
+                    tensor.load() if hasattr(tensor, 'load') else tensor)
         if num_experts is None or num_experts <= 0:
             raise ValueError(f'fused MoE LoRA for {prefix} needs the model\'s expert count to be split, '
                              f'got {num_experts}')
-        gate_up_a = pair[('gate_up_proj', 'lora_A')]
-        rank, remainder = divmod(gate_up_a.shape[0], num_experts)
+        reference_a = next(value for (_, factor), value in pair.items() if factor == 'lora_A')
+        rank, remainder = divmod(reference_a.shape[0], num_experts)
         if remainder or rank == 0:
-            raise ValueError(f'fused MoE LoRA for {prefix}: lora_A has {gate_up_a.shape[0]} rows, which is not a '
+            raise ValueError(f'fused MoE LoRA for {prefix}: lora_A has {reference_a.shape[0]} rows, which is not a '
                              f'multiple of the {num_experts} experts')
-        for projection in _PROJECTIONS:
+        for projection in [p for p in _PROJECTIONS if (p, 'lora_A') in pair]:
             factor_a = pair[(projection, 'lora_A')]
             factor_b = pair[(projection, 'lora_B')]
             # rows of lora_A: expert * rank + r; columns of lora_B [rows, rank, experts]: r * num_experts + expert
@@ -161,3 +226,22 @@ def fused_expert_lora_parameters(tensors: Dict[str, torch.Tensor]) -> Dict[str, 
             wrapper = '.base_layer' if '.base_layer.' in name else ''
             parameters[name] = f'{match["prefix"]}.{_FUSED_PARAMETER[(wrapper, match["factor"])]}'
     return parameters
+
+
+def peft_mount_scope(saved_keys) -> Dict[str, List[str]]:
+    """The PEFT mount scope an adapter file declares, so reloading injects nothing it does not carry.
+
+    A fused expert pair is declared through ``target_parameters``; naming its owner module in
+    ``target_modules`` too makes peft refuse the mount (target_parameter/target_module collision).
+    """
+    fused = fused_expert_lora_parameters(saved_keys)
+    modules, parameters = set(), set()
+    for parameter in fused.values():
+        parameters.add(parameter.replace('base_model.model.', '', 1))
+    for key in saved_keys:
+        if key in fused:
+            continue
+        match = re.match(r'^(?P<module>.+)\.lora(?:_embedding)?_A\.weight$', key)
+        if match:
+            modules.add(match['module'].replace('base_model.model.', '', 1))
+    return {'target_modules': sorted(modules), 'target_parameters': sorted(parameters)}
