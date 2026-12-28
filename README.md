@@ -128,7 +128,7 @@ The following is the list of models supported by MCore-Bridge:
 | -------- | ------------------------------------------------------------ |
 | Qwen     | qwen2, qwen2_moe<br />qwen3, qwen3_moe, qwen3_next |
 | DeepSeek | deepseek_v3, deepseek_v32, deepseek_v4                        |
-| GLM      | glm4, glm4_moe, glm4_moe_lite<br />glm_moe_dsa, glm_loop |
+| GLM      | glm4, glm4_moe, glm4_moe_lite<br />glm_moe_dsa |
 | MiniMax  | minimax_m2                                                   |
 | Kimi     | kimi_k2                                             |
 | Bailing  | bailing_moe, bailing_hybrid                             |
@@ -147,7 +147,7 @@ The following is the list of models supported by MCore-Bridge:
 | Qwen     | qwen2_vl, qwen2_5_vl, qwen2_5_omni<br />qwen3_vl, qwen3_vl_moe, qwen3_omni_moe, qwen3_asr<br />qwen3_5, qwen3_5_moe |
 | Thinking Machines | inkling2_loop (Inkling-2-Mini) |
 | Gemma     | gemma4, gemma4_unified                                   |
-| GLM      | glm4v, glm4v_moe |
+| GLM      | glm4v, glm4v_moe, glm_loop |
 | Kimi     | kimi_vl, kimi_k25                                   |
 | OpenBMB  | minicpmv4_6                                       |
 | InternVL | internvl_chat, internvl                           |
@@ -158,7 +158,9 @@ The following is the list of models supported by MCore-Bridge:
 ### GLM-5.4 (`glm_loop`) V1 notes
 
 - Requires megatron-core >= 0.21. The default MXFP8 checkpoint is not supported in V1; use BF16 weights.
-- Text tower only (vision tensors are ignored with a warning); BF16/FP32 training; `pipeline_model_parallel_size=1`; context parallelism (`context_parallel_size > 1`) is supported with `cp_comm_type='allgather'` and the zigzag CP layout; at most one non-shared MTP step.
+- Multimodal (image + video): the vision tower is the HF `Glm5NextVisionModel` with the SwiGLU clamp disabled (`swiglu_limit=inf`) and the merger norm eps taken from `vision_config.rms_norm_eps`; weights map from `model.visual.*`. Pass `language_model_only=True` to train the text tower only (vision weights are ignored with a warning).
+- Full-parameter training updates the vision tower (pass `freeze_vit=True` / `freeze_aligner=True` to freeze it); LoRA freezes the vision tower and adapts only the text tower. The text tower uses 3-D MRoPE positions (also for the DSA indexer and the MTP head).
+- BF16/FP32 training; `pipeline_model_parallel_size=1`; context parallelism (`context_parallel_size > 1`) is supported with `cp_comm_type='allgather'` and the zigzag CP layout; at most one non-shared MTP step.
 - `recompute_granularity` supports `'full'` or `None` (per-slot checkpointing); the DSA indexer is frozen and excluded from LoRA, and `loop_gates` are full-parameter only (not LoRA targets).
 
 

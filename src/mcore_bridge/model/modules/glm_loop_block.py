@@ -173,6 +173,7 @@ class GlmLoopBlock(TransformerBlock):
             window=self.config.glm_loop_swa_window,
             shared_topk=shared_topk,
             bank_key=bank_key,
+            mrope_rotary_pos_emb=layer_kwargs.get('rotary_pos_emb'),
         )
 
         def run(hidden):
@@ -238,6 +239,14 @@ class GlmLoopBlock(TransformerBlock):
             padding_mask = kwargs.pop('padding_mask', None)
         else:
             kwargs.pop('padding_mask', None)
+        position_ids = kwargs.pop('position_ids', None)
+        if position_ids is not None and position_ids.ndim == 3:
+            # 3-D MRoPE coordinates drive rotary positions only; loop masks and the two-bank
+            # window use sequence-token offsets derived from packed/CP layouts.
+            raise NotImplementedError('GLM-5.4 loop passes MRoPE positions only as rotary_pos_emb; do not forward 3D '
+                                      'position_ids to the decoder block.')
+        if position_ids is not None:
+            kwargs['position_ids'] = position_ids
 
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()

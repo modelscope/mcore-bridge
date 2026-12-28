@@ -17,6 +17,7 @@ import contextvars
 import torch
 from dataclasses import dataclass, field
 from megatron.core.transformer.experimental_attention_variant import dsa, dsa_masking
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer as McoreDSAIndexer
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention as McoreDSAttention
 from typing import Optional
 
@@ -41,16 +42,56 @@ class SlotContext:
     local_key: Optional[torch.Tensor] = None  # this slot's local key before bank stacking
     attended_topk: Optional[torch.Tensor] = None  # top-k this slot's sparse attention attended
     used_two_bank: bool = False
+    mrope_rotary_pos_emb: Optional[torch.Tensor] = None  # GLM MRoPE table for the layer's indexer
     topk_holder: dict = field(default_factory=dict)
     topk_length_holder: dict = field(default_factory=dict)
 
 
 _CURRENT_SLOT_CTX: contextvars.ContextVar[Optional[SlotContext]] = contextvars.ContextVar(
     'glm_loop_slot_context', default=None)
+# The MTP head is a plain DSA layer outside the slot scheduler; it receives the main model's
+# MRoPE rotary table and exposes it to its indexer through this context.
+_CURRENT_MTP_MROPE: contextvars.ContextVar[Optional[torch.Tensor]] = contextvars.ContextVar(
+    'glm_loop_mtp_mrope', default=None)
 
 
 def current_slot_context() -> Optional[SlotContext]:
     return _CURRENT_SLOT_CTX.get()
+
+
+def current_mtp_mrope() -> Optional[torch.Tensor]:
+    return _CURRENT_MTP_MROPE.get()
+
+
+@contextlib.contextmanager
+def mtp_mrope_context(mrope_rotary_pos_emb: Optional[torch.Tensor]):
+    token = _CURRENT_MTP_MROPE.set(mrope_rotary_pos_emb)
+    try:
+        yield
+    finally:
+        _CURRENT_MTP_MROPE.reset(token)
+
+
+class GlmLoopDSAIndexer(McoreDSAIndexer):
+    """Megatron-Core DSA indexer using the layer's GLM MRoPE rotary table.
+
+    Megatron-Core's indexer builds its own 1-D RoPE from the sequence length. GLM-5.4's indexer
+    rotates Q/K with the same 3-D MRoPE position embeddings as attention (image/video tokens have
+    T/H/W coordinates), so the slot scheduler passes the layer's rotary table in ``SlotContext``
+    and the MTP head passes its table through :func:`mtp_mrope_context`.
+    """
+
+    def _apply_rope(self, x, rotary_pos_emb, mscale, cu_seqlens=None, cp_group=None):
+        ctx = current_slot_context()
+        mrope = None if ctx is None else ctx.mrope_rotary_pos_emb
+        if mrope is None:
+            mrope = _CURRENT_MTP_MROPE.get()
+        if mrope is not None:
+            if mrope.shape[0] != x.shape[0]:
+                raise RuntimeError(f'GLM-5.4 MRoPE rotary table has {mrope.shape[0]} rows but indexer input has '
+                                   f'{x.shape[0]} tokens.')
+            rotary_pos_emb = mrope
+        return super()._apply_rope(x, rotary_pos_emb, mscale, cu_seqlens=cu_seqlens, cp_group=cp_group)
 
 
 @contextlib.contextmanager
@@ -438,7 +479,7 @@ def glm_loop_dsa_hooks():
         native = original_rotate if getattr(dsa, 'hadamard_transform', None) is not None else None
 
         def rotate_activation(x):
-            if current_slot_context() is None:
+            if current_slot_context() is None and _CURRENT_MTP_MROPE.get() is None:
                 return original_rotate(x)
             # Fast kernel only accepts bf16 (Megatron asserts); FP32 audits use the torch butterflies.
             if native is not None and x.dtype == torch.bfloat16:

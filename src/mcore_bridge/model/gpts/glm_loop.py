@@ -1,10 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""GLM-5.4 LoopLM (HF ``glm_loop``): bridge, loader and registration.
+"""GLM-5.4 LoopLM (HF ``glm_loop``): bridge, loader, vision tower and registration.
 
 The checkpoint stores its text tower under ``model.language_model.`` (multimodal layout) with
 the vision tower under ``model.visual.`` and the MTP head as decoder layer index ``num_layers``.
-V1 builds the text tower only (``visual_cls`` is unset), ignores ``model.visual.*`` with a
-warning, and runs the physical decoder layers through :class:`GlmLoopBlock`.
+The vision tower reuses the GLM-5.3-Flash layout with ordinary unclamped SwiGLU; text-only runs
+use ``language_model_only=True`` and ignore ``model.visual.*`` with a warning. The physical
+decoder layers run through :class:`GlmLoopBlock`.
 """
 import torch
 import torch.distributed as dist
@@ -21,11 +22,166 @@ from mcore_bridge.config.model_config import validate_glm_loop_cp_config
 from mcore_bridge.utils import get_logger
 
 from ..constant import ModelType
-from ..modules.glm_loop_attention import GlmLoopDSAttention
+from ..mm_gpts.utils import HuggingFaceVit
+from ..modules.glm_loop_attention import GlmLoopDSAIndexer, GlmLoopDSAttention, glm_loop_dsa_hooks, mtp_mrope_context
 from ..modules.glm_loop_block import GlmLoopBlock, GlmLoopHybridRMSNorm
 from ..register import ModelLoader, ModelMeta, register_model
 
 logger = get_logger()
+
+
+class GlmLoopVit(HuggingFaceVit):
+    """GLM-5.4 vision tower (GLM-5.3-Flash layout, ordinary unclamped SwiGLU)."""
+
+    module_mapping = {'model.visual': 'visual'}
+    _vision_tower = ['visual']
+    _aligner = ['visual.merger']
+    media_input_keys = ('pixel_values', 'pixel_values_videos')
+
+    def prepare_model(self, hf_config):
+        from transformers import Glm5NextVisionConfig, Glm5NextVisionModel
+
+        vision_config = getattr(hf_config, 'vision_config', None)
+        if vision_config is None:
+            raise ValueError('GLM-5.4 multimodal requires hf_config.vision_config; pass '
+                             'language_model_only=True for a text-only run.')
+        if hasattr(vision_config, 'to_dict'):
+            raw = vision_config.to_dict()
+        else:
+            raw = dict(vision_config)
+        eps = float(raw.get('rms_norm_eps', 1e-5))
+        for key in ('model_type', 'transformers_version', '_name_or_path'):
+            raw.pop(key, None)
+        # GLM-5.4 vision MLP/merger use plain SwiGLU; Glm5NextVisionConfig defaults to a 10.0
+        # clamp, so disable it with an infinite bound (exact no-op clamp in the model's forward).
+        raw['swiglu_limit'] = float('inf')
+        config = Glm5NextVisionConfig(**raw)
+        self.visual = Glm5NextVisionModel._from_config(config, attn_implementation='sdpa')
+        self.visual.merger.post_projection_norm.eps = eps
+
+    def prepare_language_model(self, hf_config):
+        self.visual = None
+
+    def get_inputs_embeds_language_model(self, inputs_embeds, **kwargs):
+        if kwargs.get('pixel_values') is not None or kwargs.get('pixel_values_videos') is not None:
+            raise ValueError('GLM-5.4 language_model_only=True rejects image/video inputs; '
+                             'set language_model_only=False for multimodal training.')
+        token_types = kwargs.get('mm_token_type_ids')
+        if token_types is not None and bool((token_types != 0).any()):
+            raise ValueError('GLM-5.4 language_model_only=True rejects multimodal placeholders.')
+        return inputs_embeds
+
+    def _modality_masks(self, input_ids, kwargs):
+        image_token_id = getattr(self.hf_config, 'image_token_id', None)
+        video_token_id = getattr(self.hf_config, 'video_token_id', None)
+        video_start = getattr(self.hf_config, 'video_start_token_id', None)
+        video_end = getattr(self.hf_config, 'video_end_token_id', None)
+        token_types = kwargs.get('mm_token_type_ids')
+        if token_types is not None:
+            if token_types.shape != input_ids.shape:
+                raise ValueError('mm_token_type_ids must match input_ids for vision embedding.')
+            token_types = token_types.to(device=input_ids.device)
+            if bool(((token_types != 0) & (token_types != 1) & (token_types != 2)).any()):
+                raise ValueError('Unsupported vision modality type in mm_token_type_ids.')
+            image_mask = token_types == 1
+            video_mask = token_types == 2
+            if image_token_id is not None and bool((image_mask & (input_ids != image_token_id)).any()):
+                raise ValueError('Image modality type disagrees with the image placeholder token id.')
+            if image_token_id is not None or video_token_id is not None:
+                allowed = torch.zeros_like(video_mask)
+                if image_token_id is not None:
+                    allowed |= input_ids == image_token_id
+                if video_token_id is not None:
+                    allowed |= input_ids == video_token_id
+                if bool((video_mask & ~allowed).any()):
+                    raise ValueError('Video modality type disagrees with the placeholder token id.')
+            return image_mask, video_mask
+        if image_token_id is None:
+            raise ValueError('GLM-5.4 vision embedding requires hf_config.image_token_id.')
+        mm_mask = input_ids == image_token_id
+        if video_token_id is not None:
+            video_mask = input_ids == video_token_id
+        else:
+            video_mask = torch.zeros_like(mm_mask)
+        if video_start is not None and video_end is not None:
+            in_video = (input_ids == video_start).cumsum(-1) > (input_ids == video_end).cumsum(-1)
+            video_mask = video_mask | (mm_mask & in_video)
+            image_mask = mm_mask & ~in_video
+        else:
+            image_mask = mm_mask
+        return image_mask, video_mask
+
+    @staticmethod
+    def _flatten_video_grid(video_grid_thw):
+        # GLM-5.4 separates video frames with timestamps: each frame is its own (1, h, w) grid.
+        t = video_grid_thw[:, 0]
+        hw = video_grid_thw[:, 1:]
+        flattened_hw = torch.repeat_interleave(hw, t, dim=0)
+        ones = video_grid_thw.new_ones(flattened_hw.shape[0], 1)
+        return torch.cat([ones, flattened_hw], dim=1)
+
+    def get_inputs_embeds(self, inputs_embeds, **kwargs):
+        input_ids = kwargs.get('input_ids')
+        if input_ids is None:
+            raise ValueError('GLM-5.4 vision embedding requires input_ids.')
+        image_mask, video_mask = self._modality_masks(input_ids, kwargs)
+        pixel_values = kwargs.get('pixel_values')
+        pixel_values_videos = kwargs.get('pixel_values_videos')
+        image_grid_thw = kwargs.get('image_grid_thw')
+        video_grid_thw = kwargs.get('video_grid_thw')
+        has_image = bool(image_mask.any())
+        has_video = bool(video_mask.any())
+        if has_image and (pixel_values is None or image_grid_thw is None):
+            raise ValueError('Image placeholders require pixel_values and image_grid_thw.')
+        if has_video and (pixel_values_videos is None or video_grid_thw is None):
+            raise ValueError('Video placeholders require pixel_values_videos and video_grid_thw.')
+        if (pixel_values is not None and not has_image) or (pixel_values_videos is not None and not has_video):
+            raise ValueError('Vision media provided without matching placeholder tokens.')
+        dtype = self.visual.dtype
+        if not has_image and not has_video:
+            vision_config = self._get_vision_config(self.hf_config)
+            hidden_size = vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2
+            dummy = torch.zeros(16 * 16, hidden_size, dtype=dtype, device=input_ids.device)
+            features = self.visual(dummy, grid_thw=input_ids.new_tensor([[1, 16, 16]]))
+            if hasattr(features, 'pooler_output'):
+                features = features.pooler_output
+            return inputs_embeds + features.mean().to(device=inputs_embeds.device) * 0.
+        grids = []
+        pixels = []
+        if has_image:
+            grids.append(image_grid_thw)
+            pixels.append(pixel_values)
+        if has_video:
+            grids.append(self._flatten_video_grid(video_grid_thw))
+            pixels.append(pixel_values_videos)
+        grid_thw = torch.cat(grids, dim=0)
+        pixel_mixed = pixels[0] if len(pixels) == 1 else torch.cat(pixels, dim=0)
+        embeds = self.visual(pixel_mixed.type(dtype), grid_thw=grid_thw)
+        if hasattr(embeds, 'pooler_output'):
+            embeds = embeds.pooler_output
+        merge = getattr(self.hf_config.vision_config, 'spatial_merge_size', 2)**2
+        n_image = int(image_mask.sum().item())
+        n_video = int(video_mask.sum().item())
+        expected = int((grid_thw.prod(dim=-1) // merge).sum().item())
+        if embeds.shape[0] != expected or expected != n_image + n_video:
+            raise ValueError(f'Vision feature count {embeds.shape[0]} (grid {expected}) does not match '
+                             f'placeholder counts image={n_image}, video={n_video}.')
+        if has_image and has_video:
+            image_embeds = embeds[:n_image]
+            video_embeds = embeds[n_image:]
+        elif has_image:
+            image_embeds, video_embeds = embeds, None
+        else:
+            image_embeds, video_embeds = None, embeds
+        if image_embeds is not None:
+            mask = image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(device=inputs_embeds.device)
+            inputs_embeds = inputs_embeds.masked_scatter(
+                mask, image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        if video_embeds is not None:
+            mask = video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(device=inputs_embeds.device)
+            inputs_embeds = inputs_embeds.masked_scatter(
+                mask, video_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        return inputs_embeds
 
 
 class GlmLoopBridge(MultimodalGPTBridge):
@@ -92,18 +248,42 @@ class GlmLoopBridge(MultimodalGPTBridge):
 
     def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
         if to_mcore:
-            visual_keys = [key for key in hf_state_dict if key.startswith(('model.visual.', 'visual.'))]
-            if visual_keys:
-                logger.warning_once(
-                    f'Ignoring {len(visual_keys)} vision tower tensors (model.visual.*): GLM-5.4 V1 supports the '
-                    'text tower only.')
-                hf_state_dict = {
-                    key: value
-                    for key, value in hf_state_dict.items() if not key.startswith(('model.visual.', 'visual.'))
-                }
+            if getattr(self.config, 'language_model_only', False):
+                visual_keys = [key for key in hf_state_dict if key.startswith(('model.visual.', 'visual.'))]
+                if visual_keys:
+                    logger.warning_once(f'Ignoring {len(visual_keys)} vision tower tensors (model.visual.*): '
+                                        'language_model_only=True builds the text tower only.')
+                    hf_state_dict = {
+                        key: value
+                        for key, value in hf_state_dict.items() if not key.startswith(('model.visual.', 'visual.'))
+                    }
             if not getattr(self.config, 'mtp_num_layers', None):
                 hf_state_dict = self._filter_mtp_layer(hf_state_dict)
         return super()._convert_hf_state_dict(hf_state_dict, to_mcore)
+
+
+def _bind_mtp_mrope(mtp_layer) -> None:
+    """Hand the main model's 3-D MRoPE table to the MTP head's DSA indexer.
+
+    The MTP layer is a plain DSA layer (not a loop slot), so its indexer receives no slot
+    context. Wrap the projection + transformer-layer call, whose ``rotary_pos_emb`` argument is
+    replayed by activation recompute too, and expose that table via ``mtp_mrope_context``.
+    """
+    if getattr(mtp_layer, '_glm_loop_mrope_bound', False) or not hasattr(mtp_layer, '_proj_and_transformer_layer'):
+        return
+    origin = mtp_layer._proj_and_transformer_layer
+
+    def proj_and_transformer_layer(*args, **kwargs):
+        mrope = kwargs.get('rotary_pos_emb')
+        if mrope is None and len(args) > 6:
+            mrope = args[6]
+        if mrope is None:
+            raise RuntimeError('GLM-5.4 MTP layer requires a rotary_pos_emb (3-D MRoPE table).')
+        with mtp_mrope_context(mrope), glm_loop_dsa_hooks():
+            return origin(*args, **kwargs)
+
+    mtp_layer._proj_and_transformer_layer = proj_and_transformer_layer
+    mtp_layer._glm_loop_mrope_bound = True
 
 
 class GlmLoopLoader(ModelLoader):
@@ -129,6 +309,16 @@ class GlmLoopLoader(ModelLoader):
         if (config.fp8 or config.fp4 or getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False)):
             raise NotImplementedError(
                 'GLM-5.4 loop V1 supports BF16/FP32 only; disable fp8/fp4 and fp8_param/fp4_param.')
+        if getattr(config, 'is_multimodal', False) and not getattr(config, 'language_model_only', False):
+            vision_config = getattr(getattr(config, 'hf_config', None), 'vision_config', None)
+            if vision_config is None:
+                raise ValueError('GLM-5.4 multimodal requires hf_config.vision_config; pass '
+                                 'language_model_only=True for a text-only run.')
+            required_vision = ('hidden_size', 'depth', 'out_hidden_size', 'spatial_merge_size', 'patch_size',
+                               'temporal_patch_size', 'image_size')
+            missing_vision = [name for name in required_vision if getattr(vision_config, name, None) is None]
+            if missing_vision:
+                raise ValueError(f'GLM-5.4 vision_config is missing required fields {missing_vision}.')
         if config.dsa_indexer_loss_coeff:
             raise NotImplementedError(
                 'GLM-5.4 loop V1 has no DSA indexer auxiliary loss; use dsa_indexer_loss_coeff=0.')
@@ -158,10 +348,14 @@ class GlmLoopLoader(ModelLoader):
             raise ValueError('glm_loop indexer_types / mlp_layer_types must list every physical layer.')
 
     def _replace_dsa_indexer(self, layer_specs):
-        # Keep Megatron-Core's DSAIndexer: it honors rotate_activation / scoring_relu /
-        # k_norm_fp32 / weights_proj dtype / interleaved rope, whereas the bridge DSAIndexer
-        # hardcodes its own GLM-5.3 (no-Hadamard, fp32 weights_proj) indexer contract.
-        return None
+        # Use Megatron-Core's DSAIndexer behavior (rotate_activation / scoring_relu / k_norm_fp32 /
+        # weights_proj dtype / interleaved rope) through our subclass, which also applies the
+        # layer's GLM MRoPE rotary table when a loop slot context is active.
+        for layer_spec in layer_specs:
+            core_attention = layer_spec.submodules.self_attention.submodules.core_attention
+            core_submodules = getattr(core_attention, 'submodules', None)
+            if core_submodules is not None and getattr(core_submodules, 'indexer', None) is not None:
+                core_submodules.indexer.module = GlmLoopDSAIndexer
 
     def _build_decoder_layer_specs(self):
         self._validate_config()
@@ -248,6 +442,7 @@ class GlmLoopLoader(ModelLoader):
                     raise RuntimeError(
                         'GLM-5.4 MTP inner layer must use plain Megatron DSAttention with its own indexer.')
                 core.indexer.requires_grad_(False)
+                _bind_mtp_mrope(mtp_layer)
         super().post_build_model(model)
 
 
@@ -256,6 +451,7 @@ register_model(
         ModelType.glm_loop,
         ['glm_loop'],
         bridge_cls=GlmLoopBridge,
+        visual_cls=GlmLoopVit,
         loader=GlmLoopLoader,
         config_cls=MLAModelConfig,
         mtp_prefix='model.layers',

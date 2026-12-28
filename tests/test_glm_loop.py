@@ -138,7 +138,8 @@ def _values(hf_config=None, **overrides):
         fp16=False,
         perform_initialization=True,
         use_cpu_initialization=False,
-        overlap_p2p_comm=False)
+        overlap_p2p_comm=False,
+        language_model_only=True)
     values.update(overrides)
     return values
 
@@ -147,6 +148,10 @@ def _build_model(**overrides):
     cfg = MLAModelConfig(**_values(**overrides))
     (model, ) = get_mcore_model(cfg)
     return cfg, model.cuda()
+
+
+def _lm(model):
+    return model.language_model if hasattr(model, 'language_model') else model
 
 
 def _forward(model, inputs):
@@ -179,12 +184,12 @@ def test_tiny_forward_backward_export_and_reload(tmp_path):
         loss = logits.float().square().mean()
         loss.backward()
 
-        gates = model.decoder.loop_gates
+        gates = _lm(model).decoder.loop_gates
         assert all(g.weight.grad is not None and g.weight.grad.norm() > 0 for g in gates)
         expert = next(p for n, p in model.named_parameters() if '.layers.2.mlp.experts.' in n and 'weight0' in n)
         assert expert.grad is not None and expert.grad.norm() > 0
         assert all(not p.requires_grad for n, p in model.named_parameters() if '.indexer.' in n)
-        router = model.decoder.layers[2].mlp.router
+        router = _lm(model).decoder.layers[2].mlp.router
         assert float(router.local_tokens_per_expert.sum()) > 0
 
         save_dir = tmp_path / 'hf'
@@ -226,7 +231,7 @@ def test_bf16_full_recompute_matches_plain(tmp_path):
             if load_dir is not None:
                 cfg.bridge.load_weights([model], str(load_dir))
             model.train()
-            router = model.decoder.layers[2].mlp.router
+            router = _lm(model).decoder.layers[2].mlp.router
             before = router.local_tokens_per_expert.detach().clone()
             out = _forward(model, inputs)
             after_fwd = router.local_tokens_per_expert.detach().clone()
