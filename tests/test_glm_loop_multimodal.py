@@ -4,7 +4,7 @@ import itertools
 import pytest
 import torch
 from safetensors.torch import load_file
-from test_glm_loop import _parallel_context, _TinyGlmConfig
+from test_glm_loop import _glm_loop_mcore_available, _parallel_context, _TinyGlmConfig
 from transformers import PretrainedConfig
 
 from mcore_bridge.config import MLAModelConfig
@@ -15,7 +15,10 @@ from mcore_bridge.model.modules.glm_loop_attention import (GlmLoopDSAIndexer, Sl
                                                            mtp_mrope_context, slot_context)
 from mcore_bridge.model.register import get_mcore_model
 
-pytestmark = pytest.mark.accel(1)
+pytestmark = [
+    pytest.mark.accel(1),
+    pytest.mark.skipif(not _glm_loop_mcore_available(), reason='GLM-5.4 requires megatron-core >= 0.21'),
+]
 
 _TOKENS = dict(
     image_token_id=200,

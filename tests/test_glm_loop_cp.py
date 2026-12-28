@@ -10,9 +10,13 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from test_glm_loop import _glm_loop_mcore_available
 from transformers import PretrainedConfig
 
-pytestmark = pytest.mark.accel(2)
+pytestmark = [
+    pytest.mark.accel(2),
+    pytest.mark.skipif(not _glm_loop_mcore_available(), reason='GLM-5.4 requires megatron-core >= 0.21'),
+]
 
 _TINY_TEXT = dict(
     model_type='glm_loop_text',

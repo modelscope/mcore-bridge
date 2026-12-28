@@ -8,6 +8,15 @@ import torch
 pytest.importorskip('megatron.core')
 
 
+def test_glm_loop_import_survives_megatron_without_dsa_masking():
+    """megatron-core 0.18 lacks dsa_masking and DSA._run_sparse_attention (GLM-5.4 rejects <0.21
+    in config validation), but importing the model package must stay usable for other families."""
+    import mcore_bridge.model  # noqa: F401
+    from mcore_bridge.model.constant import ModelType
+
+    assert ModelType.glm_loop == 'glm_loop'
+
+
 class _BombCP:
 
     def size(self):

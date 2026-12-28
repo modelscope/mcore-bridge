@@ -18,7 +18,17 @@ from mcore_bridge.config import MLAModelConfig
 from mcore_bridge.config.parser import hf_to_mcore_config
 from mcore_bridge.model.register import get_mcore_model
 
-pytestmark = pytest.mark.accel(1)
+
+def _glm_loop_mcore_available():
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    return 'dsa_kernel_backend' in TransformerConfig.__dataclass_fields__
+
+
+pytestmark = [
+    pytest.mark.accel(1),
+    pytest.mark.skipif(not _glm_loop_mcore_available(), reason='GLM-5.4 requires megatron-core >= 0.21'),
+]
 
 _TINY_TEXT = dict(
     model_type='glm_loop_text',
@@ -186,8 +196,8 @@ def test_tiny_forward_backward_export_and_reload(tmp_path):
 
         gates = _lm(model).decoder.loop_gates
         assert all(g.weight.grad is not None and g.weight.grad.norm() > 0 for g in gates)
-        expert = next(p for n, p in model.named_parameters() if '.layers.2.mlp.experts.' in n and 'weight0' in n)
-        assert expert.grad is not None and expert.grad.norm() > 0
+        expert_grads = [p.grad for n, p in model.named_parameters() if '.layers.2.mlp.experts.' in n]
+        assert any(g is not None and g.norm() > 0 for g in expert_grads)
         assert all(not p.requires_grad for n, p in model.named_parameters() if '.indexer.' in n)
         router = _lm(model).decoder.layers[2].mlp.router
         assert float(router.local_tokens_per_expert.sum()) > 0

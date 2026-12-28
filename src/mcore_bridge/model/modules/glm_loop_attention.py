@@ -16,10 +16,22 @@ import contextlib
 import contextvars
 import torch
 from dataclasses import dataclass, field
-from megatron.core.transformer.experimental_attention_variant import dsa, dsa_masking
+from megatron.core.transformer.experimental_attention_variant import dsa
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer as McoreDSAIndexer
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention as McoreDSAttention
 from typing import Optional
+
+try:  # dsa_masking landed in megatron-core 0.19; 0.18 must still be able to import other families.
+    from megatron.core.transformer.experimental_attention_variant import dsa_masking
+except ImportError:
+    dsa_masking = None
+
+
+def _require_dsa_masking():
+    if dsa_masking is None:
+        raise RuntimeError('GLM-5.4 loop requires megatron-core >= 0.21 (DSA dsa_masking); upgrade megatron-core.')
+    return dsa_masking
+
 
 # Query-row chunk budget for the PyTorch sparse fallback (gathered keys + fp32 scores).
 _BANK_CHUNK_BUDGET_BYTES = 256 << 20
@@ -149,7 +161,7 @@ def _row_bounds(kw: dict, sq: int, skv: int, b: int, device):
     """Each query row's valid key range ``[start, end)`` as ``[b, sq]``, the keys' positions (None:
     key index == position) and an exact per-key validity mask (None when only the range applies)."""
     explicit_positions = kw.get('key_positions') is not None
-    starts, ends, positions = dsa_masking.normalize_varlen_bounds(
+    starts, ends, positions = _require_dsa_masking().normalize_varlen_bounds(
         mask=kw.get('mask'),
         varlen_starts=kw.get('varlen_starts'),
         varlen_ends=kw.get('varlen_ends'),
@@ -212,6 +224,7 @@ def _sparse_bank_attention(query, key, indices, scale, v_channels):
     sq, b, heads, d = query.shape
     if sq == 0:
         return torch.empty(0, b, heads, v_channels, dtype=key.dtype, device=query.device)
+    masking = _require_dsa_masking()
     K = indices.size(-1)
     chunk = min(sq, _bank_chunk_rows(b, heads, d, v_channels, key.element_size(), K))
     key_b = key[:, :, 0].permute(1, 0, 2)  # [b, skv, d]
@@ -227,7 +240,7 @@ def _sparse_bank_attention(query, key, indices, scale, v_channels):
         v_g = value_b[batch_ids, safe_idx]  # [b, c, K, v]
         q_c = query[s0:s1].permute(1, 2, 0, 3).float()  # [b, np, c, d]
         scores = torch.einsum('bhqd,bqkd->bhqk', q_c, k_g.float()) * scale
-        probs = dsa_masking.masked_softmax(scores, valid.unsqueeze(1).expand(b, heads, s1 - s0, K), dim=-1)
+        probs = masking.masked_softmax(scores, valid.unsqueeze(1).expand(b, heads, s1 - s0, K), dim=-1)
         chunk_out = torch.einsum('bhqk,bqkd->bhqd', probs.to(v_g.dtype), v_g)
         out[s0:s1] = chunk_out.permute(2, 0, 1, 3)
     return out
@@ -474,6 +487,9 @@ def glm_loop_dsa_hooks():
     """
     global _DSA_HOOK_DEPTH, _DSA_HOOK_SAVED
     if _DSA_HOOK_DEPTH == 0:
+        if not hasattr(dsa, '_run_sparse_attention'):
+            raise RuntimeError('GLM-5.4 loop requires megatron-core >= 0.21 (DSA _run_sparse_attention); '
+                               'upgrade megatron-core.')
         original_rotate = dsa.rotate_activation
         original_sparse = dsa._run_sparse_attention
         native = original_rotate if getattr(dsa, 'hadamard_transform', None) is not None else None

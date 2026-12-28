@@ -9,6 +9,9 @@ from mcore_bridge.model.modules.dsa_indexer import DSAIndexer
 from mcore_bridge.model.modules.glm_loop_attention import (_sparse_bank_attention, glm_loop_dsa_hooks, own_bank_rows,
                                                            two_bank_attention, window_positions)
 
+pytestmark = pytest.mark.skipif(
+    not hasattr(dsa, '_run_sparse_attention'), reason='GLM-5.4 requires megatron-core >= 0.21')
+
 
 def _dense_sparse_reference(query, key, indices, scale, v_channels):
     sq, b, heads, _ = query.shape
@@ -113,6 +116,20 @@ def test_two_bank_attention_matches_dense_reference():
     expected = _dense_two_bank_reference(query, key0, key1, topk0, window, scale, v_channels)
     assert actual.shape == expected.shape == (sq, b, heads * v_channels)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_missing_dsa_masking_and_sparse_hook_raise_clear_errors(monkeypatch):
+    from mcore_bridge.model.modules import glm_loop_attention as attn
+
+    monkeypatch.setattr(attn, 'dsa_masking', None)
+    with pytest.raises(RuntimeError, match='megatron-core >= 0.21'):
+        attn._require_dsa_masking()
+    with pytest.raises(RuntimeError, match='megatron-core >= 0.21'):
+        attn._row_bounds({'mask': None}, 2, 2, 1, 'cpu')
+    monkeypatch.delattr(attn.dsa, '_run_sparse_attention')
+    with pytest.raises(RuntimeError, match='megatron-core >= 0.21'):
+        with attn.glm_loop_dsa_hooks():
+            pass
 
 
 def test_dsa_hooks_are_scoped_and_restored():
