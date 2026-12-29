@@ -29,7 +29,15 @@ def _resolve_projection(prefix: str, wrapper: str, wrappers, declared) -> str:
         return 'gate_up_proj' if wrapper == '.base_layer' else 'down_proj'
     relative = prefix[len('base_model.model.'):] if prefix.startswith('base_model.model.') else prefix
     declared = set(declared or ())
-    candidates = [p for p in _PROJECTIONS if p in declared or f'{relative}.{p}' in declared]
+
+    def declares(projection):
+        if projection in declared or f'{relative}.{projection}' in declared:
+            return True
+        # _fold_split_gate_up rewrites a declared gate_proj into the gate_up_proj spelling, so the
+        # exporter's declaration can name the half while the key names the folded parameter.
+        return projection == 'gate_up_proj' and ('gate_proj' in declared or f'{relative}.gate_proj' in declared)
+
+    candidates = [p for p in _PROJECTIONS if declares(p)]
     if len(candidates) != 1:
         raise ValueError(f'fused MoE LoRA for {prefix} adapts a single projection, so its key does not say '
                          f'which one; declare target_parameters for it (got {sorted(declared)})')
