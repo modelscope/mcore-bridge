@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import json
 import math
 import os
 import re
@@ -30,6 +31,16 @@ logger = get_logger()
 EP_PP_SIZE = None
 EP_PP_GROUP = None
 EP_PP_RANK = None
+
+
+def _adapter_target_parameters(adapter_dir: str):
+    """The parameter targets an adapter file declares; a lone fused expert pair carries no key marker
+    that identifies its projection, so the declaration is the only authority."""
+    path = os.path.join(adapter_dir, 'adapter_config.json')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8') as handle:
+        return json.load(handle).get('target_parameters')
 
 
 class GPTBridge:
@@ -1206,7 +1217,9 @@ class GPTBridge:
 
     def peft_mount_scope(self, saved_keys) -> Dict[str, List[str]]:
         """The PEFT mount scope of an exported adapter, so the caller records exactly what it holds."""
-        return peft_mount_scope(saved_keys)
+        # A lone adapted projection leaves no .base_layer marker, so the projections this export
+        # actually targeted are what identify the parameter behind such a key.
+        return peft_mount_scope(saved_keys, target_parameters=self._peft_target_modules)
 
     def _get_hf_experts_attr(self, is_mtp: bool = False):
         # return hf_grouped, is_gate_up
@@ -2479,7 +2492,8 @@ class GPTBridge:
                 # An adapter written for PEFT stacks the experts of a layer, so its rows and columns count
                 # experts; the model holds one expert segment per rank. Split it before the converter,
                 # which sizes a factor by its rank.
-                state_dict = split_fused_expert_lora(state_dict, self.config.num_moe_experts)
+                state_dict = split_fused_expert_lora(
+                    state_dict, self.config.num_moe_experts, target_parameters=_adapter_target_parameters(hf_model_dir))
             if converter:
                 new_state_dict = {}
                 for k, v in state_dict.items():

@@ -11,14 +11,29 @@ _PER_EXPERT_KEY_RE = re.compile(r'^(?P<prefix>.+\.experts)\.\d+\.')
 _FUSED_EXPERT_LORA_RE = re.compile(r'^(?P<prefix>.+\.experts)(?:\.base_layer)?\.lora_(?P<factor>A|B)\.weight$')
 _PROJECTIONS = ('gate_up_proj', 'down_proj')
 _FACTORS = ('lora_A', 'lora_B')
-# The parameter each fused pair adapts. A wrapper PEFT puts around the experts module for
-# ``gate_up_proj`` becomes the ``base_layer`` of the one it puts around it for ``down_proj``.
-_FUSED_PARAMETER = {
-    ('.base_layer', 'A'): 'gate_up_proj',
-    ('.base_layer', 'B'): 'gate_up_proj',
-    ('', 'A'): 'down_proj',
-    ('', 'B'): 'down_proj'
-}
+
+
+def _wrapper_infix(projections) -> Dict[str, str]:
+    """PEFT nests the down_proj wrapper around the gate_up_proj one, so only the INNER wrapper's keys
+    carry ``.base_layer``. A lone adapted projection is outermost and carries none."""
+    if len(projections) == 2:
+        return {'gate_up_proj': '.base_layer', 'down_proj': ''}
+    return {projection: '' for projection in projections}
+
+
+def _resolve_projection(prefix: str, wrapper: str, wrappers, declared) -> str:
+    """Which parameter a fused pair adapts. With both wrappers present the nesting rules it; with one,
+    only a declaration can tell gate_up from down. ``declared`` accepts the adapter's fully qualified
+    ``target_parameters`` entries or bare projection names."""
+    if len(wrappers) == 2:
+        return 'gate_up_proj' if wrapper == '.base_layer' else 'down_proj'
+    relative = prefix[len('base_model.model.'):] if prefix.startswith('base_model.model.') else prefix
+    declared = set(declared or ())
+    candidates = [p for p in _PROJECTIONS if p in declared or f'{relative}.{p}' in declared]
+    if len(candidates) != 1:
+        raise ValueError(f'fused MoE LoRA for {prefix} adapts a single projection, so its key does not say '
+                         f'which one; declare target_parameters for it (got {sorted(declared)})')
+    return candidates[0]
 
 
 def has_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> bool:
@@ -94,9 +109,10 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
     """Rewrite per-expert packed MoE LoRA tensors into the fused (3D) layout.
 
     Transformers 5 stores the experts of one layer as stacked parameters, and PEFT adapts such a
-    parameter with LoRA factors that stack the experts the same way: one pair per layer,
-    ``{module}.base_layer.lora_{A,B}`` for gate_up_proj and ``{module}.lora_{A,B}`` for
-    down_proj. vLLM reads the same pair and splits it back into per-expert ``[w1, w2, w3]``
+    parameter with LoRA factors that stack the experts the same way: one pair per layer, spelled
+    ``{module}.base_layer.lora_{A,B}`` for gate_up_proj and ``{module}.lora_{A,B}`` for down_proj when
+    both are adapted (see :func:`_wrapper_infix` for the lone-projection spelling). vLLM reads the same
+    pair and splits it back into per-expert ``[w1, w2, w3]``
     itself, so gate/up ordering and EP slicing stay the engine's decision. The reshapes fix the
     layout this function must produce: ``lora_A`` rows are expert-major (``expert * rank + r``)
     and ``lora_B`` columns are rank-major (``r * num_experts + expert``).
@@ -164,8 +180,9 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
         if leftover:
             raise ValueError(f'{prefix} mixes packed and split per-expert MoE LoRA layouts, e.g. {leftover[:2]}')
 
-        # A wrapper PEFT puts around gate_up_proj becomes the base_layer of the down_proj wrapper.
-        infix = {'gate_up_proj': '.base_layer', 'down_proj': ''}
+        # Only the inner wrapper carries .base_layer, and there is an inner one only when both
+        # projections are adapted.
+        infix = _wrapper_infix(projections)
         for projection in projections:
             a_stacked = stacked[(projection, 'lora_A')]
             b_stacked = stacked[(projection, 'lora_B')]
@@ -177,37 +194,41 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
     return fused, did_fuse
 
 
-def split_fused_expert_lora(tensors: Dict[str, torch.Tensor], num_experts: int) -> Dict[str, torch.Tensor]:
+def split_fused_expert_lora(tensors: Dict[str, torch.Tensor],
+                            num_experts: int,
+                            *,
+                            target_parameters=None) -> Dict[str, torch.Tensor]:
     """Undo :func:`fuse_packed_expert_lora`: the fused pairs go back to one tensor per expert.
 
-    ``num_experts`` is the model's expert count; a fused ``lora_A`` stacks ``rank * num_experts``
-    rows, so the rank is read off it. Values may still be lazy loads.
+    ``num_experts`` is the model's expert count; each projection's ``lora_A`` stacks
+    ``rank * num_experts`` rows, so its rank is read off that projection alone. Values may still be
+    lazy loads. ``target_parameters`` is the adapter's declaration, needed only when a single
+    projection is adapted and the key therefore does not identify it.
     """
     fused = dict(tensors)
     prefixes = sorted({match['prefix'] for name in tensors if (match := _FUSED_EXPERT_LORA_RE.match(name))})
     for prefix in prefixes:
-        pair = {}
         # Mirror fuse: only the adapted projections are present, each still carrying both factors.
         wrappers = [w for w in ('.base_layer', '') if any(f'{prefix}{w}.lora_{f}.weight' in fused for f in ('A', 'B'))]
+        pair = {}
         for wrapper in wrappers:
+            projection = _resolve_projection(prefix, wrapper, wrappers, target_parameters)
             for factor in ('A', 'B'):
                 name = f'{prefix}{wrapper}.lora_{factor}.weight'
                 if name not in fused:
                     raise ValueError(f'fused MoE LoRA for {prefix} is missing {name}')
                 tensor = fused.pop(name)
-                pair[(_FUSED_PARAMETER[(wrapper, factor)], f'lora_{factor}')] = (
-                    tensor.load() if hasattr(tensor, 'load') else tensor)
+                pair[(projection, f'lora_{factor}')] = (tensor.load() if hasattr(tensor, 'load') else tensor)
         if num_experts is None or num_experts <= 0:
             raise ValueError(f'fused MoE LoRA for {prefix} needs the model\'s expert count to be split, '
                              f'got {num_experts}')
-        reference_a = next(value for (_, factor), value in pair.items() if factor == 'lora_A')
-        rank, remainder = divmod(reference_a.shape[0], num_experts)
-        if remainder or rank == 0:
-            raise ValueError(f'fused MoE LoRA for {prefix}: lora_A has {reference_a.shape[0]} rows, which is not a '
-                             f'multiple of the {num_experts} experts')
         for projection in [p for p in _PROJECTIONS if (p, 'lora_A') in pair]:
             factor_a = pair[(projection, 'lora_A')]
             factor_b = pair[(projection, 'lora_B')]
+            rank, remainder = divmod(factor_a.shape[0], num_experts)
+            if remainder or rank == 0:
+                raise ValueError(f'fused MoE LoRA for {prefix}.{projection}: lora_A has {factor_a.shape[0]} rows, '
+                                 f'which is not a multiple of the {num_experts} experts')
             # rows of lora_A: expert * rank + r; columns of lora_B [rows, rank, experts]: r * num_experts + expert
             expert_a = factor_a.reshape(num_experts, rank, factor_a.shape[1])
             expert_b = factor_b.reshape(factor_b.shape[0], rank, num_experts).permute(0, 2, 1)
@@ -217,24 +238,31 @@ def split_fused_expert_lora(tensors: Dict[str, torch.Tensor], num_experts: int) 
     return fused
 
 
-def fused_expert_lora_parameters(tensors: Dict[str, torch.Tensor]) -> Dict[str, str]:
+def fused_expert_lora_parameters(tensors: Dict[str, torch.Tensor], *, target_parameters=None) -> Dict[str, str]:
     """``fused LoRA key -> the experts parameter it adapts`` for every fused pair in ``tensors``."""
     parameters = {}
+    prefixes = {}
     for name in tensors:
         match = _FUSED_EXPERT_LORA_RE.match(name)
         if match is not None:
             wrapper = '.base_layer' if '.base_layer.' in name else ''
-            parameters[name] = f'{match["prefix"]}.{_FUSED_PARAMETER[(wrapper, match["factor"])]}'
+            prefixes.setdefault(match['prefix'], set()).add(wrapper)
+    for name in tensors:
+        match = _FUSED_EXPERT_LORA_RE.match(name)
+        if match is not None:
+            wrapper = '.base_layer' if '.base_layer.' in name else ''
+            projection = _resolve_projection(match['prefix'], wrapper, prefixes[match['prefix']], target_parameters)
+            parameters[name] = f'{match["prefix"]}.{projection}'
     return parameters
 
 
-def peft_mount_scope(saved_keys) -> Dict[str, List[str]]:
+def peft_mount_scope(saved_keys, *, target_parameters=None) -> Dict[str, List[str]]:
     """The PEFT mount scope an adapter file declares, so reloading injects nothing it does not carry.
 
     A fused expert pair is declared through ``target_parameters``; naming its owner module in
     ``target_modules`` too makes peft refuse the mount (target_parameter/target_module collision).
     """
-    fused = fused_expert_lora_parameters(saved_keys)
+    fused = fused_expert_lora_parameters(saved_keys, target_parameters=target_parameters)
     modules, parameters = set(), set()
     for parameter in fused.values():
         parameters.add(parameter.replace('base_model.model.', '', 1))
