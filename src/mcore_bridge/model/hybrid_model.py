@@ -5,13 +5,17 @@ import torch
 from megatron.core import mpu
 from megatron.core.models.hybrid.hybrid_model import HybridModel as McoreHybridModel
 from megatron.core.transformer.spec_utils import ModuleSpec
-from typing import Optional
+from typing import Any, Optional
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import split_cp_inputs
 
 from .gpt_model import PeftHeadShardedStateDictMixin
 from .mtp import get_physical_mtp_depth
+
+# upstream 0.21 added the post-decoder output_processor hook to HybridModel.forward; older
+# supported megatron-core releases (>=0.18,<0.21) keep the default materialized-logits path.
+_UPSTREAM_HAS_OUTPUT_PROCESSOR = 'output_processor' in inspect.signature(McoreHybridModel.forward).parameters
 
 
 class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
@@ -20,9 +24,11 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
     stays on this side rather than leaking into the caller).
     """
 
+    supports_output_processor = _UPSTREAM_HAS_OUTPUT_PROCESSOR
+
     config: ModelConfig
     # These kwargs would otherwise be cleared by the multimodal embedding hook / PP stage.
-    extra_forward_keys = ('loss_mask', 'padding_mask')
+    extra_forward_keys = ('loss_mask', 'padding_mask', 'compute_mtp_loss')
     _upstream_forward_keys = set(inspect.signature(McoreHybridModel.forward).parameters) - {
         'self', 'input_ids', 'position_ids', 'attention_mask', 'packed_seq_params', 'padding_mask'
     }
@@ -98,6 +104,8 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
                 packed_seq_params=None,
                 padding_mask=None,
                 extra_block_kwargs=None,
+                output_processor: Optional[Any] = None,
+                output_processor_context: Optional[Any] = None,
                 **kwargs):
         # MMGPT separates media kwargs from forward controls; Hybrid has no extra_block_kwargs.
         extra_block_kwargs = extra_block_kwargs or {}
@@ -106,9 +114,14 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
         for key in self.extra_forward_keys:
             if key != 'padding_mask' and key in extra_block_kwargs:
                 kwargs.setdefault(key, extra_block_kwargs[key])
-        kwargs = {key: value for key, value in kwargs.items() if key in self._upstream_forward_keys}
+        upstream_kwargs = {key: value for key, value in kwargs.items() if key in self._upstream_forward_keys}
         if padding_mask is None and packed_seq_params is None:
             padding_mask = self._get_padding_mask(attention_mask)
+        if output_processor is not None and not _UPSTREAM_HAS_OUTPUT_PROCESSOR:
+            raise NotImplementedError('HybridModel output_processor requires megatron-core >= 0.21')
+        if _UPSTREAM_HAS_OUTPUT_PROCESSOR:
+            upstream_kwargs['output_processor'] = output_processor
+            upstream_kwargs['output_processor_context'] = output_processor_context
         return super().forward(
             input_ids,
             position_ids,
@@ -116,7 +129,7 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
             *args,
             packed_seq_params=packed_seq_params,
             padding_mask=padding_mask,
-            **kwargs,
+            **upstream_kwargs,
         )
 
     def get_input_tensor(self):
