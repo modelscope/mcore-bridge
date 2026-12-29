@@ -77,9 +77,11 @@ def test_native_upstream_hook_passthrough(monkeypatch):
         torch.zeros(2, 3, dtype=torch.long),
         None,
         packed_seq_params=object(),
+        compute_mtp_loss=False,
         output_processor=callback,
         output_processor_context=context)
     assert result == 'sentinel'
+    assert calls['compute_mtp_loss'] is False
     assert calls['output_processor'] is callback
     assert calls['output_processor_context'] is context
 

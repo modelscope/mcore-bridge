@@ -28,7 +28,7 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
 
     config: ModelConfig
     # These kwargs would otherwise be cleared by the multimodal embedding hook / PP stage.
-    extra_forward_keys = ('loss_mask', 'padding_mask')
+    extra_forward_keys = ('loss_mask', 'padding_mask', 'compute_mtp_loss')
     _upstream_forward_keys = set(inspect.signature(McoreHybridModel.forward).parameters) - {
         'self', 'input_ids', 'position_ids', 'attention_mask', 'packed_seq_params', 'padding_mask'
     }
