@@ -1,16 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """HybridModel output_processor hook requires megatron-core >= 0.21."""
 import inspect
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.nn as nn
+from types import SimpleNamespace
 
 pytest.importorskip('megatron.core')
 
-import mcore_bridge.model.hybrid_model as hybrid_model  # noqa: E402
 from megatron.core.models.hybrid.hybrid_model import HybridModel as McoreHybridModel  # noqa: E402
+
+import mcore_bridge.model.hybrid_model as hybrid_model  # noqa: E402
 from mcore_bridge.model.hybrid_model import HybridModel  # noqa: E402
 
 
@@ -34,10 +34,7 @@ def _stub_model():
     model = object.__new__(HybridModel)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(
-        context_parallel_size=1,
-        tensor_model_parallel_size=1,
-        sequence_parallel=False,
-        mtp_num_layers=0)
+        context_parallel_size=1, tensor_model_parallel_size=1, sequence_parallel=False, mtp_num_layers=0)
     model.post_process = True
     model.share_embeddings_and_output_weights = False
     model.decoder = _Decoder()
@@ -58,7 +55,13 @@ def test_bridge_forward_declares_output_processor_hook():
 def test_native_upstream_hook_passthrough(monkeypatch):
     calls = {}
 
-    def fake_forward(self, input_ids, position_ids, attention_mask, *args, packed_seq_params=None, padding_mask=None,
+    def fake_forward(self,
+                     input_ids,
+                     position_ids,
+                     attention_mask,
+                     *args,
+                     packed_seq_params=None,
+                     padding_mask=None,
                      **kwargs):
         calls.update(kwargs)
         return 'sentinel'

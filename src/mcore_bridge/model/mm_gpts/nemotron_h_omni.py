@@ -332,9 +332,17 @@ class NemotronH_OmniGPTModel(MultimodalGPTModel):
                 kwargs.pop('loss_mask', None)
                 # Any caller-provided padding mask describes the old sequence.
                 kwargs.pop('padding_mask', None)
-        output = super().forward(input_ids, position_ids, attention_mask, decoder_input, labels, inference_params,
-                                 packed_seq_params, output_processor=output_processor,
-                                 output_processor_context=output_processor_context, **kwargs)
+        output = super().forward(
+            input_ids,
+            position_ids,
+            attention_mask,
+            decoder_input,
+            labels,
+            inference_params,
+            packed_seq_params,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
+            **kwargs)
         if original_labels is not None and compressed:
             valid = loss_indices >= 0
             restored = output.new_zeros(original_labels.shape)
