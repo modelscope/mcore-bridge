@@ -23,6 +23,7 @@ from mcore_bridge.utils import (Fp8Dequantizer, MxFp4Dequantizer, PackedDequanti
 from mcore_bridge.utils.constants import EXPORT_CHUNK_BYTES
 from mcore_bridge.utils.moe_lora_layout import (fuse_packed_expert_lora, has_fused_expert_lora, peft_mount_scope,
                                                 split_fused_expert_lora)
+from mcore_bridge.utils.safetensors import LazyTensor
 
 logger = get_logger()
 
@@ -2489,6 +2490,9 @@ class GPTBridge:
                     new_state_dict[k] = v
                 state_dict = new_state_dict
             hf_prefix = 'base_model.model.' if peft_format else ''
+            # The expert split and the converter materialize plain tensors, while every import call
+            # site below reads through .load(); keep that protocol uniform across the whole dict.
+            state_dict = {k: v if hasattr(v, 'load') else LazyTensor(tensor=v) for k, v in state_dict.items()}
             for mg_model in mg_models:
                 list(self._convert([mg_model], state_dict, hf_prefix, True, 'Loading: '))
 
