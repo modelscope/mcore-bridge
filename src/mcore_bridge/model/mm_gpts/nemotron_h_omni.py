@@ -287,6 +287,8 @@ class NemotronH_OmniGPTModel(MultimodalGPTModel):
                 labels=None,
                 inference_params=None,
                 packed_seq_params=None,
+                output_processor=None,
+                output_processor_context=None,
                 **kwargs):
         if any(kwargs.get(key) is not None for key in ('sound_clips', 'input_features', 'audio_values')):
             raise NotImplementedError('Omni audio inputs are not supported; use image/video/text inputs only.')
@@ -331,7 +333,8 @@ class NemotronH_OmniGPTModel(MultimodalGPTModel):
                 # Any caller-provided padding mask describes the old sequence.
                 kwargs.pop('padding_mask', None)
         output = super().forward(input_ids, position_ids, attention_mask, decoder_input, labels, inference_params,
-                                 packed_seq_params, **kwargs)
+                                 packed_seq_params, output_processor=output_processor,
+                                 output_processor_context=output_processor_context, **kwargs)
         if original_labels is not None and compressed:
             valid = loss_indices >= 0
             restored = output.new_zeros(original_labels.shape)
