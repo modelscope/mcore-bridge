@@ -14,16 +14,8 @@ from .gpt_model import PeftHeadShardedStateDictMixin
 from .mtp import get_physical_mtp_depth
 
 # upstream 0.21 added the post-decoder output_processor hook to HybridModel.forward; older
-# supported megatron-core releases (>=0.18,<0.21) need the compatibility path below.
+# supported megatron-core releases (>=0.18,<0.21) keep the default materialized-logits path.
 _UPSTREAM_HAS_OUTPUT_PROCESSOR = 'output_processor' in inspect.signature(McoreHybridModel.forward).parameters
-
-
-class _OutputProcessorIntercept(Exception):
-    """Abort upstream HybridModel.forward right after the decoder for the old-release compat hook."""
-
-    def __init__(self, hidden_states):
-        super().__init__('HybridModel output_processor intercept')
-        self.hidden_states = hidden_states
 
 
 class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
@@ -31,6 +23,8 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
     constructor and builds `padding_mask` (needs the CP size, TP size and current TP rank, so it
     stays on this side rather than leaking into the caller).
     """
+
+    supports_output_processor = _UPSTREAM_HAS_OUTPUT_PROCESSOR
 
     config: ModelConfig
     # These kwargs would otherwise be cleared by the multimodal embedding hook / PP stage.
@@ -123,76 +117,11 @@ class HybridModel(PeftHeadShardedStateDictMixin, McoreHybridModel):
         upstream_kwargs = {key: value for key, value in kwargs.items() if key in self._upstream_forward_keys}
         if padding_mask is None and packed_seq_params is None:
             padding_mask = self._get_padding_mask(attention_mask)
+        if output_processor is not None and not _UPSTREAM_HAS_OUTPUT_PROCESSOR:
+            raise NotImplementedError('HybridModel output_processor requires megatron-core >= 0.21')
         if _UPSTREAM_HAS_OUTPUT_PROCESSOR:
             upstream_kwargs['output_processor'] = output_processor
             upstream_kwargs['output_processor_context'] = output_processor_context
-            return super().forward(
-                input_ids,
-                position_ids,
-                attention_mask,
-                *args,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                **upstream_kwargs,
-            )
-        if output_processor is not None and getattr(self, 'post_process', False):
-            if getattr(self.config, 'mtp_num_layers', None) or getattr(self, 'mtp_process', False):
-                raise NotImplementedError(
-                    'HybridModel output_processor compatibility on megatron-core < 0.21 does not support MTP')
-            upstream_sig = inspect.signature(McoreHybridModel.forward)
-            bound = upstream_sig.bind_partial(
-                self,
-                input_ids,
-                position_ids,
-                attention_mask,
-                *args,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                **upstream_kwargs,
-            )
-            bound.apply_defaults()
-            hook_args = bound.arguments
-
-            def _capture_decoder_output(module, inputs, output):
-                hidden_states = output[0] if isinstance(output, tuple) else output
-                raise _OutputProcessorIntercept(hidden_states)
-
-            hook_handle = self.decoder.register_forward_hook(_capture_decoder_output)
-            try:
-                super().forward(
-                    input_ids,
-                    position_ids,
-                    attention_mask,
-                    *args,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
-                    **upstream_kwargs,
-                )
-            except _OutputProcessorIntercept as intercepted:
-                output_weight = None
-                if self.share_embeddings_and_output_weights:
-                    output_weight = self.shared_embedding_or_output_weight()
-                return output_processor(
-                    hidden_states=intercepted.hidden_states,
-                    output_layer=self.output_layer,
-                    output_weight=output_weight,
-                    labels=hook_args.get('labels'),
-                    loss_mask=hook_args.get('loss_mask'),
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    attention_mask=attention_mask,
-                    decoder_input=hook_args.get('decoder_input'),
-                    inference_context=hook_args.get('inference_context'),
-                    packed_seq_params=packed_seq_params,
-                    runtime_gather_output=hook_args.get('runtime_gather_output'),
-                    context=output_processor_context,
-                    compute_language_model_loss=self.compute_language_model_loss,
-                    scale_logits=getattr(self, '_scale_logits', None),
-                    config=self.config,
-                )
-            finally:
-                hook_handle.remove()
-            raise RuntimeError('HybridModel decoder hook did not intercept the forward output')
         return super().forward(
             input_ids,
             position_ids,
