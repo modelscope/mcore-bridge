@@ -225,12 +225,14 @@ def test_ple_halo_shortfall_agrees_across_cp_ranks():
     every CP rank must reach the same verdict. Under the contiguous layout the ranks hold different
     spans: rank 1's own runs all cover the window while rank 0 holds a 6-row document, so a verdict
     taken from the local spans alone would split the ranks over different collectives."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     from mcore_bridge.utils.megatron_utils import ContextParallelPartition
 
     partition = ContextParallelPartition.of('contiguous')
     layer = SimpleNamespace(sp_size=1, cp_size=2, tp_rank=0, context_rows=11)
+    # _halo_shortfall calls self._local_runs; bind the real method onto the geometry-only fixture.
+    layer._local_runs = MethodType(Qwen4ExpTextPLELayer._local_runs, layer)
     total, short, even = 40, [(0, 6), (6, 40)], [(0, 20), (20, 40)]
 
     def shortest_own_run(cp_rank):
