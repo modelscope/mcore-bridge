@@ -326,6 +326,8 @@ class Glm5NextHybridModel(HybridModel):
                 inference_context=None,
                 packed_seq_params=None,
                 padding_mask=None,
+                output_processor=None,
+                output_processor_context=None,
                 **kwargs):
         if inference_params is not None or inference_context is not None:
             raise NotImplementedError('The current model supports no inference/KV-cache path; use the training forward')
@@ -340,6 +342,8 @@ class Glm5NextHybridModel(HybridModel):
             *args,
             packed_seq_params=packed_seq_params,
             padding_mask=padding_mask,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
             **kwargs)
 
 

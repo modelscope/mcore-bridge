@@ -6,7 +6,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import VocabParallelEmbedding, scatter_to_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
-from typing import Optional
+from typing import Any, Optional
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import cp_partition_mode_of, reconstruct_tensor_cp, split_cp_inputs
@@ -118,6 +118,8 @@ class MultimodalGPTModel(MegatronModule):
         # Name runtime_gather_output explicitly: left to **kwargs it would be dropped into
         # extra_block_kwargs and a TP caller would get the local vocab shard back.
         runtime_gather_output: Optional[bool] = None,
+        output_processor: Optional[Any] = None,
+        output_processor_context: Optional[Any] = None,
         **kwargs,
     ) -> torch.Tensor:
         inference_context = kwargs.pop('inference_context', None)
@@ -163,6 +165,8 @@ class MultimodalGPTModel(MegatronModule):
             packed_seq_params=packed_seq_params,
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=kwargs,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
             **controls,
         )
 
