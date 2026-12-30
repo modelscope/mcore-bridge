@@ -360,7 +360,7 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                         position_ids,
                         mrope_section=self.mrope_section,
                         mrope_interleaved=self.config.mrope_interleaved,
-                        glm_mrope=getattr(self.config, 'glm_loop_mrope', False),
+                        glm_mrope=self.config.glm_loop_mrope,
                     )
                 else:
                     packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'

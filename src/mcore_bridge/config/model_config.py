@@ -114,34 +114,6 @@ def tuple_type(x):
     return tuple(int(i) for i in x.strip('()').split(','))
 
 
-def validate_glm_loop_cp_config(config) -> None:
-    """Validate the context-parallel settings GLM-5.4's loop and DSA attention support.
-
-    Megatron-Core's DSA context parallelism gathers keys across CP ranks and expects the
-    zigzag token layout; the loop's slot state (cycle-0 key/top-k) is stacked along the batch
-    dim before that gather, so it rides the same all-gather path.
-    """
-    if int(getattr(config, 'context_parallel_size', 1) or 1) <= 1:
-        return
-    cp_comm_type = getattr(config, 'cp_comm_type', None)
-    comm_types = cp_comm_type if isinstance(cp_comm_type, (list, tuple)) else [cp_comm_type]
-    if not comm_types or not all(
-            isinstance(kind, str) and kind.replace('_', '').lower() == 'allgather' for kind in comm_types):
-        raise NotImplementedError(
-            "GLM-5.4 loop context parallelism requires cp_comm_type='allgather': megatron-core's DSA CP "
-            f'gathers keys across CP ranks; got cp_comm_type={cp_comm_type!r}.')
-    # Mirror ModelConfig's cp layout alias sync: one non-default spelling wins, so an early
-    # validation sees the effective layout rather than the stale default of the other spelling.
-    layouts = {
-        layout
-        for layout in (getattr(config, 'attention_cp_layout', None), getattr(config, 'cp_partition_mode', None))
-        if layout is not None and layout != 'zigzag'
-    }
-    if layouts:
-        raise NotImplementedError("GLM-5.4 loop context parallelism supports attention_cp_layout='zigzag' only "
-                                  f"(megatron-core DSA's CP layout); got {sorted(layouts)}.")
-
-
 def _resolve_dsa_kernel_backend() -> str:
     """The fused backend megatron auto-selects for dsv4_hybrid, or the PyTorch fallback it documents.
 
@@ -709,9 +681,28 @@ class ModelConfig(TransformerConfig):
                                (getattr(self, 'mtp_unroll_steps', None) or 1) > 1):
             raise NotImplementedError('GLM-5.4 loop V1 supports at most one non-shared MTP step (mtp_num_layers=1); '
                                       'disable multi-step MTP / mtp_shared_weights.')
-        # Run here so the error names the GLM-5.4 constraint before megatron's own assertions; the
-        # helper resolves the cp aliases itself.
-        validate_glm_loop_cp_config(self)
+        self._configure_glm_loop_cp()
+
+    def _configure_glm_loop_cp(self):
+        """Set the CP protocol and layout required by GLM-5.4's DSA attention and loop slots."""
+        if self.context_parallel_size <= 1:
+            return
+        comm_types = self.cp_comm_type if isinstance(self.cp_comm_type, (list, tuple)) else [self.cp_comm_type]
+        allgather = bool(comm_types) and all(
+            isinstance(kind, str) and kind.replace('_', '').lower() == 'allgather' for kind in comm_types)
+        if not allgather:
+            if set(comm_types) not in ({None}, {'p2p'}):
+                logger.warning_once(f'GLM-5.4 loop context parallelism uses all-gather CP; overriding '
+                                    f'cp_comm_type={self.cp_comm_type!r}.')
+            self.cp_comm_type = 'allgather'
+        for name in ('cp_partition_mode', 'attention_cp_layout', 'linear_cp_layout'):
+            if not hasattr(self, name):
+                continue
+            value = getattr(self, name)
+            if value not in (None, 'zigzag'):
+                logger.warning_once(f'GLM-5.4 loop context parallelism uses the zigzag CP layout; overriding '
+                                    f'{name}={value!r}.')
+            setattr(self, name, 'zigzag')
 
     def _format_config(self):
         if self.window_size is not None:

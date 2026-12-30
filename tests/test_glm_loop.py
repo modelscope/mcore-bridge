@@ -289,16 +289,23 @@ def test_config_guards():
             MLAModelConfig(**_values(recompute_granularity='full'))
         with pytest.raises(NotImplementedError, match='pipeline_model_parallel_size=1'):
             MLAModelConfig(**_values(pipeline_model_parallel_size=2))
-        # Context parallelism needs DSA's all-gather protocol and zigzag layout; both are valid then.
-        with pytest.raises(NotImplementedError, match='cp_comm_type'):
-            MLAModelConfig(**_values(context_parallel_size=2))
-        with pytest.raises(NotImplementedError, match=r"got \['contiguous'\]"):
-            MLAModelConfig(**_values(context_parallel_size=2, cp_comm_type='allgather', cp_partition_mode='contiguous'))
-        with pytest.raises(NotImplementedError, match=r"got \['contiguous'\]"):
-            MLAModelConfig(
-                **_values(context_parallel_size=2, cp_comm_type='allgather', attention_cp_layout='contiguous'))
-        cp_cfg = MLAModelConfig(**_values(context_parallel_size=2, cp_comm_type='allgather'))
+        # Context parallelism derives its DSA CP protocol and zigzag layout from the loop layers.
+        cp_cfg = MLAModelConfig(**_values(context_parallel_size=2))
         assert cp_cfg.context_parallel_size == 2
+        assert cp_cfg.cp_comm_type == 'allgather'
+        assert cp_cfg.cp_partition_mode == 'zigzag'
+        assert cp_cfg.attention_cp_layout == 'zigzag'
+        assert cp_cfg.linear_cp_layout == 'zigzag'
+        forced_cfg = MLAModelConfig(**_values(
+            context_parallel_size=2,
+            cp_comm_type='p2p',
+            cp_partition_mode='contiguous',
+            attention_cp_layout='contiguous',
+            linear_cp_layout='contiguous'))
+        assert forced_cfg.cp_comm_type == 'allgather'
+        assert forced_cfg.cp_partition_mode == 'zigzag'
+        assert forced_cfg.attention_cp_layout == 'zigzag'
+        assert forced_cfg.linear_cp_layout == 'zigzag'
         with pytest.raises(ValueError, match='hetereogenous_dist_checkpoint'):
             MLAModelConfig(**_values(hetereogenous_dist_checkpoint=False))
         with pytest.raises(ValueError, match='dsa_kernel_backend'):

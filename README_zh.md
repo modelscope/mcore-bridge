@@ -158,7 +158,7 @@ uv pip install -e . --torch-backend=auto
 - 需要 megatron-core >= 0.21；V1 不支持默认的 MXFP8 checkpoint，请使用 BF16 权重。
 - 多模态（image + video）：视觉塔复用 HF `Glm5NextVisionModel`，关闭 SwiGLU clamp（`swiglu_limit=inf`），merger norm eps 取 `vision_config.rms_norm_eps`；权重映射自 `model.visual.*`。传 `language_model_only=True` 可只训练文本塔（视觉权重告警忽略）。
 - 全参训练会更新视觉塔（可传 `freeze_vit=True` / `freeze_aligner=True` 冻结）；LoRA 冻结视觉塔，仅适配文本塔。文本塔、DSA indexer 与 MTP head 均使用 3-D MRoPE 位置。
-- BF16/FP32；要求 `pipeline_model_parallel_size=1`；支持 CP（`context_parallel_size > 1` 需要 `cp_comm_type='allgather'` 与 zigzag CP 布局）；最多一个非共享 MTP step。
+- BF16/FP32；要求 `pipeline_model_parallel_size=1`；支持 CP（`context_parallel_size > 1` 自动配置为 all-gather CP 与 zigzag 布局）；最多一个非共享 MTP step。
 - 强制 `dsa_kernel_backend='none'`：cycle-1 two-bank attention 使用分块 PyTorch 稀疏回退路径（V1 拒绝 cuDNN/TileLang DSA kernel）。同时强制 `hetereogenous_dist_checkpoint=True` 与 `disable_parameter_transpose_cache=True`：loop 层每次前向执行两次，TE 必须累加权重梯度而不能覆盖。
 - `recompute_granularity` 支持 `'full'` 或 `None`（按 slot 做 checkpoint）；DSA indexer 冻结且不进入 LoRA，`loop_gates` 仅全参训练（不是 LoRA 目标）。
 

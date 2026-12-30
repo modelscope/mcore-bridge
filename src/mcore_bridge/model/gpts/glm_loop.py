@@ -125,6 +125,10 @@ class GlmLoopVit(HuggingFaceVit):
         ones = video_grid_thw.new_ones(flattened_hw.shape[0], 1)
         return torch.cat([ones, flattened_hw], dim=1)
 
+    @staticmethod
+    def _pooled(output):
+        return output.pooler_output if hasattr(output, 'pooler_output') else output
+
     def get_inputs_embeds(self, inputs_embeds, **kwargs):
         input_ids = kwargs.get('input_ids')
         if input_ids is None:
@@ -148,9 +152,7 @@ class GlmLoopVit(HuggingFaceVit):
             hidden_size = vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2
             patches = _DUMMY_VISION_GRID[1] * _DUMMY_VISION_GRID[2]
             dummy = torch.zeros(patches, hidden_size, dtype=dtype, device=input_ids.device)
-            features = self.visual(dummy, grid_thw=input_ids.new_tensor([_DUMMY_VISION_GRID]))
-            if hasattr(features, 'pooler_output'):
-                features = features.pooler_output
+            features = self._pooled(self.visual(dummy, grid_thw=input_ids.new_tensor([_DUMMY_VISION_GRID])))
             return inputs_embeds + features.mean().to(device=inputs_embeds.device) * 0.
         grids = []
         pixels = []
@@ -162,9 +164,7 @@ class GlmLoopVit(HuggingFaceVit):
             pixels.append(pixel_values_videos)
         grid_thw = torch.cat(grids, dim=0)
         pixel_mixed = pixels[0] if len(pixels) == 1 else torch.cat(pixels, dim=0)
-        embeds = self.visual(pixel_mixed.type(dtype), grid_thw=grid_thw)
-        if hasattr(embeds, 'pooler_output'):
-            embeds = embeds.pooler_output
+        embeds = self._pooled(self.visual(pixel_mixed.type(dtype), grid_thw=grid_thw))
         merge = getattr(self.hf_config.vision_config, 'spatial_merge_size', 2)**2
         n_image = int(image_mask.sum().item())
         n_video = int(video_mask.sum().item())
@@ -254,7 +254,7 @@ class GlmLoopBridge(MultimodalGPTBridge):
 
     def _convert_hf_state_dict(self, hf_state_dict, to_mcore):
         if to_mcore:
-            if getattr(self.config, 'language_model_only', False):
+            if self.config.language_model_only:
                 visual_keys = [key for key in hf_state_dict if key.startswith(('model.visual.', 'visual.'))]
                 if visual_keys:
                     logger.warning_once(f'Ignoring {len(visual_keys)} vision tower tensors (model.visual.*): '
@@ -263,7 +263,7 @@ class GlmLoopBridge(MultimodalGPTBridge):
                         key: value
                         for key, value in hf_state_dict.items() if not key.startswith(('model.visual.', 'visual.'))
                     }
-            if not getattr(self.config, 'mtp_num_layers', None):
+            if not self.config.mtp_num_layers:
                 hf_state_dict = self._filter_mtp_layer(hf_state_dict)
         return super()._convert_hf_state_dict(hf_state_dict, to_mcore)
 
@@ -301,13 +301,13 @@ class GlmLoopLoader(ModelLoader):
 
     def _validate_config(self):
         config = self.config
-        quant = getattr(getattr(config, 'hf_config', None), 'quantization_config', None)
+        quant = getattr(config.hf_config, 'quantization_config', None)
         if isinstance(quant, dict) and quant.get('quant_method') not in (None, 'none'):
             raise NotImplementedError(
                 f"GLM-5.4 loop V1 trains BF16/FP32 weights and cannot load a {quant.get('quant_method')!r} "
                 'quantized checkpoint: use the BF16 release (e.g. ZhipuAI/GLM-5.4-BF16) or dequantize first.')
-        if getattr(config, 'is_multimodal', False) and not getattr(config, 'language_model_only', False):
-            vision_config = getattr(getattr(config, 'hf_config', None), 'vision_config', None)
+        if config.is_multimodal and not config.language_model_only:
+            vision_config = getattr(config.hf_config, 'vision_config', None)
             if vision_config is None:
                 raise ValueError('GLM-5.4 multimodal requires hf_config.vision_config; pass '
                                  'language_model_only=True for a text-only run.')

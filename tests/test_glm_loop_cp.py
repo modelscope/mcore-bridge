@@ -36,7 +36,6 @@ def _build_model(cp_size):
         use_cpu_initialization=False,
         overlap_p2p_comm=False,
         context_parallel_size=cp_size,
-        cp_comm_type='allgather',
         language_model_only=True,
         recompute_granularity=None)
     cfg = MLAModelConfig(**values)
@@ -250,7 +249,6 @@ def _build_mm_model(cp_size):
         overlap_p2p_comm=False,
         language_model_only=False,
         context_parallel_size=cp_size,
-        cp_comm_type='allgather',
         recompute_granularity=None)
     cfg = MLAModelConfig(**values)
     (model, ) = get_mcore_model(cfg)
