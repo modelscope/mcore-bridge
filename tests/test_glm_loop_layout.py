@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import pytest
 
-from mcore_bridge.model.modules.glm_loop_layout import (build_slot_table, index_pattern, pattern_for_slots,
-                                                        resolve_layout)
+from mcore_bridge.model.modules.glm_loop_layout import build_slot_table, index_pattern, resolve_layout
 
 
 def _real_indexer_types(num_layers: int = 78):
@@ -18,7 +17,6 @@ def test_real_layout_properties():
     assert layout.first_coda_slot == 82
     assert layout.coda_shift == 28
     assert layout.cycle_starts == (26, 54)
-    assert layout.region_boundaries == (26, 54, 82)
     assert layout.physical(0) == 0
     assert layout.physical(26) == 26
     assert layout.physical(53) == 53
@@ -47,12 +45,12 @@ def test_real_slot_table_groups_and_aliases():
         later, first = slots[54 + j], slots[26 + j]
         assert later.prefix_source == first.index
         assert later.group == first.group
-        assert later.is_later and not later.runs_indexer
+        assert not later.runs_indexer
 
     # Anchors open a new group; shared slots inherit the open group.
     expected_pattern = index_pattern(indexer_types, layout)
     assert len(expected_pattern) == 106
-    assert pattern_for_slots(slots) == expected_pattern
+    assert ''.join('F' if slot.runs_indexer else 'S' for slot in slots) == expected_pattern
     last_group = None
     for slot in slots:
         if slot.runs_indexer:

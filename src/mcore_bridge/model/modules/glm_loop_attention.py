@@ -43,17 +43,12 @@ _SPARSE_TOPK_ALIGNMENT = 64
 class SlotContext:
     """Per-slot state shared between ``GlmLoopBlock``'s scheduler and the attention layer."""
     slot_index: int
-    physical: int
-    cycle: int  # -1 prelude/coda
     runs_indexer: bool
-    group: int
-    prefix_source: Optional[int]
     window: int
     shared_topk: Optional[torch.Tensor] = None  # top-k to attend with (anchor: None -> compute)
     bank_key: Optional[torch.Tensor] = None  # paired cycle-0 local key (later cycles only)
     local_key: Optional[torch.Tensor] = None  # this slot's local key before bank stacking
     attended_topk: Optional[torch.Tensor] = None  # top-k this slot's sparse attention attended
-    used_two_bank: bool = False
     mrope_rotary_pos_emb: Optional[torch.Tensor] = None  # GLM MRoPE table for the layer's indexer
     topk_holder: dict = field(default_factory=dict)
     topk_length_holder: dict = field(default_factory=dict)
@@ -97,7 +92,7 @@ class GlmLoopDSAIndexer(McoreDSAIndexer):
         ctx = current_slot_context()
         mrope = None if ctx is None else ctx.mrope_rotary_pos_emb
         if mrope is None:
-            mrope = _CURRENT_MTP_MROPE.get()
+            mrope = current_mtp_mrope()
         if mrope is not None:
             if mrope.shape[0] != x.shape[0]:
                 raise RuntimeError(f'GLM-5.4 MRoPE rotary table has {mrope.shape[0]} rows but indexer input has '
@@ -446,7 +441,6 @@ def _run_sparse_attention_hook(original):
         topk0 = kw['topk_indices']
         if topk0 is None:
             topk0 = ctx.shared_topk
-        ctx.used_two_bank = True
         return two_bank_attention({**kw, 'key': key1}, key0, topk0, ctx.window)
 
     run._glm_loop_wrapped = True
@@ -495,7 +489,7 @@ def glm_loop_dsa_hooks():
         native = original_rotate if getattr(dsa, 'hadamard_transform', None) is not None else None
 
         def rotate_activation(x):
-            if current_slot_context() is None and _CURRENT_MTP_MROPE.get() is None:
+            if current_slot_context() is None and current_mtp_mrope() is None:
                 return original_rotate(x)
             # Fast kernel only accepts bf16 (Megatron asserts); FP32 audits use the torch butterflies.
             if native is not None and x.dtype == torch.bfloat16:

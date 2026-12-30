@@ -7,6 +7,7 @@ The vision tower reuses the GLM-5.3-Flash layout with ordinary unclamped SwiGLU;
 use ``language_model_only=True`` and ignore ``model.visual.*`` with a warning. The physical
 decoder layers run through :class:`GlmLoopBlock`.
 """
+import inspect
 import torch
 import torch.distributed as dist
 from copy import deepcopy
@@ -18,7 +19,6 @@ from megatron.core.transformer.transformer_block import TransformerBlockSubmodul
 
 from mcore_bridge.bridge import MultimodalGPTBridge
 from mcore_bridge.config import MLAModelConfig
-from mcore_bridge.config.model_config import validate_glm_loop_cp_config
 from mcore_bridge.utils import get_logger
 
 from ..constant import ModelType
@@ -28,6 +28,11 @@ from ..modules.glm_loop_block import GlmLoopBlock, GlmLoopHybridRMSNorm
 from ..register import ModelLoader, ModelMeta, register_model
 
 logger = get_logger()
+
+# Pure-text batches still run the vision tower on a minimal dummy grid (16x16 patches is small
+# and divisible by spatial_merge_size) so trainable vision parameters stay in the autograd graph;
+# multiplying the pooled output by zero leaves the word embeddings unchanged.
+_DUMMY_VISION_GRID = (1, 16, 16)
 
 
 class GlmLoopVit(HuggingFaceVit):
@@ -141,8 +146,9 @@ class GlmLoopVit(HuggingFaceVit):
         if not has_image and not has_video:
             vision_config = self._get_vision_config(self.hf_config)
             hidden_size = vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2
-            dummy = torch.zeros(16 * 16, hidden_size, dtype=dtype, device=input_ids.device)
-            features = self.visual(dummy, grid_thw=input_ids.new_tensor([[1, 16, 16]]))
+            patches = _DUMMY_VISION_GRID[1] * _DUMMY_VISION_GRID[2]
+            dummy = torch.zeros(patches, hidden_size, dtype=dtype, device=input_ids.device)
+            features = self.visual(dummy, grid_thw=input_ids.new_tensor([_DUMMY_VISION_GRID]))
             if hasattr(features, 'pooler_output'):
                 features = features.pooler_output
             return inputs_embeds + features.mean().to(device=inputs_embeds.device) * 0.
@@ -272,11 +278,14 @@ def _bind_mtp_mrope(mtp_layer) -> None:
     if getattr(mtp_layer, '_glm_loop_mrope_bound', False) or not hasattr(mtp_layer, '_proj_and_transformer_layer'):
         return
     origin = mtp_layer._proj_and_transformer_layer
+    # Upstream's proj_and_transformer_layer takes rotary_pos_emb by keyword; activation recompute
+    # may replay it positionally, so look the parameter up by name instead of hardcoding a slot.
+    rotary_pos_emb_index = list(inspect.signature(origin).parameters).index('rotary_pos_emb')
 
     def proj_and_transformer_layer(*args, **kwargs):
         mrope = kwargs.get('rotary_pos_emb')
-        if mrope is None and len(args) > 6:
-            mrope = args[6]
+        if mrope is None and len(args) > rotary_pos_emb_index:
+            mrope = args[rotary_pos_emb_index]
         if mrope is None:
             raise RuntimeError('GLM-5.4 MTP layer requires a rotary_pos_emb (3-D MRoPE table).')
         with mtp_mrope_context(mrope), glm_loop_dsa_hooks():
@@ -297,18 +306,6 @@ class GlmLoopLoader(ModelLoader):
             raise NotImplementedError(
                 f"GLM-5.4 loop V1 trains BF16/FP32 weights and cannot load a {quant.get('quant_method')!r} "
                 'quantized checkpoint: use the BF16 release (e.g. ZhipuAI/GLM-5.4-BF16) or dequantize first.')
-        if config.experimental_attention_variant != 'dsa':
-            raise NotImplementedError(
-                "GLM-5.4 loop requires experimental_attention_variant='dsa' (set by the glm_loop parser branch).")
-        if not config.multi_latent_attention:
-            raise NotImplementedError('GLM-5.4 loop requires multi_latent_attention=True.')
-        if config.normalization != 'RMSNorm':
-            raise NotImplementedError(f"GLM-5.4 loop requires normalization='RMSNorm', got {config.normalization!r}.")
-        if config.position_embedding_type != 'mrope':
-            raise NotImplementedError("GLM-5.4 loop requires position_embedding_type='mrope' (GLM interleaved MRoPE).")
-        if (config.fp8 or config.fp4 or getattr(config, 'fp8_param', False) or getattr(config, 'fp4_param', False)):
-            raise NotImplementedError(
-                'GLM-5.4 loop V1 supports BF16/FP32 only; disable fp8/fp4 and fp8_param/fp4_param.')
         if getattr(config, 'is_multimodal', False) and not getattr(config, 'language_model_only', False):
             vision_config = getattr(getattr(config, 'hf_config', None), 'vision_config', None)
             if vision_config is None:
@@ -319,33 +316,6 @@ class GlmLoopLoader(ModelLoader):
             missing_vision = [name for name in required_vision if getattr(vision_config, name, None) is None]
             if missing_vision:
                 raise ValueError(f'GLM-5.4 vision_config is missing required fields {missing_vision}.')
-        if config.dsa_indexer_loss_coeff:
-            raise NotImplementedError(
-                'GLM-5.4 loop V1 has no DSA indexer auxiliary loss; use dsa_indexer_loss_coeff=0.')
-        if config.pipeline_model_parallel_size > 1:
-            raise NotImplementedError(
-                'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
-                'do not cross pipeline stages.')
-        validate_glm_loop_cp_config(config)
-        if (getattr(config, 'enable_hyper_connections', False) or getattr(config, 'enable_mhc_connections', False)
-                or (getattr(config, 'hc_count', 0) or 0) > 1 or getattr(config, 'runtime_generic_hc', False)):
-            raise NotImplementedError('GLM-5.4 loop does not support hyper-connections / mHC; disable them.')
-        if getattr(config, 'cpu_offloading', False):
-            raise NotImplementedError(
-                'GLM-5.4 loop calls its slot layers directly and does not offload activations; disable cpu_offloading.')
-        if config.recompute_granularity not in (None, 'full'):
-            raise NotImplementedError(
-                "GLM-5.4 loop supports recompute_granularity in ('full', None); selective recompute would "
-                'replay slots without the slot context.')
-        mtp_num_layers = config.mtp_num_layers or 0
-        if mtp_num_layers and (mtp_num_layers > 1 or config.mtp_shared_weights
-                               or getattr(config, 'mtp_use_repeated_layer', False) or
-                               (getattr(config, 'mtp_unroll_steps', None) or 1) > 1):
-            raise NotImplementedError('GLM-5.4 loop V1 supports at most one non-shared MTP step (mtp_num_layers=1); '
-                                      'disable multi-step MTP / mtp_shared_weights.')
-        if (len(config.glm_loop_indexer_types) != config.num_layers
-                or len(config.glm_loop_mlp_layer_types) != config.num_layers):
-            raise ValueError('glm_loop indexer_types / mlp_layer_types must list every physical layer.')
 
     def _replace_dsa_indexer(self, layer_specs):
         # Use Megatron-Core's DSAIndexer behavior (rotate_activation / scoring_relu / k_norm_fp32 /

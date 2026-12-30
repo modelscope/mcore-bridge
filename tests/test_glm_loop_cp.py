@@ -10,90 +10,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from test_glm_loop import _glm_loop_mcore_available
-from transformers import PretrainedConfig
+from test_glm_loop import _glm_loop_mcore_available, _TinyGlmConfig
 
 pytestmark = [
     pytest.mark.accel(2),
     pytest.mark.skipif(not _glm_loop_mcore_available(), reason='GLM-5.4 requires megatron-core >= 0.21'),
 ]
-
-_TINY_TEXT = dict(
-    model_type='glm_loop_text',
-    vocab_size=256,
-    pad_token_id=0,
-    bos_token_id=1,
-    eos_token_id=2,
-    hidden_size=256,
-    intermediate_size=512,
-    moe_intermediate_size=128,
-    num_hidden_layers=6,
-    num_attention_heads=8,
-    num_key_value_heads=8,
-    n_routed_experts=8,
-    n_shared_experts=1,
-    num_experts_per_tok=2,
-    n_group=1,
-    topk_group=1,
-    routed_scaling_factor=2.5,
-    norm_topk_prob=True,
-    scoring_func='sigmoid',
-    topk_method='noaux_tc',
-    q_lora_rank=128,
-    kv_lora_rank=128,
-    qk_nope_head_dim=64,
-    qk_rope_head_dim=64,
-    v_head_dim=64,
-    index_topk=16,
-    index_head_dim=128,
-    index_n_heads=8,
-    indexer_rope_interleave=True,
-    indexer_types=['full', 'full', 'full', 'shared', 'shared', 'full'],
-    mlp_layer_types=['dense', 'dense', 'sparse', 'sparse', 'sparse', 'sparse'],
-    loop_prelude_layers=2,
-    loop_layers=2,
-    loop_cycles=2,
-    loop_coda_layers=2,
-    loop_swa_window=8,
-    rms_norm_eps=1e-5,
-    max_position_embeddings=1024,
-    tie_word_embeddings=False,
-    attention_bias=False,
-    attention_dropout=0.0,
-    hidden_act='silu',
-    moe_router_dtype='float32',
-    first_k_dense_replace=2,
-    layer_types=['indexed_attention'] * 6,
-    num_nextn_predict_layers=0,
-    index_share_for_mtp_iteration=True,
-    rope_parameters={
-        'mrope_section': [8, 12, 12],
-        'partial_rotary_factor': 1.0,
-        'rope_theta': 1000000,
-        'rope_type': 'default',
-    },
-    rope_interleave=True,
-    position_embedding_type='mrope-interleave',
-)
-
-
-class _TinyTextConfig(PretrainedConfig):
-
-    model_type = 'glm_loop_text'
-
-    def __init__(self, **kwargs):
-        super().__init__(**{**_TINY_TEXT, **kwargs})
-
-
-class _TinyGlmConfig(PretrainedConfig):
-
-    model_type = 'glm_loop'
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.text_config = _TinyTextConfig()
-        self.tie_word_embeddings = False
-        self.architectures = ['GlmLoopForConditionalGeneration']
 
 
 def _build_model(cp_size):

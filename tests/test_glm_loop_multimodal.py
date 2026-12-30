@@ -300,30 +300,14 @@ def test_indexer_uses_mrope_for_slots_and_mtp_context():
         expected = GlmLoopDSAIndexer.__mro__[1]._apply_rope(indexer, x, mrope, 1.0)
         plain = indexer._apply_rope(x, one_dim, 1.0)
         assert not torch.allclose(plain, expected)
-        ctx = SlotContext(
-            slot_index=0,
-            physical=0,
-            cycle=-1,
-            runs_indexer=True,
-            group=0,
-            prefix_source=None,
-            window=8,
-            mrope_rotary_pos_emb=mrope)
+        ctx = SlotContext(slot_index=0, runs_indexer=True, window=8, mrope_rotary_pos_emb=mrope)
         with slot_context(ctx):
             got_slot = indexer._apply_rope(x, one_dim, 1.0)
         with mtp_mrope_context(mrope):
             got_mtp = indexer._apply_rope(x, one_dim, 1.0)
         torch.testing.assert_close(got_slot, expected, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(got_mtp, expected, atol=1e-6, rtol=1e-6)
-        bad_ctx = SlotContext(
-            slot_index=0,
-            physical=0,
-            cycle=-1,
-            runs_indexer=True,
-            group=0,
-            prefix_source=None,
-            window=8,
-            mrope_rotary_pos_emb=mrope[:seq - 1])
+        bad_ctx = SlotContext(slot_index=0, runs_indexer=True, window=8, mrope_rotary_pos_emb=mrope[:seq - 1])
         with slot_context(bad_ctx):
             with pytest.raises(RuntimeError, match='rows'):
                 indexer._apply_rope(x, one_dim, 1.0)
@@ -352,7 +336,7 @@ def test_multimodal_image_and_video_forward_backward_export_reload(tmp_path):
 
         # Image and video forward/backward: media reaches logits and both towers get grads.
         model.train()
-        for name, batch in (('image', _image_batch()), ('video', _video_batch())):
+        for batch in (_image_batch(), _video_batch()):
             model.zero_grad(set_to_none=True)
             logits = _forward(model, batch)
             assert torch.isfinite(logits).all()

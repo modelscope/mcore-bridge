@@ -593,6 +593,27 @@ class ModelConfig(TransformerConfig):
         missing = [name for name, value in required.items() if value is None]
         if missing:
             raise ValueError(f'glm_loop config is missing required fields: {missing}.')
+        if self.experimental_attention_variant != 'dsa':
+            raise NotImplementedError(
+                "GLM-5.4 loop requires experimental_attention_variant='dsa' (set by the glm_loop parser branch).")
+        if not self.multi_latent_attention:
+            raise NotImplementedError('GLM-5.4 loop requires multi_latent_attention=True.')
+        if self.normalization != 'RMSNorm':
+            raise NotImplementedError(f"GLM-5.4 loop requires normalization='RMSNorm', got {self.normalization!r}.")
+        if self.position_embedding_type != 'mrope':
+            raise NotImplementedError("GLM-5.4 loop requires position_embedding_type='mrope' (GLM interleaved MRoPE).")
+        if (self.fp8 or self.fp4 or getattr(self, 'fp8_param', False) or getattr(self, 'fp4_param', False)):
+            raise NotImplementedError(
+                'GLM-5.4 loop V1 supports BF16/FP32 only; disable fp8/fp4 and fp8_param/fp4_param.')
+        if self.dsa_indexer_loss_coeff:
+            raise NotImplementedError(
+                'GLM-5.4 loop V1 has no DSA indexer auxiliary loss; use dsa_indexer_loss_coeff=0.')
+        if (getattr(self, 'enable_hyper_connections', False) or getattr(self, 'enable_mhc_connections', False)
+                or (getattr(self, 'hc_count', 0) or 0) > 1 or getattr(self, 'runtime_generic_hc', False)):
+            raise NotImplementedError('GLM-5.4 loop does not support hyper-connections / mHC; disable them.')
+        if getattr(self, 'cpu_offloading', False):
+            raise NotImplementedError(
+                'GLM-5.4 loop calls its slot layers directly and does not offload activations; disable cpu_offloading.')
         prelude, loop = self.glm_loop_prelude_layers, self.glm_loop_layers
         cycles, coda = self.glm_loop_cycles, self.glm_loop_coda_layers
         if not (prelude >= 0 and loop > 0 and cycles >= 2 and coda >= 0):
@@ -682,8 +703,14 @@ class ModelConfig(TransformerConfig):
             raise ValueError(
                 'GLM-5.4 loop requires disable_parameter_transpose_cache=True: a loop layer runs twice in one '
                 'forward, and Transformer Engine would overwrite its weight gradient instead of accumulating it.')
+        mtp_num_layers = self.mtp_num_layers or 0
+        if mtp_num_layers and (mtp_num_layers > 1 or self.mtp_shared_weights
+                               or getattr(self, 'mtp_use_repeated_layer', False) or
+                               (getattr(self, 'mtp_unroll_steps', None) or 1) > 1):
+            raise NotImplementedError('GLM-5.4 loop V1 supports at most one non-shared MTP step (mtp_num_layers=1); '
+                                      'disable multi-step MTP / mtp_shared_weights.')
         # Run here so the error names the GLM-5.4 constraint before megatron's own assertions; the
-        # helper resolves the cp aliases itself and the loader/block validate again after syncing.
+        # helper resolves the cp aliases itself.
         validate_glm_loop_cp_config(self)
 
     def _format_config(self):

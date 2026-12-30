@@ -53,10 +53,6 @@ class GlmLoopLayout:
     def cycle_starts(self) -> Tuple[int, ...]:
         return tuple(self.prelude_layers + c * self.loop_layers for c in range(self.cycles))
 
-    @property
-    def region_boundaries(self) -> Tuple[int, ...]:
-        return self.cycle_starts + (self.first_coda_slot, )
-
     def physical(self, slot: int) -> int:
         prelude, loop = self.prelude_layers, self.loop_layers
         if slot < prelude:
@@ -86,10 +82,6 @@ class GlmLoopSlot:
     runs_indexer: bool  # this slot computes (and owns) its group's top-k
     group: int
     prefix_source: Optional[int]  # later cycles: cycle-0 slot whose KV is the prefix bank
-
-    @property
-    def is_later(self) -> bool:
-        return self.prefix_source is not None
 
 
 def resolve_layout(prelude_layers: int, loop_layers: int, cycles: int, coda_layers: int) -> GlmLoopLayout:
@@ -139,8 +131,3 @@ def build_slot_table(indexer_types: Sequence[str], layout: GlmLoopLayout) -> Tup
         group_of[s] = current
         slots.append(GlmLoopSlot(s, layout.physical(s), layout.cycle(s), anchor, current, None))
     return tuple(slots)
-
-
-def pattern_for_slots(slots: Sequence[GlmLoopSlot]) -> str:
-    """Per-slot F/S string: a slot that runs the indexer is F, everything else reads a shared top-k."""
-    return ''.join('F' if slot.runs_indexer else 'S' for slot in slots)

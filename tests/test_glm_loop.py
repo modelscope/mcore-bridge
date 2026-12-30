@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Single-GPU checks for GLM-5.4 (`glm_loop`): export/reload, backward, recompute, MTP, guards.
 
-The HF ``glm_loop`` architecture is not in released transformers; numerical HF parity is covered
-by the reference run in the PR description, while these tests exercise the mcore-bridge path with
-self-contained tiny configs.
+The HF ``glm_loop`` architecture is not in released transformers; these tests exercise the
+mcore-bridge path with self-contained tiny configs.
 """
 import os
 import pytest

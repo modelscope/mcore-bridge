@@ -33,8 +33,6 @@ from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_
 from torch.utils.checkpoint import checkpoint
 from typing import List, Optional, Set, Union, cast
 
-from mcore_bridge.config.model_config import validate_glm_loop_cp_config
-
 from .glm_loop_attention import SlotContext, glm_loop_dsa_hooks, slot_context
 from .glm_loop_layout import GlmLoopLayout, GlmLoopSlot, build_slot_table, resolve_glm_loop_layout
 from .topk_router import TopKRouter
@@ -134,13 +132,6 @@ class GlmLoopBlock(TransformerBlock):
         config = self.config
         layout = self.glm_loop_layout
         slots = self.glm_loop_slots
-        if getattr(config, 'enable_hyper_connections', False) or (getattr(config, 'hc_count', 0) or 0) > 1 \
-                or getattr(config, 'enable_mhc_connections', False) or getattr(config, 'runtime_generic_hc', False):
-            raise NotImplementedError('GLM-5.4 loop does not support hyper-connections / mHC.')
-        if config.pipeline_model_parallel_size > 1:
-            raise NotImplementedError('GLM-5.4 loop requires pipeline_model_parallel_size=1: region boundaries and '
-                                      'cross-cycle KV banks do not cross pipeline stages.')
-        validate_glm_loop_cp_config(config)
         if len(self.layers) != layout.physical_layers:
             raise ValueError(f'GLM-5.4 loop layout expects {layout.physical_layers} physical layers '
                              f'(P={layout.prelude_layers}+L={layout.loop_layers}+C={layout.coda_layers}), '
@@ -165,11 +156,7 @@ class GlmLoopBlock(TransformerBlock):
         layer = self.layers[slot.physical]
         ctx = SlotContext(
             slot_index=slot.index,
-            physical=slot.physical,
-            cycle=slot.cycle,
             runs_indexer=slot.runs_indexer,
-            group=slot.group,
-            prefix_source=slot.prefix_source,
             window=self.config.glm_loop_swa_window,
             shared_topk=shared_topk,
             bank_key=bank_key,
@@ -185,9 +172,6 @@ class GlmLoopBlock(TransformerBlock):
             # Non-reentrant checkpoint with `early_stop=False` is the only supported mode:
             # `early_stop=True` truncates the recompute of a slot whose bank feed is reused,
             # and proper recompute replay must not update the MoE expert bias again.
-            if hidden_states.dtype == torch.float32:
-                raise RuntimeError('fp32 attention cannot be recomputed with early_stop=False; run the fp32 '
-                                   'audit without recompute (recompute_granularity=none).')
             output = checkpoint(
                 run,
                 hidden_states,
@@ -228,13 +212,6 @@ class GlmLoopBlock(TransformerBlock):
         if extract_layer_indices:
             raise NotImplementedError('GLM-5.4 loop does not support extract_layer_indices: repeated slots have no '
                                       '1:1 mapping to physical layer indices.')
-        if self.config.fp8 or self.config.fp4:
-            raise NotImplementedError('GLM-5.4 loop is validated for BF16/FP32 only; fp8/fp4 are not supported.')
-        if getattr(self.config, 'cpu_offloading', False):
-            raise NotImplementedError('GLM-5.4 loop does not support cpu_offloading.')
-        if self.config.recompute_granularity == 'selective':
-            raise NotImplementedError("GLM-5.4 loop supports recompute_granularity in ('full', None) only; "
-                                      'selective recompute is not wired to the slot scheduler.')
         if padding_mask is None:
             padding_mask = kwargs.pop('padding_mask', None)
         else:
