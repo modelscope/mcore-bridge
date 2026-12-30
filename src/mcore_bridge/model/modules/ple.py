@@ -705,9 +705,10 @@ class Qwen4ExpTextPLELayer(nn.Module):
         Geometry only, so every rank picks the same branch (different collectives would deadlock):
         the shortest run is taken over every CP rank's spans, not only this rank's."""
         local_len = total // (self.sp_size * self.cp_size)
-        every_run = (run for cp_rank in range(self.cp_size)
-                     for spans in [partition.spans(documents, total, self.cp_size, cp_rank)]
-                     for tp_rank in range(self.sp_size) for run in self._local_runs(total, spans, tp_rank))
+        every_run = (
+            run for cp_rank in range(self.cp_size)
+            for spans in [partition.spans(documents, total, self.cp_size, cp_rank)] for tp_rank in range(self.sp_size)
+            for run in self._local_runs(total, spans, tp_rank))
         shortest = min(run[1] for run in every_run)
         if shortest < self.context_rows:
             return (f'the shortest run is {shortest} rows, below the {self.context_rows}-row window '

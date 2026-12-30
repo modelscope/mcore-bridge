@@ -226,6 +226,7 @@ def test_ple_halo_shortfall_agrees_across_cp_ranks():
     spans: rank 1's own runs all cover the window while rank 0 holds a 6-row document, so a verdict
     taken from the local spans alone would split the ranks over different collectives."""
     from types import SimpleNamespace
+
     from mcore_bridge.utils.megatron_utils import ContextParallelPartition
 
     partition = ContextParallelPartition.of('contiguous')
