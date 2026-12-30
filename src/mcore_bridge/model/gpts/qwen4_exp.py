@@ -596,8 +596,7 @@ class Qwen4ExpBridge(Qwen3NextBridge):
                 ple_emb.fill_table_from_hf(layer_sd)
                 if not getattr(ple_emb, '_host_table_loaded', False):
                     raise RuntimeError(f'CPU-offloaded PLE table of {self.hf_layers_prefix}.{layer_idx} is still empty '
-                                       f'after reading {hf_model_dir!r}: the n-gram weights are missing there or '
-                                       'their keys do not match this model.')
+                                       f'after reading {hf_model_dir!r}: the checkpoint carries no n-gram table there.')
                 loaded += 1
         return loaded
 
