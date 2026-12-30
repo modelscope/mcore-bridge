@@ -189,6 +189,13 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
     hf_lm_head_key = 'model.llm.unembed.weight'
 
     def __init__(self, config):
+        # v5/twinkle builds a plain ModelConfig, bypassing Inkling2LoopConfig's guards; the replicated
+        # dense modules (duplicated TELinear, plain nn.Conv1d) only load correctly with these sizes=1.
+        sizes = (config.tensor_model_parallel_size, config.pipeline_model_parallel_size,
+                 config.expert_tensor_parallel_size)
+        if any(size != 1 for size in sizes):
+            raise ValueError('Inkling-2-Mini requires tensor_model_parallel_size=pipeline_model_parallel_size='
+                             'expert_tensor_parallel_size=1; only DP, EP and CP are supported.')
         super().__init__(config)
         self._source_native_format = False
         self._source_dtypes = {}

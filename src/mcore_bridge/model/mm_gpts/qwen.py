@@ -147,7 +147,13 @@ class Ovis2_5Vit(HuggingFaceVit):
         VisualEmbedding = get_class_from_dynamic_module('modeling_ovis2_5.VisualEmbedding', hf_config.name_or_path)
         INDICATOR_IDS = get_class_from_dynamic_module('modeling_ovis2_5.INDICATOR_IDS', hf_config.name_or_path)
         VisualTokenizer = get_class_from_dynamic_module('modeling_ovis2_5.VisualTokenizer', hf_config.name_or_path)
-        vit = AutoModel.from_config(hf_config.vit_config)
+        # vit_config is the remote Siglip2NavitConfig; AutoModel only recognizes it once the remote
+        # Siglip2NavitModel is registered (mirrors swift Ovis2_5Loader.compat_register_vision).
+        vit_model_cls = get_class_from_dynamic_module('modeling_ovis2_5.Siglip2NavitModel', hf_config.name_or_path)
+        AutoModel.register(type(hf_config.vit_config), vit_model_cls, exist_ok=True)
+        # Remote Siglip2NavitModel sets the 4.x-era _supports_flash_attn_2 (unrecognized by transformers
+        # 5.x) and _supports_sdpa=False; eager is the compatible attention for the vision tower.
+        vit = AutoModel.from_config(hf_config.vit_config, attn_implementation='eager')
         self.visual_tokenizer = VisualTokenizer(
             vit=vit, visual_vocab_size=hf_config.visual_vocab_size, image_processor_name_or_path=hf_config.name_or_path)
         self.visual_tokenizer.head.to(dtype=vit.dtype)

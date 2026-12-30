@@ -9,8 +9,19 @@ from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import safe_ddp_context
 
 
+def compat_torch_fx_flag():
+    # 4.x remote modeling files import is_torch_fx_available, which transformers 5.x removed; shim it into
+    # this process. Idempotent and never undone: an imported module keeps resolving the name later.
+    import transformers.utils.import_utils as import_utils
+
+    if not hasattr(import_utils, 'is_torch_fx_available'):
+        import_utils.is_torch_fx_available = lambda: True
+
+
 @contextmanager
 def patch_get_dynamic_module():
+    # Only the download hook is scoped to this block; the torch-fx shim above is process-wide.
+    compat_torch_fx_flag()
     origin_get_cached_module_file = dynamic_module_utils.get_cached_module_file
 
     def new_get_cached_module_file(pretrained_model_name_or_path, *args, **kwargs):
@@ -22,6 +33,13 @@ def patch_get_dynamic_module():
         yield
     finally:
         dynamic_module_utils.get_cached_module_file = origin_get_cached_module_file
+
+
+def mirror_legacy_flash_attn_flag(klass):
+    # transformers 5.x reads only _supports_flash_attn, so remote vit classes declaring just the legacy
+    # _supports_flash_attn_2 are refused FA2; mirror the declaration before the tower is instantiated.
+    if klass.__dict__.get('_supports_flash_attn_2', False) and not klass.__dict__.get('_supports_flash_attn', False):
+        klass._supports_flash_attn = True
 
 
 class HuggingFaceVit(_HuggingFaceModule, ABC):

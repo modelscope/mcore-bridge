@@ -3,16 +3,19 @@ import math
 import torch
 from contextlib import contextmanager
 from megatron.core import parallel_state
-from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TELinear
+from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TELinear, TENorm, TERowParallelLinear
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import _yarn_get_concentration_factor_from_config
 from megatron.core.tensor_parallel.mappings import (gather_from_tensor_model_parallel_region,
                                                     scatter_to_tensor_model_parallel_region)
 from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 from torch import Tensor, nn
 from typing import Optional, Tuple
+
+from mcore_bridge.tuners import LoraParallelLinear
 
 from ..constant import ModelType
 from ..register import ModelLoader, ModelMeta, register_model
@@ -23,9 +26,81 @@ try:
 except ImportError:
     fused_recurrent_simple_gla = None
 
+try:
+    from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules
+    from megatron.core.ssm.kda_layer_config import KDALayerConfig
+
+    class BailingKimiDeltaAttention(KimiDeltaAttention):
+        """KDA layer built on the shared model config, which carries no linear-attention dimensions."""
+
+        def __init__(self, config, submodules, **kwargs):
+            super().__init__(config=_kda_layer_config(config), submodules=submodules, **kwargs)
+except ImportError:
+    # Megatron older than 0.21 has no KDA layer; BailingMoeV2_5 keeps the lightning-attention path.
+    KimiDeltaAttention = KimiDeltaAttentionSubmodules = KDALayerConfig = None
+    BailingKimiDeltaAttention = None
+
+_KDA_REQUIREMENT = ('BailingMoeV3 KDA layers require megatron-core 0.21 with flash-linear-attention KDA ops. '
+                    'Install it with: pip install -U "megatron-core>=0.21,<0.22"')
+_KDA_FP8_REQUIREMENT = ('fp8 BailingMoeV3 KDA layers are not mapped by this bridge; the fused in_proj/conv1d block '
+                        'scales are not split per section')
+
+
+def _is_kda_config(hf_config) -> bool:
+    """BailingMoeV3 replaces the V2_5 lightning attention with Kimi Delta Attention."""
+    return hasattr(hf_config, 'no_kda_lora')
+
+
+def _kda_layer_config(config: TransformerConfig):
+    """KDA layer config: the shared model config carries no linear-attention dimensions."""
+    if KDALayerConfig is None:
+        raise ImportError(_KDA_REQUIREMENT)
+    hf_config = config.hf_config
+    kda_config = KDALayerConfig.from_config(config)
+    kda_config.linear_num_key_heads = hf_config.num_attention_heads
+    kda_config.linear_num_value_heads = hf_config.num_attention_heads
+    kda_config.linear_key_head_dim = hf_config.head_dim
+    kda_config.linear_value_head_dim = hf_config.v_head_dim
+    kda_config.linear_conv_kernel_dim = hf_config.short_conv_kernel_size
+    kda_config.kda_two_stage_gates = not hf_config.no_kda_lora
+    kda_config.kda_safe_gate = getattr(hf_config, 'kda_safe_gate', False)
+    kda_config.kda_lower_bound = getattr(hf_config, 'kda_lower_bound', None)
+    kda_config.validate_kda()
+    return kda_config
+
+
+def _kda_self_attention_spec():
+    if BailingKimiDeltaAttention is None:
+        raise ImportError(_KDA_REQUIREMENT)
+    return ModuleSpec(
+        module=BailingKimiDeltaAttention,
+        submodules=KimiDeltaAttentionSubmodules(
+            in_proj=TEColumnParallelLinear,
+            beta_proj=TEColumnParallelLinear,
+            out_norm=TENorm,
+            out_proj=TERowParallelLinear,
+        ),
+    )
+
+
+def _kda_local_sections(full, sections, tp_rank: int, tp_size: int):
+    """TP slice of a section-major fused tensor: every section is sharded, then re-concatenated."""
+    if tp_size == 1:
+        return full
+    return torch.cat([part.chunk(tp_size, dim=0)[tp_rank] for part in torch.split(full, sections, dim=0)], dim=0)
+
+
+def _kda_merge_sections(gathered, local_sections, tp_size: int):
+    """Inverse of ``_kda_local_sections`` over a rank-major TP all-gather."""
+    if tp_size == 1:
+        return gathered
+    per_rank = gathered.reshape(tp_size, -1, *gathered.shape[1:])
+    return torch.cat([part.reshape(-1, *gathered.shape[1:]) for part in torch.split(per_rank, local_sections, dim=1)],
+                     dim=0)
+
 
 class BailingHybridBridge(BailingMoeBridge):
-    additional_dim0_keys = {'g_proj'}
+    additional_dim0_keys = {'g_proj', 'beta_proj'}
 
     def _set_layer_attn(self, mg_layer, hf_state_dict, layer_idx: int, to_mcore: bool):
         layer_type = self.config.hf_config.attention_layer_type[layer_idx]
@@ -35,12 +110,72 @@ class BailingHybridBridge(BailingMoeBridge):
                 self._set_mla_attn_state(mg_attn, hf_state_dict, f'{self.hf_attn_prefix}.', layer_idx, to_mcore))
 
         elif layer_type == 'linear_attention':
-            hf_state_dict.update(
-                self._set_attn_state(mg_attn, hf_state_dict, f'{self.hf_attn_prefix}.', layer_idx, to_mcore))
-            for key in ['g_proj', 'g_norm']:
-                self._set_state_dict(mg_layer, f'self_attention.{key}.weight', hf_state_dict, f'attention.{key}.weight',
-                                     to_mcore)
+            if _is_kda_config(self.config.hf_config):
+                hf_state_dict.update(
+                    self._set_kda_attn_state(mg_attn, hf_state_dict, f'{self.hf_attn_prefix}.', layer_idx, to_mcore))
+            else:
+                hf_state_dict.update(
+                    self._set_attn_state(mg_attn, hf_state_dict, f'{self.hf_attn_prefix}.', layer_idx, to_mcore))
+                for key in ['g_proj', 'g_norm']:
+                    self._set_state_dict(mg_layer, f'self_attention.{key}.weight', hf_state_dict,
+                                         f'attention.{key}.weight', to_mcore)
         self._set_state_dict(mg_layer, 'input_layernorm.weight', hf_state_dict, self.hf_input_layernorm_key, to_mcore)
+        return hf_state_dict
+
+    def _set_kda_attn_state(self, mg_attn, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
+        """Map BailingMoeV3 Kimi Delta Attention weights.
+
+        ``in_proj`` fuses [query, key, value, raw decay gate, output gate] and ``conv1d`` fuses
+        [query, key, value] channels, so both need per-section TP sharding instead of a plain chunk.
+        """
+        if to_mcore:
+            hf_state_dict = self._remove_prefix(hf_state_dict, hf_prefix)
+        else:
+            hf_state_dict = {}
+        hf_config = self.config.hf_config
+        if not hf_config.no_kda_lora:
+            raise NotImplementedError('BailingMoeV3 two-stage (low-rank) KDA gates are not mapped by this bridge')
+        if self._peft_format or (mg_attn is not None and isinstance(mg_attn.in_proj, LoraParallelLinear)):
+            raise NotImplementedError('LoRA on BailingMoeV3 KDA layers is not mapped by this bridge; '
+                                      'the fused in_proj/conv1d weights have no adapter slots')
+        qk_dim = hf_config.head_dim * hf_config.num_attention_heads
+        v_dim = hf_config.v_head_dim * hf_config.num_attention_heads
+        # A PP stage that does not own this layer still joins the export collectives below, so the
+        # fused params are read through ``None`` exactly like the standard ``_set_state_dict`` path.
+        fused = (
+            ('in_proj', None if mg_attn is None else mg_attn.in_proj.weight, [qk_dim, qk_dim, v_dim, qk_dim, v_dim],
+             ['q_proj', 'k_proj', 'v_proj', 'f_proj', 'g_proj']),
+            ('conv1d', None if mg_attn is None else mg_attn.conv1d.weight, [qk_dim, qk_dim, v_dim],
+             ['q_conv1d', 'k_conv1d', 'v_conv1d']),
+        )
+        if to_mcore:
+            for _, param, sections, hf_names in fused:
+                if any(f'{name}.weight_scale_inv' in hf_state_dict for name in hf_names):
+                    raise NotImplementedError(_KDA_FP8_REQUIREMENT)
+                full = torch.cat([hf_state_dict[f'{name}.weight'].load() for name in hf_names], dim=0)
+                self._set_param(param, _kda_local_sections(full, sections, self.tp_rank, self.tp_size), None)
+        else:
+            for name, param, sections, hf_names in fused:
+                if not self._export_module_selected(name):
+                    continue
+                # Reuse the standard TP all-gather + PP/EP broadcast: every rank must join those
+                # collectives, so a private gather here would deadlock the export.
+                gathered, scale_inv = self._get_weight(None if param is None else param.data, f'{name}.weight', 0,
+                                                       False)
+                if scale_inv is not None:
+                    raise NotImplementedError(_KDA_FP8_REQUIREMENT)
+                if gathered is None:
+                    continue
+                full = _kda_merge_sections(gathered, [s // self.tp_size for s in sections], self.tp_size)
+                for hf_name, part in zip(hf_names, torch.split(full, sections, dim=0)):
+                    hf_state_dict[f'{hf_name}.weight'] = part
+        for mg_key, hf_key in (('beta_proj.weight', 'b_proj.weight'), ('out_norm.weight', 'o_norm.weight'),
+                               ('out_proj.weight', 'o_proj.weight'), ('A_log', 'A_log'), ('dt_bias', 'dt_bias')):
+            self._set_state_dict(mg_attn, mg_key, hf_state_dict, hf_key, to_mcore)
+        if to_mcore:
+            hf_state_dict = {}
+        else:
+            hf_state_dict = self._add_prefix(hf_state_dict, hf_prefix)
         return hf_state_dict
 
 
@@ -241,6 +376,9 @@ class BailingHybridLoader(ModelLoader):
         self.config.multi_latent_attention = multi_latent_attention
         for i, layer_spec in enumerate(layer_specs.layer_specs):
             if hf_config.attention_layer_type[i] == 'linear_attention':
+                if _is_kda_config(hf_config):
+                    layer_spec.submodules.self_attention = _kda_self_attention_spec()
+                    continue
                 linear_spec = linear_layer_specs.layer_specs[i].submodules.self_attention
                 linear_spec.module = LinearAttention
                 linear_spec.submodules.linear_qkv = TEColumnParallelLinear

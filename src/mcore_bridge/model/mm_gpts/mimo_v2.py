@@ -621,10 +621,12 @@ class MiMoV2Loader(ModelLoader):
         # swift's global flash check misses it and TE fails deep with no available backend.
         hf_config = getattr(config, 'hf_config', None)
         if getattr(hf_config, 'add_swa_attention_sink_bias', False):
+            from megatron.core.transformer.enums import AttnBackend
             backend = getattr(config, 'attention_backend', None)
             if getattr(backend, 'name', backend) == 'flash':
-                raise ValueError('MiMo-V2 SWA attention sinks need a learnable softmax_type, which the flash '
-                                 'attention backend does not support; use attention_backend=fused (or auto).')
+                logger.warning('MiMo-V2 SWA attention sinks need a learnable softmax_type, which the flash '
+                               'attention backend does not support. Falling back to attention_backend=auto.')
+                config.attention_backend = AttnBackend.auto
         # The dual-RoPE override returns a per-family dict and no precomputed cos/sin, which the
         # flash-decode / cuda-graph / flashinfer-fused-rope inference paths require.
         if getattr(config, 'flash_decode', False) or getattr(config, 'enable_cuda_graph', False):

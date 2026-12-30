@@ -463,8 +463,10 @@ def test_loader_guards(change, match):
         mimo_v2.MiMoV2Loader(config)
 
 
-def test_loader_rejects_flash_backend_with_swa_sink():
-    # TE disables every flash backend for the learnable SWA sink; reject swift's default up front.
+def test_loader_falls_back_from_flash_backend_with_swa_sink():
+    # TE disables every flash backend for the learnable SWA sink; swift's default flash falls back to auto.
+    from megatron.core.transformer.enums import AttnBackend
+
     config = NS(
         context_parallel_size=1,
         fp8=None,
@@ -474,15 +476,17 @@ def test_loader_rejects_flash_backend_with_swa_sink():
         tensor_model_parallel_size=1,
         attention_backend=NS(name='flash'),
         hf_config=NS(add_swa_attention_sink_bias=True))
-    with pytest.raises(ValueError, match='attention_backend=fused'):
-        mimo_v2.MiMoV2Loader(config)
+    mimo_v2.MiMoV2Loader(config)
+    assert config.attention_backend is AttnBackend.auto
     for backend in ('fused', 'auto'):
         config.attention_backend = NS(name=backend)
         mimo_v2.MiMoV2Loader(config)
+        assert config.attention_backend == NS(name=backend)
     # Without the sink (or without an hf_config, as in the guard tests above) flash stays allowed.
     config.attention_backend = NS(name='flash')
     config.hf_config = NS(add_swa_attention_sink_bias=False)
     mimo_v2.MiMoV2Loader(config)
+    assert config.attention_backend == NS(name='flash')
 
 
 @pytest.mark.parametrize('audio_key', ['input_features', 'audio_codes', 'audio_embeds'])

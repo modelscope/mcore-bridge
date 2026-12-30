@@ -21,7 +21,7 @@ from megatron.core.transformer.multi_token_prediction import tie_word_embeddings
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import WrappedTensor, deprecate_inference_params
-from typing import Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.utils import get_logger, roll_tensor
@@ -148,9 +148,10 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             config.cache_mla_latents = False
             config.rotary_scaling_factor = 40
             self._init_mla_softmax_scale(config)
-        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding; a seq_cls
-        # head is never tied -- force the tie off so it keeps its own [num_labels, hidden] weight.
-        _share_embed_output = not config.untie_embeddings_and_output_weights and config.task_type != 'seq_cls'
+        # Only causal_lm / generative_reranker tie the LM head to the vocab embedding: a seq_cls head keeps its
+        # own [num_labels, hidden] weight, and an embedding model drops output_layer entirely (below).
+        _share_embed_output = (not config.untie_embeddings_and_output_weights
+                               and config.task_type not in ('seq_cls', 'embedding'))
         # 0.20's GPTModel rejects mHC + PP>1 + MTP because upstream contracts the residual before the
         # MTP block. Only models that explicitly transport the multi-stream may bypass that guard.
         bypass_mhc_guard = (
@@ -374,6 +375,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[torch.Tensor] = None,
+        output_processor: Optional[Callable[..., Any]] = None,
+        output_processor_context: Optional[Any] = None,
     ) -> torch.Tensor:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoeder and finally into the post
@@ -471,6 +474,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=extra_block_kwargs,
             inference_context=inference_context,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
         )
 
     def _forward_output_layer(self, hidden_states, *args, **kwargs):
@@ -554,6 +559,8 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                      runtime_gather_output=None,
                      extra_block_kwargs=None,
                      inference_context=None,
+                     output_processor=None,
+                     output_processor_context=None,
                      **kwargs):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
@@ -660,6 +667,26 @@ class GPTModel(PeftHeadShardedStateDictMixin, McoreGPTModel):
                 # Reshape [B, 1, H] -> [1, B, H], extract each sample's true last-token hidden
                 # state, unsqueeze back so the output layer (S x B x H) sees only the final token.
                 hidden_states = inference_context.last_token_logits(hidden_states.squeeze(1).unsqueeze(0)).unsqueeze(1)
+
+        if output_processor is not None:
+            return output_processor(
+                hidden_states=hidden_states,
+                output_layer=self.output_layer,
+                output_weight=output_weight,
+                labels=labels,
+                loss_mask=loss_mask,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                decoder_input=decoder_input,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                runtime_gather_output=runtime_gather_output,
+                context=output_processor_context,
+                compute_language_model_loss=self.compute_language_model_loss,
+                scale_logits=getattr(self, '_scale_logits', None),
+                config=self.config,
+            )
 
         if self.config.task_type == 'embedding':
             logits = F.normalize(hidden_states, p=2, dim=-1)

@@ -93,9 +93,10 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, 
                 scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
                 scores = torch.relu(scores).sum(dim=1) / scale
                 for left, right in spans:
-                    local = scores[left - start:right - start]
+                    limit = max(local_k, (right - doc_start) // compress_ratio)
+                    local = scores[left - start:right - start, :limit]
                     visible = (torch.arange(left, right, device=q.device) - doc_start + 1) // compress_ratio
-                    valid = block_ids[None, :] < visible[:, None]
+                    valid = block_ids[None, :limit] < visible[:, None]
                     local.masked_fill_(~valid, float('-inf'))
                     selected = _stable_topk_indices(local, local_k)
                     top_blocks[left:right, :local_k] = selected + block_start
@@ -268,7 +269,9 @@ class QSAIndexer(nn.Module):
             end = min(start + chunk_size, s)
             scores = torch.einsum('bqhd,bkd->bqhk', q[:, start:end].float(), keys_float)
             scores = torch.relu(scores).sum(dim=2) / math.sqrt(self.index_head_dim)
-            scores = scores.masked_fill((block_ids[None, :] >= n_blocks[start:end, None])[None], float('-inf'))
+            limit = max(k, end // R)
+            invalid = block_ids[None, :limit] >= n_blocks[start:end, None]
+            scores = scores[..., :limit].masked_fill(invalid[None], float('-inf'))
             selected = _stable_topk_indices(scores, k)
             top_blocks[:, start:end] = selected
             keep[:, start:end] = selected < n_blocks[None, start:end, None]

@@ -1,11 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import importlib.util
 import torch
+from einops import rearrange
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm, TERowParallelLinear
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.ssm import mamba_mixer as _mamba_mixer_module
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
-from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules
+from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules, mamba_split_conv1d_scan_combined
 from megatron.core.transformer.spec_utils import ModuleSpec
 from typing import Optional
 
@@ -17,7 +20,62 @@ from ..constant import ModelType
 from ..hybrid_model import HybridModel
 from ..register import ModelLoader, ModelMeta, register_model
 
+# mcore>=0.20 declares whether the fused scan accepts state_dtype and ships a seq_idx rebuild helper;
+# older cores (0.18.x) lack both, so the fp32 override falls back to the base packing behavior there.
+MAMBA_HAS_STATE_DTYPE = getattr(_mamba_mixer_module, 'MAMBA_HAS_STATE_DTYPE', False)
+_HAS_PACKED_SEQ_HELPERS = importlib.util.find_spec('megatron.core.ssm.packed_seq_helpers') is not None
+
 logger = get_logger()
+
+
+class NemotronHMambaMixer(MambaMixer):
+    """MambaMixer that runs the fused conv1d+SSM training core in float32.
+
+    mamba_ssm's chunk-scan backward overflows bfloat16 (weight grads saturate at the bf16
+    max / turn NaN) even when the forward is finite; the fp32 scan is stable and matches
+    HuggingFace's fp32 Nemotron-H reference. Only the SSM core is upcast -- in_proj /
+    out_proj / the gated RMSNorm stay in the parameter dtype, so the large TE GEMMs and
+    their gradients are unaffected.
+    """
+
+    def _ssm_training(self, zxBCdt, packed_seq_params=None):
+        dtype = zxBCdt.dtype
+        zxBCdt = rearrange(zxBCdt, 'l b d -> b l d').contiguous().float()
+        A = -torch.exp(self.cp.get_A_log().float())
+        seq_idx = None
+        if packed_seq_params is not None:
+            from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
+
+            available, reason = _check_mamba_sequence_packing_support(for_inference_not_training=False)
+            assert available, reason
+            seq_idx = packed_seq_params.seq_idx
+            if seq_idx is None and _HAS_PACKED_SEQ_HELPERS:
+                from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx
+                seq_idx = build_packed_seq_idx(packed_seq_params, zxBCdt.shape[1])
+        # The scan runs in float32 here, so its recurrent state is float32 too: the bf16 state dtype
+        # upstream may select to save memory is exactly the precision this override keeps.
+        state_dtype_kwarg = {'state_dtype': torch.float32} if MAMBA_HAS_STATE_DTYPE else {}
+        y = mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            rearrange(self.cp.get_conv1d_weight().float(), 'd 1 w -> d w'),
+            self.cp.get_conv1d_bias().float(),
+            self.cp.get_dt_bias().float(),
+            A,
+            D=(rearrange(self.cp.get_D().float(), '(h p) -> h p', p=self.headdim)
+               if self.D_has_hdim else self.cp.get_D().float()),
+            chunk_size=self.chunk_size,
+            activation=self.activation,
+            headdim=None if self.D_has_hdim else self.headdim,
+            ngroups=self.cp.ngroups_local_tpcp,
+            norm_before_gate=self.norm_before_gate,
+            seq_idx=seq_idx,
+            **state_dtype_kwarg,
+        )
+        y = rearrange(y, 'b l d -> l b d').contiguous().to(dtype)
+        y = self.cp.post_conv_ssm(y, packed_seq_params)
+        if self.rmsnorm:
+            y = self.norm(y)
+        return y
 
 
 class NemotronHBridge(GPTBridge):
@@ -309,6 +367,18 @@ class NemotronHBridge(GPTBridge):
             hf_state_dict = self._add_prefix(hf_state_dict, hf_prefix)
         return hf_state_dict
 
+    @staticmethod
+    def _seed_init_mtp(config, modules) -> None:
+        """Seed-init the 2D weights of MTP modules whose checkpoint weights are absent.
+
+        With ``perform_initialization=False`` they stay ``torch.empty`` storage, and the MTP forward
+        turns that into NaN gradients.
+        """
+        for module in modules:
+            for param in module.parameters():
+                if param.ndim == 2:
+                    config.init_method(param.data)
+
     def _convert_mtp_layer(self, lm_model, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
         """Map one MTP depth, whose inner layers span several HF indices.
 
@@ -320,13 +390,28 @@ class NemotronHBridge(GPTBridge):
         mtp_layer = lm_model.mtp.layers[layer_idx] if hasattr(lm_model, 'mtp') else None
         n_inner = len(pattern)
         exported = {}
+        if to_mcore and mtp_layer is not None:
+            prefixes = [f'{hf_prefix}{layer_idx * n_inner + i}.' for i in range(n_inner)]
+            if all(not self._remove_prefix(hf_state_dict, p) for p in prefixes):
+                # Whole MTP depth absent: the per-inner continue left torch.empty params uninitialized
+                # (perform_initialization=False), so MTP forward read allocator garbage -> NaN.
+                logger.warning(f'MTP depth {layer_idx} weights not found under {hf_prefix}{layer_idx}*; '
+                               'randomly initializing (seeded init_method).')
+                self._seed_init_mtp(mtp_layer.config, [mtp_layer])
+                return {}
         for inner_idx in range(n_inner):
             inner_prefix = f'{hf_prefix}{layer_idx * n_inner + inner_idx}.'
             if to_mcore:
                 inner_sd = self._remove_prefix(hf_state_dict, inner_prefix)
                 if not inner_sd:
-                    logger.info(f'MTP inner layer {inner_prefix} safetensors weights not found, '
-                                'this part will be randomly initialized.')
+                    # A partly absent depth leaves the same torch.empty params as a fully absent one.
+                    logger.warning(f'MTP inner layer {inner_prefix} safetensors weights not found, '
+                                   'randomly initializing (seeded init_method).')
+                    missing = [mtp_layer.mtp_model_layer.layers[inner_idx]]
+                    # enorm/hnorm/eh_proj live on the MTP layer itself and are loaded with inner 0.
+                    if inner_idx == 0:
+                        missing += [mtp_layer.enorm, mtp_layer.hnorm, mtp_layer.eh_proj]
+                    self._seed_init_mtp(mtp_layer.config, missing)
                     continue
             else:
                 inner_sd = {}
@@ -367,7 +452,7 @@ class NemotronHLoader(ModelLoader):
             submodules=MambaLayerSubmodules(
                 norm=TENorm,
                 mixer=ModuleSpec(
-                    module=MambaMixer,
+                    module=NemotronHMambaMixer,
                     submodules=MambaMixerSubmodules(
                         in_proj=TEColumnParallelLinear,
                         out_proj=TERowParallelLinear,
