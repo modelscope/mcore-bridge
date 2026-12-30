@@ -594,8 +594,10 @@ class Qwen4ExpBridge(Qwen3NextBridge):
                 layer_prefix = f'{self.hf_layers_prefix}.{layer_idx}.'
                 layer_sd = self._remove_prefix(hf_sd, layer_prefix)
                 ple_emb.fill_table_from_hf(layer_sd)
-                if getattr(ple_emb, '_host_table_loaded', False):
-                    loaded += 1
+                if not getattr(ple_emb, '_host_table_loaded', False):
+                    raise RuntimeError(f'CPU-offloaded PLE table of {self.hf_layers_prefix}.{layer_idx} is still empty '
+                                       f'after reading {hf_model_dir!r}: the checkpoint carries no n-gram table there.')
+                loaded += 1
         return loaded
 
     def _set_layer_state(self, mg_layer, hf_state_dict, hf_prefix: str, layer_idx: int, to_mcore: bool):
