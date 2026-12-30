@@ -700,12 +700,15 @@ class Qwen4ExpTextPLELayer(nn.Module):
         local_len = total // (self.sp_size * self.cp_size)
         return cp_local // local_len, cp_rank, slot
 
-    def _halo_shortfall(self, total: int, documents: List[tuple], partition: ContextParallelPartition,
-                        spans: List[tuple]) -> Optional[str]:
+    def _halo_shortfall(self, total: int, documents: List[tuple], partition: ContextParallelPartition) -> Optional[str]:
         """Why the tail exchange cannot be used for this microbatch, ``None`` when it can.
-        Geometry only, so every rank picks the same branch (different collectives would deadlock)."""
+        Geometry only, so every rank picks the same branch (different collectives would deadlock):
+        the shortest run is taken over every CP rank's spans, not only this rank's."""
         local_len = total // (self.sp_size * self.cp_size)
-        shortest = min(run[1] for tp_rank in range(self.sp_size) for run in self._local_runs(total, spans, tp_rank))
+        every_run = (run for cp_rank in range(self.cp_size)
+                     for spans in [partition.spans(documents, total, self.cp_size, cp_rank)]
+                     for tp_rank in range(self.sp_size) for run in self._local_runs(total, spans, tp_rank))
+        shortest = min(run[1] for run in every_run)
         if shortest < self.context_rows:
             return (f'the shortest run is {shortest} rows, below the {self.context_rows}-row window '
                     f'({partition.short_run_hint(self.cp_size, self.context_rows)})')
@@ -783,7 +786,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         # SP off with TP > 1 duplicates the compute, so every copy would consume the same tail and
         # the reduce-scatter would count its gradient tp times.
         tp_duplicated = self.tp_size > 1 and self.sp_size == 1
-        shortfall = self._halo_shortfall(total, documents, partition, spans) if sharded and not tp_duplicated else None
+        shortfall = self._halo_shortfall(total, documents, partition) if sharded and not tp_duplicated else None
         if sharded and shortfall is None and not tp_duplicated:
             slot_count = partition.span_count(documents, total, self.cp_size)
             source, halo, source_is_global = hidden_states, self._exchange_halo(hidden_states, runs, slot_count), False

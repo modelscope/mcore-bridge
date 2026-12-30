@@ -148,12 +148,14 @@ class ContiguousPartition(ContextParallelPartition):
 
 
 def cp_partition_mode_of(config) -> str:
-    """Layout the batch was split in: the model config's ``cp_partition_mode``.
+    """Layout the batch was split in.
 
     The layout is a property of the model, so every consumer (input split, gather, module that
-    re-splits) reads it off the config; it never rides on the batch.
+    re-splits) reads it off the config; it never rides on the batch. The bridge's ModelConfig names it
+    ``cp_partition_mode``; a core TransformerConfig only carries the mirrored ``linear_cp_layout`` (the
+    one the batch cut follows), and a core without either only ever cut zigzag.
     """
-    return getattr(config, 'cp_partition_mode', 'zigzag')
+    return getattr(config, 'cp_partition_mode', None) or getattr(config, 'linear_cp_layout', None) or 'zigzag'
 
 
 def split_cp_inputs(inputs: torch.Tensor,

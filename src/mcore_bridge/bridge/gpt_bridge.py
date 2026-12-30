@@ -15,7 +15,7 @@ from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 from transformers import PreTrainedModel
 from transformers.utils import ContextManagers
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Set, Union
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.tuners import LoraParallelLinear
@@ -2602,7 +2602,7 @@ class GPTBridge:
         converter: Optional[Callable] = None,
         max_shard_size: str = '5GB',
         save_missing_weights: Union[bool, str] = False,
-    ) -> None:
+    ) -> Set[str]:
         """Save Megatron model checkpoint in safetensors (HuggingFace) format.
 
         This method converts and saves Megatron model weights to safetensors format,

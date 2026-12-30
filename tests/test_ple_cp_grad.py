@@ -20,6 +20,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer import TransformerConfig
 
 from mcore_bridge.model.modules import ple as ple_module
+from mcore_bridge.model.modules.ple import Qwen4ExpTextPLELayer
 from mcore_bridge.utils.megatron_utils import split_cp_inputs
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
@@ -217,3 +218,24 @@ def test_ple_cp_backward_matches_cp1(tmp_path, world_size):
         pytest.skip(f'requires {world_size} CUDA devices')
     init_file = str(tmp_path / f'ple-cp{world_size}-init')
     mp.spawn(_cp_grad_worker, args=(world_size, init_file), nprocs=world_size, join=True)
+
+
+def test_ple_halo_shortfall_agrees_across_cp_ranks():
+    """``_halo_shortfall`` decides between a collective (the tail exchange) and the full gather, so
+    every CP rank must reach the same verdict. Under the contiguous layout the ranks hold different
+    spans: rank 1's own runs all cover the window while rank 0 holds a 6-row document, so a verdict
+    taken from the local spans alone would split the ranks over different collectives."""
+    from types import SimpleNamespace
+    from mcore_bridge.utils.megatron_utils import ContextParallelPartition
+
+    partition = ContextParallelPartition.of('contiguous')
+    layer = SimpleNamespace(sp_size=1, cp_size=2, tp_rank=0, context_rows=11)
+    total, short, even = 40, [(0, 6), (6, 40)], [(0, 20), (20, 40)]
+
+    def shortest_own_run(cp_rank):
+        spans = partition.spans(short, total, layer.cp_size, cp_rank)
+        return min(run[1] for run in Qwen4ExpTextPLELayer._local_runs(layer, total, spans))
+
+    assert shortest_own_run(0) < layer.context_rows <= shortest_own_run(1)
+    assert Qwen4ExpTextPLELayer._halo_shortfall(layer, total, short, partition) is not None
+    assert Qwen4ExpTextPLELayer._halo_shortfall(layer, total, even, partition) is None

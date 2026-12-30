@@ -407,7 +407,9 @@ class NemotronHBridge(GPTBridge):
                     f'{i + ep_rank * num_local_experts}.{hf_name}.lora_{part}.weight' for i in range(num_local_experts)
                 ] if is_expert else [f'{hf_name}.lora_{part}.weight'])
                 if to_mcore:
-                    if mg_linear is None or not all(key in hf_state_dict for key in hf_keys):
+                    # MultiLora pre-wraps every linear: no lora_A means the layer was never a target.
+                    # A present lora_A whose lora_B is missing raises below instead of loading half a LoRA.
+                    if mg_linear is None or (part == 'A' and not all(key in hf_state_dict for key in hf_keys)):
                         continue
                     value = [hf_state_dict[key].load() for key in hf_keys]
                     mg_lora = getattr(mg_linear, f'lora_{part}')[self._adapter_name]
