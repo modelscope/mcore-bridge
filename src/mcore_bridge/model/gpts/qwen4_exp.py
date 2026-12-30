@@ -24,6 +24,7 @@ from typing import List, Optional
 
 from mcore_bridge.utils import get_env_args, get_logger
 from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
+from mcore_bridge.utils.qwen4_exp_checkpoint import validate_ple_checkpoint
 
 from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
@@ -371,6 +372,13 @@ class Qwen4ExpBridge(Qwen3NextBridge):
     hf_mixer_prefix = 'model.'
     additional_dim0_keys = {'e_proj', 'h_proj'}
 
+    def load_weights(self, mg_models, hf_model_dir, peft_format=False, adapter_name='default', converter=None):
+        # Check the unmodified HF layout before the loader can overwrite the model's
+        # hash buffers or leave rows from a previous checkpoint in a partial table.
+        if not peft_format and converter is None and self.config.ple_layer_ids:
+            validate_ple_checkpoint(hf_model_dir, self.config, self.hf_layers_prefix, mg_models)
+        return super().load_weights(mg_models, hf_model_dir, peft_format, adapter_name, converter)
+
     def _save_missing_weights(self, saver, saved_keys, source_model_dir=None) -> None:
         # PLE export emits every shard. If it omits the scale, these are already
         # dequantized parameters; copying the source FP8 scale would corrupt them.
@@ -587,6 +595,7 @@ class Qwen4ExpBridge(Qwen3NextBridge):
         loaded = 0
         with SafetensorLazyLoader(hf_model_dir) as loader:
             hf_sd = loader.get_state_dict()
+            validate_ple_checkpoint(hf_model_dir, self.config, self.hf_layers_prefix, models, offloaded_tables=targets)
             for layer_idx, ple_emb in targets:
                 layer_prefix = f'{self.hf_layers_prefix}.{layer_idx}.'
                 layer_sd = self._remove_prefix(hf_sd, layer_prefix)

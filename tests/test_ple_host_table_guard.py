@@ -94,6 +94,37 @@ def test_load_offloaded_ple_tables_reloads_from_safetensors(monkeypatch, tmp_pat
 
     bridge = object.__new__(Qwen4ExpBridge)
     bridge.hf_layers_prefix = 'model.language_model.layers'
+    bridge.config = SimpleNamespace(
+        ngram_size=2,
+        heads_per_ngram=2,
+        ple_embed_dim=8,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=parts,
+        ple_layer_ids=[2])
+    partial = tensors.copy()
+    partial.pop(next(reversed(partial)))
+    save_file(partial, str(tmp_path / 'model.safetensors'))
+    version = emb.host_table._version
+    with pytest.raises(ValueError, match='Missing required PLE checkpoint tensor.*shard_'):
+        bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path))
+    assert not emb._host_table_loaded and emb.host_table._version == version
+    save_file({k: v.to(torch.float8_e4m3fn) for k, v in tensors.items()}, str(tmp_path / 'model.safetensors'))
+    with pytest.raises(ValueError, match='Missing required PLE checkpoint tensor.*weight_scale'):
+        bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path))
+    assert not emb._host_table_loaded and emb.host_table._version == version
+    truncated = tensors.copy()
+    last = next(reversed(truncated))
+    truncated[last] = truncated[last][:-1]
+    save_file(truncated, str(tmp_path / 'model.safetensors'))
+    with pytest.raises(ValueError, match='Invalid PLE shard shape'):
+        bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path))
+    assert not emb._host_table_loaded and emb.host_table._version == version
+    # A full model missing all three buffers must never look like a table-only resume.
+    save_file({**tensors, 'lm_head.weight': torch.zeros(1)}, str(tmp_path / 'model.safetensors'))
+    with pytest.raises(ValueError, match='Missing required PLE checkpoint tensor.*layer_multipliers'):
+        bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path))
+    assert not emb._host_table_loaded and emb.host_table._version == version
+    save_file(tensors, str(tmp_path / 'model.safetensors'))
     reloaded = bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path))
     assert reloaded == 1
     assert emb._host_table_loaded is True
