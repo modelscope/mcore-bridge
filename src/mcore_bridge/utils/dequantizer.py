@@ -65,6 +65,21 @@ class MxFp4Dequantizer:
 
 _FP4_E2M1_LUT = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
 
+# A packed byte holds two adjacent values. Gather both in one lookup so
+# unpacking does not allocate separate low/high value and int64 index tensors.
+_FP4_BYTE_PAIRS = [(_FP4_E2M1_LUT[b & 0x0F], _FP4_E2M1_LUT[b >> 4]) for b in range(256)]
+
+
+def _unpack_pairs(packed: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    table = torch.tensor(_FP4_BYTE_PAIRS, dtype=torch.float32, device=packed.device)
+    if dtype == torch.float8_e4m3fn:
+        # Convert only the small table. Index the encoded bytes because some
+        # backends do not implement index_select for float8.
+        table = table.to(dtype).view(torch.uint8)
+    indices = packed.contiguous().view(torch.uint8).flatten().int()
+    pairs = table.index_select(0, indices)
+    return pairs.view(dtype).reshape(*packed.shape[:-1], 2 * packed.shape[-1])
+
 
 def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
     """Unpack e2m1 nibbles (element 2i in the low nibble) to fp32 values via the shared LUT.
@@ -72,15 +87,11 @@ def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
     ``[..., B]`` packed uint8 -> ``[..., 2*B]`` fp32. Every e2m1 value is exactly representable
     in fp8-e4m3 and bf16, so casting the result is lossless.
     """
-    lut = torch.tensor(_FP4_E2M1_LUT, dtype=torch.float32, device=packed.device)
-    u8 = packed.contiguous().view(torch.uint8)
-    low = lut[(u8 & 0x0F).long()]
-    high = lut[(u8 >> 4).long()]
-    return torch.stack([low, high], dim=-1).reshape(*packed.shape[:-1], 2 * packed.shape[-1])
+    return _unpack_pairs(packed, torch.float32)
 
 
 def fp4_to_fp8(packed: torch.Tensor) -> torch.Tensor:
-    return unpack_e2m1(packed).to(torch.float8_e4m3fn)
+    return _unpack_pairs(packed, torch.float8_e4m3fn)
 
 
 def dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -93,7 +104,10 @@ def dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """
     out_dim, in_dim = packed.shape[0], packed.shape[1] * 2
     assert scale.shape == (out_dim, in_dim // 32), f'{packed.shape=} {scale.shape=}'
-    values = unpack_e2m1(packed) * torch.exp2(scale.float() - 127.0).repeat_interleave(32, dim=1)
+    # Each scale belongs to 32 consecutive inputs. The decoded buffer is
+    # private, so scale it in place without materializing a full scale matrix.
+    values = unpack_e2m1(packed)
+    values.view(out_dim, in_dim // 32, 32).mul_(torch.exp2(scale.float() - 127.0).unsqueeze(-1))
     return values.to(torch.bfloat16)
 
 
