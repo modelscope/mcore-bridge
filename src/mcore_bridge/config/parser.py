@@ -214,6 +214,79 @@ def _get_tie_word_embeddings(config_dict):
     return tie_word_embeddings
 
 
+def _convert_glm_loop_config(hf_config: PretrainedConfig, res: Dict[str, Any]) -> None:
+    text_config = hf_config.text_config
+    rope_params = getattr(text_config, 'rope_parameters', None) or getattr(hf_config, 'rope_parameters', None)
+    indexer_types = list(text_config.indexer_types)
+    mlp_layer_types = list(text_config.mlp_layer_types)
+    num_layers = int(text_config.num_hidden_layers)
+    n_shared_experts = getattr(text_config, 'n_shared_experts', None)
+    moe_intermediate_size = int(text_config.moe_intermediate_size)
+    res.update(
+        num_layers=num_layers,
+        multi_latent_attention=True,
+        kv_channels=int(text_config.qk_nope_head_dim),
+        qk_layernorm=True,
+        add_qkv_bias=False,
+        add_bias_linear=False,
+        swiglu=True,
+        experimental_attention_variant='dsa',
+        dsa_indexer_topk_freq=1,
+        dsa_indexer_skip_topk_offset=0,
+        dsa_indexer_loss_coeff=0.0,
+        dsa_indexer_use_sparse_loss=False,
+        moe_router_load_balancing_type='none',
+        moe_router_enable_expert_bias=True,
+        moe_router_dtype='fp32',
+        moe_shared_expert_intermediate_size=(int(n_shared_experts)
+                                             * moe_intermediate_size if n_shared_experts is not None else None),
+        moe_shared_expert_gate=False,
+        moe_layer_freq='[' + ','.join('0' if kind == 'dense' else '1' for kind in mlp_layer_types) + ']',
+        rotary_base=int(rope_params.get('rope_theta', 8_000_000)),
+        position_embedding_type='mrope',
+        mrope_section=list(rope_params.get('mrope_section') or []),
+        mrope_interleaved=False,
+        glm_loop_mrope=True,
+        glm_loop_prelude_layers=int(text_config.loop_prelude_layers),
+        glm_loop_layers=int(text_config.loop_layers),
+        glm_loop_cycles=int(text_config.loop_cycles),
+        glm_loop_coda_layers=int(text_config.loop_coda_layers),
+        glm_loop_swa_window=int(text_config.loop_swa_window),
+        glm_loop_indexer_types=indexer_types,
+        glm_loop_mlp_layer_types=mlp_layer_types,
+    )
+    # Emit knobs into the config so MegatronConfig validates the resulting values.
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    mcore_fields = TransformerConfig.__dataclass_fields__
+    glm_loop_knobs = {
+        'hetereogenous_dist_checkpoint': True,
+        # A loop layer runs twice per forward: TE must accumulate its weight gradient instead of
+        # overwriting it on the first pass.
+        'disable_parameter_transpose_cache': True,
+        'dsa_indexer_rotate_activation': True,
+        'dsa_indexer_scoring_relu': True,
+        'dsa_indexer_k_norm_epsilon': 1e-6,
+        'dsa_indexer_k_norm_fp32': True,
+        'dsa_indexer_weights_proj_use_quantization': False,
+        'dsa_indexer_weights_proj_output_dtype': 'fp32',
+        'dsa_indexer_rope_interleaved': bool(text_config.indexer_rope_interleave),
+        'dsa_kernel_backend': 'none',
+    }
+    missing_mcore_fields = sorted(key for key in glm_loop_knobs if key not in mcore_fields)
+    if missing_mcore_fields:
+        raise NotImplementedError(
+            f'GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig fields {missing_mcore_fields}; '
+            'upgrade megatron-core.')
+    res.update(glm_loop_knobs)
+    # Keep partial_rotary_factor unset: `rope.py::_get_dummy_config` then derives the RoPE head
+    # dim from qk_pos_emb_head_dim (64), not kv_channels.
+    res.pop('partial_rotary_factor', None)
+    if getattr(text_config, 'n_group', None) in (None, 1):
+        res.pop('moe_router_num_groups', None)
+    if getattr(text_config, 'topk_group', None) in (None, 1):
+        res.pop('moe_router_group_topk', None)
+
+
 def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
     res = _convert_config(hf_config)
     if hf_config.name_or_path:
@@ -360,6 +433,11 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         res['qk_layernorm'] = True
         res['moe_router_load_balancing_type'] = 'none'
         res['moe_router_enable_expert_bias'] = True
+        # moe_layer_freq above already encodes mlp_layer_types; keep the generic
+        # first_k_dense_replace expansion at the end of this function from overwriting it.
+        first_k_dense_replace = None
+    elif hf_model_type == 'glm_loop':
+        _convert_glm_loop_config(hf_config, res)
         # moe_layer_freq above already encodes mlp_layer_types; keep the generic
         # first_k_dense_replace expansion at the end of this function from overwriting it.
         first_k_dense_replace = None

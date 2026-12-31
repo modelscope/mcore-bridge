@@ -10,8 +10,18 @@ from megatron.core.transformer.experimental_attention_variant.dsa import fused_q
 from megatron.core.transformer.spec_utils import build_module
 from typing import Optional, Tuple
 
+try:
+    from megatron.core.utils import ensure_params_ready
+except ImportError:
+
+    def ensure_params_ready(_params):
+        return None
+
 
 class DSAIndexer(McoreDSAIndexer):
+    # Carries the layer's rotary_pos_emb on a synthetic PackedSeqParams (see AbsorbedMLA.forward):
+    # this indexer has no own RoPE module, it applies the carrier's table in ``_apply_rope``.
+    requires_packed_rotary_pos_emb = True
 
     def __init__(self, config, submodules, *args, **kwargs):
         super().__init__(config, submodules, *args, **kwargs)
@@ -67,7 +77,22 @@ class DSAIndexer(McoreDSAIndexer):
         # k linear and apply rope to k
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_head_dim]
         k, _ = self.linear_wk(x)
-        k = self.k_norm(k)
+        if getattr(self.config, 'dsa_indexer_k_norm_fp32', False):
+            # TE LayerNorm casts its input to the parameter dtype, so passing k.float() to the
+            # BF16 module does not guarantee FP32 math. Mirror Megatron-Core's DSAIndexer:
+            # run an explicit FP32 layer_norm with autocast disabled.
+            k_dtype = k.dtype
+            bias = getattr(self.k_norm, 'bias', None)
+            ensure_params_ready([p for p in (self.k_norm.weight, bias) if p is not None])
+            k_norm_weight = self.k_norm.weight.float()
+            if getattr(self.config, 'layernorm_zero_centered_gamma', False):
+                k_norm_weight = k_norm_weight + 1.0
+            eps = getattr(self.k_norm, 'eps', getattr(self.config, 'dsa_indexer_k_norm_epsilon', None) or 1e-6)
+            with torch.autocast(device_type=k.device.type, enabled=False):
+                k = torch.nn.functional.layer_norm(k.float(), (self.index_head_dim, ), k_norm_weight,
+                                                   bias.float() if bias is not None else None, eps).to(dtype=k_dtype)
+        else:
+            k = self.k_norm(k)
         # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
         k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
         k = self._apply_rope(k, rotary_pos_emb, cu_seqlens)

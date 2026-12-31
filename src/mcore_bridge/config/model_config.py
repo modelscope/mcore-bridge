@@ -2,6 +2,7 @@
 import copy
 import os
 import re
+import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
 from megatron.core import mpu
@@ -299,6 +300,16 @@ class ModelConfig(TransformerConfig):
     dsa_indexer_topk_freq: int = 1
     dsa_indexer_skip_topk_offset: int = 0
 
+    # glm_loop: P + L + C physical layers run as P + K*L + C slots; see glm_loop_layout.py.
+    glm_loop_prelude_layers: Optional[int] = None
+    glm_loop_layers: Optional[int] = None
+    glm_loop_cycles: Optional[int] = None
+    glm_loop_coda_layers: Optional[int] = None
+    glm_loop_swa_window: Optional[int] = None
+    glm_loop_indexer_types: Optional[List[str]] = None
+    glm_loop_mlp_layer_types: Optional[List[str]] = None
+    glm_loop_mrope: bool = False
+
     # deepseek-v4
     csa_window_size: int = 128
     csa_compress_ratios: Optional[List[int]] = None
@@ -400,6 +411,8 @@ class ModelConfig(TransformerConfig):
         if self.hf_model_type == 'glm5_next':
             from mcore_bridge.model.mm_gpts.glm5_next import require_glm5_hybrid
             require_glm5_hybrid()
+        if self.hf_model_type == 'glm_loop' or self.llm_model_type in ('glm_loop', 'glm_loop_text'):
+            self._validate_glm_loop_config()
         if isinstance(self.moe_router_dtype, str) and self.moe_router_dtype.lower() == 'none':
             self.moe_router_dtype = None
         if self.moe_shared_expert_intermediate_size == 0:
@@ -571,6 +584,59 @@ class ModelConfig(TransformerConfig):
             raise ValueError('Multimodal model must specify hf_config.')
         self.is_moe_model = self.num_moe_experts is not None
         self.bridge = self.model_meta.bridge_cls(self)
+
+    def _validate_glm_loop_config(self):
+        if (self.fp8 or self.fp4 or getattr(self, 'fp8_param', False) or getattr(self, 'fp4_param', False)):
+            raise NotImplementedError(
+                'GLM-5.4 loop V1 supports BF16/FP32 only; disable fp8/fp4 and fp8_param/fp4_param.')
+        if self.dsa_indexer_loss_coeff:
+            raise NotImplementedError(
+                'GLM-5.4 loop V1 has no DSA indexer auxiliary loss; use dsa_indexer_loss_coeff=0.')
+        if (getattr(self, 'enable_hyper_connections', False) or getattr(self, 'enable_mhc_connections', False)
+                or (getattr(self, 'hc_count', 0) or 0) > 1 or getattr(self, 'runtime_generic_hc', False)):
+            raise NotImplementedError('GLM-5.4 loop does not support hyper-connections / mHC; disable them.')
+        if getattr(self, 'cpu_offloading', False):
+            raise NotImplementedError(
+                'GLM-5.4 loop calls its slot layers directly and does not offload activations; disable cpu_offloading.')
+        if self.recompute_granularity not in (None, 'full'):
+            raise NotImplementedError(
+                "GLM-5.4 loop supports recompute_granularity in ('full', None); selective recompute is "
+                'not wired to the slot scheduler.')
+        if self.recompute_granularity == 'full' and self.params_dtype == torch.float32:
+            raise NotImplementedError('GLM-5.4 loop fp32 attention cannot be recomputed with early_stop=False; '
+                                      'use recompute_granularity=None for fp32 audits.')
+        if self.pipeline_model_parallel_size > 1:
+            raise NotImplementedError(
+                'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
+                'do not cross pipeline stages.')
+        mtp_num_layers = self.mtp_num_layers or 0
+        if mtp_num_layers and (mtp_num_layers > 1 or self.mtp_shared_weights
+                               or getattr(self, 'mtp_use_repeated_layer', False) or
+                               (getattr(self, 'mtp_unroll_steps', None) or 1) > 1):
+            raise NotImplementedError('GLM-5.4 loop V1 supports at most one non-shared MTP step (mtp_num_layers=1); '
+                                      'disable multi-step MTP / mtp_shared_weights.')
+        self._configure_glm_loop_cp()
+
+    def _configure_glm_loop_cp(self):
+        """Set the CP protocol and layout required by GLM-5.4's DSA attention and loop slots."""
+        if self.context_parallel_size <= 1:
+            return
+        comm_types = self.cp_comm_type if isinstance(self.cp_comm_type, (list, tuple)) else [self.cp_comm_type]
+        allgather = bool(comm_types) and all(
+            isinstance(kind, str) and kind.replace('_', '').lower() == 'allgather' for kind in comm_types)
+        if not allgather:
+            if set(comm_types) not in ({None}, {'p2p'}):
+                logger.warning_once(f'GLM-5.4 loop context parallelism uses all-gather CP; overriding '
+                                    f'cp_comm_type={self.cp_comm_type!r}.')
+            self.cp_comm_type = 'allgather'
+        for name in ('cp_partition_mode', 'attention_cp_layout', 'linear_cp_layout'):
+            if not hasattr(self, name):
+                continue
+            value = getattr(self, name)
+            if value not in (None, 'zigzag'):
+                logger.warning_once(f'GLM-5.4 loop context parallelism uses the zigzag CP layout; overriding '
+                                    f'{name}={value!r}.')
+            setattr(self, name, 'zigzag')
 
     def _format_config(self):
         if self.window_size is not None:

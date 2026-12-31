@@ -147,13 +147,22 @@ The following is the list of models supported by MCore-Bridge:
 | Qwen     | qwen2_vl, qwen2_5_vl, qwen2_5_omni<br />qwen3_vl, qwen3_vl_moe, qwen3_omni_moe, qwen3_asr<br />qwen3_5, qwen3_5_moe |
 | Thinking Machines | inkling2_loop (Inkling-2-Mini) |
 | Gemma     | gemma4, gemma4_unified                                   |
-| GLM      | glm4v, glm4v_moe |
+| GLM      | glm4v, glm4v_moe, glm_loop |
 | Kimi     | kimi_vl, kimi_k25                                   |
 | OpenBMB  | minicpmv4_6                                       |
 | InternVL | internvl_chat, internvl                           |
 | Ovis     | ovis2_5                                                      |
 | Llama    | llama4                                                |
 | Llava    | llava-onevision                                        |
+
+### GLM-5.4 (`glm_loop`) V1 notes
+
+- Requires megatron-core >= 0.21. The default MXFP8 checkpoint is not supported in V1; use BF16 weights.
+- Multimodal (image + video): the vision tower is the HF `Glm5NextVisionModel` with the SwiGLU clamp disabled (`swiglu_limit=inf`) and the merger norm eps taken from `vision_config.rms_norm_eps`; weights map from `model.visual.*`. Pass `language_model_only=True` to train the text tower only (vision weights are ignored with a warning).
+- Full-parameter training updates the vision tower (pass `freeze_vit=True` / `freeze_aligner=True` to freeze it); LoRA freezes the vision tower and adapts only the text tower. The text tower uses 3-D MRoPE positions (also for the DSA indexer and the MTP head).
+- BF16/FP32 training; `pipeline_model_parallel_size=1`; context parallelism (`context_parallel_size > 1`) is supported and auto-configures all-gather CP with the zigzag layout; at most one non-shared MTP step.
+- `dsa_kernel_backend='none'` is forced: the cycle-1 two-bank attention uses the chunked PyTorch sparse fallback (cuDNN/TileLang DSA kernels are rejected in V1). `hetereogenous_dist_checkpoint=True` and `disable_parameter_transpose_cache=True` are also forced because a loop layer runs twice per forward and Transformer Engine must accumulate its weight gradient instead of overwriting it.
+- `recompute_granularity` supports `'full'` or `None` (per-slot checkpointing); the DSA indexer is frozen and excluded from LoRA, and `loop_gates` are full-parameter only (not LoRA targets).
 
 
 
