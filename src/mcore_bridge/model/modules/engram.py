@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from ...utils import gc_collect, get_current_device, get_logger, use_ngram_embedding_cpu_offload
-from ...utils.megatron_utils import split_cp_inputs
+from ...utils.megatron_utils import cp_partition_mode_of, split_cp_inputs
 from ..v41_fake_quant import fake_mxfp8_activation, v41_fake_qat_enabled
 from .engram_fp8 import CpuFp8EngramEmbedding, Fp8EngramEmbedding, fp8_quant_declared
 
@@ -393,11 +393,8 @@ class DeepseekV41Engram(Engram):
         if packed_seq_params is not None and getattr(packed_seq_params, 'qkv_format', None) == 'thd':
             # cu_seqlens_q stays global: the data pipeline builds it before the CP split.
             cu_seqlens = getattr(packed_seq_params, 'cu_seqlens_q', None)
-            cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
-        else:
-            # Non-packed CP carries the partition layout on the transformer config instead of on
-            # packed_seq_params (see mm_gpt_model's CP data path).
-            cp_partition_mode = getattr(self.config, 'cp_partition_mode', 'zigzag')
+        # The layout is the model's, the same for packed and non-packed CP.
+        cp_partition_mode = cp_partition_mode_of(self.config)
         if context_parallel and cp_partition_mode != 'contiguous':
             # Gather/slice assume contiguous CP blocks; a zigzag layout would mis-align the
             # hashes with the local hidden states, so fail loud on every CP path.

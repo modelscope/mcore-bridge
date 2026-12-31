@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import json
 import math
 import os
 import re
@@ -14,19 +15,32 @@ from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 from transformers import PreTrainedModel
 from transformers.utils import ContextManagers
-from typing import Callable, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Set, Union
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.tuners import LoraParallelLinear
 from mcore_bridge.utils import (Fp8Dequantizer, MxFp4Dequantizer, PackedDequantizer, SafetensorLazyLoader,
                                 StreamingSafetensorSaver, deep_getattr, gc_collect, get_logger, is_master)
 from mcore_bridge.utils.constants import EXPORT_CHUNK_BYTES
+from mcore_bridge.utils.moe_lora_layout import (fuse_packed_expert_lora, has_fused_expert_lora, peft_mount_scope,
+                                                split_fused_expert_lora)
+from mcore_bridge.utils.safetensors import LazyTensor
 
 logger = get_logger()
 
 EP_PP_SIZE = None
 EP_PP_GROUP = None
 EP_PP_RANK = None
+
+
+def _adapter_target_parameters(adapter_dir: str):
+    """The parameter targets an adapter file declares; a lone fused expert pair carries no key marker
+    that identifies its projection, so the declaration is the only authority."""
+    path = os.path.join(adapter_dir, 'adapter_config.json')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8') as handle:
+        return json.load(handle).get('target_parameters')
 
 
 class GPTBridge:
@@ -1186,8 +1200,31 @@ class GPTBridge:
             hf_state_dict = self._add_prefix(hf_state_dict, hf_prefix)
         return hf_state_dict
 
+    def _hf_checkpoint_packs_experts(self, is_mtp: bool = False) -> bool:
+        """Whether the HF checkpoint stores a layer's experts as one packed parameter per projection.
+
+        Storage layout, not the converter's module naming: qwen3_5_moe packs its experts while its
+        Megatron converter addresses them per expert as gate/up. Does not call _get_hf_experts_attr,
+        so a subclass override that delegates to super() cannot recurse.
+        """
+        if self.model_type == 'qwen3_5_moe':
+            return not is_mtp and not self.config.fp8_param
+        return self.model_type in {'qwen3_vl_moe', 'llama4', 'gemma4'} or self.llm_model_type in {'gpt_oss'}
+
+    def hf_experts_fused(self, is_mtp: bool = False) -> bool:
+        """Whether this bridge publishes expert LoRA in the fused (3D) parameter-target form."""
+        return self._get_hf_experts_attr(is_mtp)[0] or self._hf_checkpoint_packs_experts(is_mtp)
+
+    def peft_mount_scope(self, saved_keys) -> Dict[str, List[str]]:
+        """The PEFT mount scope of an exported adapter, so the caller records exactly what it holds."""
+        # A lone adapted projection leaves no .base_layer marker, so the projections this export
+        # actually targeted are what identify the parameter behind such a key.
+        return peft_mount_scope(saved_keys, target_parameters=self._peft_target_modules)
+
     def _get_hf_experts_attr(self, is_mtp: bool = False):
         # return hf_grouped, is_gate_up
+        # Keep the original qwen3_5_moe gate: the (False, False) branch below takes precedence over the
+        # packed-set elif, so widening this gate to the helper would flip glm4v_moe/kimi_vl x gpt_oss.
         if (self._is_saving and not is_mtp and not self.config.fp8_param and not self._peft_format
                 and self.model_type == 'qwen3_5_moe'):
             return True, True
@@ -1461,9 +1498,8 @@ class GPTBridge:
                 if hf_grouped:
                     logger.warning_once(
                         'Since this model\'s transformers and megatron have different expert weight organization '
-                        'methods, LoRA weights may not be available for inference. It is recommended to set '
-                        '`--merge_lora true`. You can also manually merge LoRA weights using the '
-                        '`megatron export` command.')
+                        'methods, the LoRA weights of the experts are saved stacked per layer, the way PEFT and vLLM '
+                        'load them for a fused-expert model.')
                 if mg_mlp is None:
                     lora_A = None
                     lora_B = None
@@ -2452,6 +2488,12 @@ class GPTBridge:
         self._is_saving = False
         with torch.no_grad(), SafetensorLazyLoader(hf_model_dir, peft_format=peft_format) as loader:
             state_dict = loader.get_state_dict()
+            if peft_format and has_fused_expert_lora(state_dict):
+                # An adapter written for PEFT stacks the experts of a layer, so its rows and columns count
+                # experts; the model holds one expert segment per rank. Split it before the converter,
+                # which sizes a factor by its rank.
+                state_dict = split_fused_expert_lora(
+                    state_dict, self.config.num_moe_experts, target_parameters=_adapter_target_parameters(hf_model_dir))
             if converter:
                 new_state_dict = {}
                 for k, v in state_dict.items():
@@ -2462,6 +2504,9 @@ class GPTBridge:
                     new_state_dict[k] = v
                 state_dict = new_state_dict
             hf_prefix = 'base_model.model.' if peft_format else ''
+            # The expert split and the converter materialize plain tensors, while every import call
+            # site below reads through .load(); keep that protocol uniform across the whole dict.
+            state_dict = {k: v if hasattr(v, 'load') else LazyTensor(tensor=v) for k, v in state_dict.items()}
             for mg_model in mg_models:
                 list(self._convert([mg_model], state_dict, hf_prefix, True, 'Loading: '))
 
@@ -2523,7 +2568,9 @@ class GPTBridge:
                 mg_models[i] = mg_model.model
         self.config = mg_models[0].config
         exported = 0
-        with torch.no_grad():
+
+        def _converted():
+            nonlocal exported
             for k, v in self._convert(mg_models, {}, hf_prefix, False, tqdm_desc=tqdm_desc):
                 if converter and v is not None:
                     kv = converter(k, v)
@@ -2533,6 +2580,15 @@ class GPTBridge:
                 if v is not None:
                     exported += 1
                 yield k, v
+
+        with torch.no_grad():
+            if peft_format:
+                # The ONE normalization point for both save and weight sync: folding regroups a whole
+                # layer, so collect the adapter first (small next to the model). Base weights stream.
+                for k, v in fuse_packed_expert_lora(dict(_converted()))[0].items():
+                    yield k, v
+            else:
+                yield from _converted()
         if self._include_module_names is not None and exported == 0:
             raise RuntimeError(f'export_weights matched no weights for include_module_names='
                                f'{sorted(self._include_module_names)}')
@@ -2546,7 +2602,7 @@ class GPTBridge:
         converter: Optional[Callable] = None,
         max_shard_size: str = '5GB',
         save_missing_weights: Union[bool, str] = False,
-    ) -> None:
+    ) -> Set[str]:
         """Save Megatron model checkpoint in safetensors (HuggingFace) format.
 
         This method converts and saves Megatron model weights to safetensors format,
@@ -2566,21 +2622,25 @@ class GPTBridge:
                 absent from the exported weights, such as submodules Megatron does not support. Pass a
                 path to specify the source checkpoint, otherwise the one recorded by `load_weights` is
                 used. Ignored when `peft_format` is True.
+
+        Returns:
+            The keys that were written.
         """
         gc_collect()
         saver = StreamingSafetensorSaver(save_dir=output_dir, max_shard_size=max_shard_size, peft_format=peft_format)
         mg_models = unwrap_model(mg_models)
         saved_keys = set()
-        for k, v in self.export_weights(
-                mg_models,
-                target_device='cpu',
-                only_master_rank=True,
-                peft_format=peft_format,
-                adapter_name=adapter_name,
-                converter=converter,
-                tqdm_desc='Saving: ',
-                disable_tqdm=False,
-                _is_saving=True):
+        exported = self.export_weights(
+            mg_models,
+            target_device='cpu',
+            only_master_rank=True,
+            peft_format=peft_format,
+            adapter_name=adapter_name,
+            converter=converter,
+            tqdm_desc='Saving: ',
+            disable_tqdm=False,
+            _is_saving=True)
+        for k, v in exported:
             saver.add_tensor(k, v)
             saved_keys.add(k)
         if save_missing_weights and not peft_format:
@@ -2588,6 +2648,7 @@ class GPTBridge:
             self._save_missing_weights(saver, saved_keys, source_model_dir)
         saver.finalize()
         dist.barrier()  # Ensure all weights are saved completely
+        return saved_keys
 
     def _normalize_missing_weight_key(self, key: str) -> str:
         """Return the identity used to detect aliases while restoring source-only weights."""

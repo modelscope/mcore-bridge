@@ -145,6 +145,24 @@ def _resolve_dsa_kernel_backend() -> str:
     return 'cudnn'
 
 
+def _grad_accum_fusion_available() -> bool:
+    """Whether apex's ``fused_weight_gradient_mlp_cuda`` CUDA extension is importable.
+
+    Reuses megatron's own predicate so the two cannot disagree; cores that do not expose it
+    are probed with the same import megatron performs at module load.
+    """
+    try:
+        from megatron.core.tensor_parallel.layers import _grad_accum_fusion_available as available
+        return available
+    except ImportError:
+        pass
+    try:
+        import fused_weight_gradient_mlp_cuda  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 @dataclass
 class ModelConfig(TransformerConfig):
     mcore_model_type: Optional[str] = None  # Inferred from hf_model_type by default
@@ -483,24 +501,31 @@ class ModelConfig(TransformerConfig):
             else:
                 raise ValueError(f'{alias}={alias_value} and {canonical}={canonical_value} are the same knob '
                                  'under two names; set only one of them.')
-        # Megatron-Core 0.20 renamed cp_partition_mode to attention_cp_layout; keep both spellings
-        # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            default = self.__dataclass_fields__['cp_partition_mode'].default
-            alias_value, canonical_value = self.cp_partition_mode, self.attention_cp_layout
-            if alias_value != canonical_value:
-                if alias_value == default:
-                    self.cp_partition_mode = canonical_value
-                elif canonical_value == default:
-                    self.attention_cp_layout = alias_value
-                else:
-                    raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
-                                     f'{canonical_value} are the same knob under two names; '
-                                     'set only one of them.')
-        elif self.cp_partition_mode != 'zigzag':
-            raise ValueError(
-                f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
-                '(>= 0.20); older cores only support zigzag layout.')
+        # Megatron-Core 0.20 split cp_partition_mode into one layout per layer family: linear_cp_layout
+        # is the layout the batch is cut in, attention_cp_layout the one softmax attention expects.
+        # Keep them one knob: the data pipeline cuts the batch in cp_partition_mode, so every core
+        # layout has to agree with it -- a mismatch reorders tokens silently instead of raising.
+        default = self.__dataclass_fields__['cp_partition_mode'].default
+        layouts = {}
+        for name in ('linear_cp_layout', 'attention_cp_layout'):
+            if name not in TransformerConfig.__dataclass_fields__:
+                if name == 'attention_cp_layout' and self.cp_partition_mode != default:
+                    raise ValueError(f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with "
+                                     'attention_cp_layout (>= 0.20); older cores only support zigzag layout.')
+                continue
+            layouts[name] = getattr(self, name)
+        # Resolve the one knob before mirroring: promoting cp_partition_mode mid-loop leaves an earlier
+        # spelling behind (attention-only used to leave linear_cp_layout at zigzag).
+        for name, layout in layouts.items():
+            if layout == self.cp_partition_mode:
+                continue
+            if self.cp_partition_mode == default:
+                self.cp_partition_mode = layout
+            elif layout != default:
+                raise ValueError(f'cp_partition_mode={self.cp_partition_mode!r} and {name}={layout!r} are the '
+                                 'same knob under two names; set only one of them.')
+        for name in layouts:
+            setattr(self, name, self.cp_partition_mode)
         # megatron 0.20 auto-selects the fused cuDNN DSA backend and then rejects the config when its
         # optional kernels are absent; resolve an unset choice to one this environment can run. Dev
         # also exposes apply_dsa_kernel_fusion, and setting both knobs raises there, so leave dev alone.
@@ -509,6 +534,14 @@ class ModelConfig(TransformerConfig):
                 and 'apply_dsa_kernel_fusion' not in TransformerConfig.__dataclass_fields__
                 and self.dsa_kernel_backend is None):
             self.dsa_kernel_backend = _resolve_dsa_kernel_backend()
+        # apex's fused_weight_gradient_mlp_cuda is an optional CUDA extension; megatron raises in
+        # ColumnParallelLinear.__init__ when the flag is on without it. Resolve before the upstream
+        # __post_init__ so its validation (e.g. defer_embedding_wgrad_compute) sees the final value.
+        if self.gradient_accumulation_fusion and not _grad_accum_fusion_available():
+            logger.warning_once('gradient_accumulation_fusion=True requires the apex CUDA extension '
+                                'fused_weight_gradient_mlp_cuda, which is not installed; disabling the fusion. '
+                                'Install apex with --cpp_ext --cuda_ext to enable it.')
+            self.gradient_accumulation_fusion = False
         super().__post_init__()
 
         # TE disables FlashAttention for non-vanilla softmax (sink attention), and a flash-only backend also

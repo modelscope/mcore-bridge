@@ -101,7 +101,9 @@ def test_load_offloaded_ple_tables_reloads_from_safetensors(monkeypatch, tmp_pat
     # Second call is a no-op because _host_table_loaded is already True
     assert bridge.load_offloaded_ple_tables([dummy_model], str(tmp_path)) == 0
 
-    # Missing shards must return 0 (actual loaded count) and keep _host_table_loaded False
+    # A layer that owns a PLE table but whose shards are absent from the HF dir is a
+    # corrupt/mismatched checkpoint: fail loudly on that layer instead of returning a
+    # partial loaded count and leaving the host table uninitialized.
     missing_emb = _make_offloaded_ngram_embedding(monkeypatch)
     missing_layer = nn.Module()
     missing_layer.layer_number = 99
@@ -109,5 +111,6 @@ def test_load_offloaded_ple_tables_reloads_from_safetensors(monkeypatch, tmp_pat
     missing_layer.ple.ple_embedding = missing_emb
     missing_model = nn.Module()
     missing_model.layer = missing_layer
-    assert bridge.load_offloaded_ple_tables([missing_model], str(tmp_path)) == 0
+    with pytest.raises(RuntimeError, match='still empty'):
+        bridge.load_offloaded_ple_tables([missing_model], str(tmp_path))
     assert missing_emb._host_table_loaded is False

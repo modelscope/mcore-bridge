@@ -522,7 +522,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
         if self.config.language_model_only and not peft_format and not kwargs['save_missing_weights']:
             raise ValueError('Complete Inkling HF export requires vision weights; set save_missing_weights=True '
                              'or pass the source HF directory when language_model_only=True.')
-        super().save_weights(models, output_dir, peft_format=peft_format, **kwargs)
+        saved = super().save_weights(models, output_dir, peft_format=peft_format, **kwargs)
         if peft_format:
             from ..modules.inkling2_grouped_expert_lora import DEFAULT_KEY_PREFIX, LAYER_MARKER
             path = os.path.join(output_dir, 'adapter_model.safetensors')
@@ -560,7 +560,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
                         json.dump(adapter_config, handle, indent=2)
                 logger.info(f'EXPERT_ADAPTER_EXPORTED {len(expert_state)} keys layout=per_expert')
         if peft_format or not is_master():
-            return
+            return saved
         # The export writes the dequantized dense weights, so a copied quantization
         # description would advertise a format the tensors no longer have.
         for name in ('hf_quant_config.json', ):
@@ -574,6 +574,7 @@ class Inkling2LoopBridge(MultimodalGPTBridge):
             if config.pop('quantization_config', None) is not None:
                 with open(config_path, 'w', encoding='utf-8') as f:
                     json.dump(config, f, indent=2)
+        return saved
 
 
 class Inkling2LoopVit(HuggingFaceVit):
