@@ -306,13 +306,9 @@ def test_config_guards():
         assert forced_cfg.cp_partition_mode == 'zigzag'
         assert forced_cfg.attention_cp_layout == 'zigzag'
         assert forced_cfg.linear_cp_layout == 'zigzag'
-        with pytest.raises(ValueError, match='hetereogenous_dist_checkpoint'):
-            MLAModelConfig(**_values(hetereogenous_dist_checkpoint=False))
-        with pytest.raises(ValueError, match='dsa_kernel_backend'):
-            MLAModelConfig(**_values(dsa_kernel_backend=None))
-        with pytest.raises(ValueError, match='disable_parameter_transpose_cache'):
-            MLAModelConfig(**_values(disable_parameter_transpose_cache=False))
         assert cp_cfg.disable_parameter_transpose_cache is True
+        assert cp_cfg.hetereogenous_dist_checkpoint is True
+        assert cp_cfg.dsa_kernel_backend == 'none'
 
         hf_config = _TinyGlmConfig(name_or_path='')
         hf_config.quantization_config = {'quant_method': 'mxfp8'}

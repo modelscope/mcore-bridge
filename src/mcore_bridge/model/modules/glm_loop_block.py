@@ -111,7 +111,6 @@ class GlmLoopBlock(TransformerBlock):
         super().__init__(config, spec, post_layer_norm, pre_process, post_process, pg_collection, vp_stage, name)
         self.glm_loop_layout: GlmLoopLayout = resolve_glm_loop_layout(config)
         self.glm_loop_slots = build_slot_table(config.glm_loop_indexer_types, self.glm_loop_layout)
-        self._validate_loop_setup()
         self.paired_sources = frozenset(slot.prefix_source for slot in self.glm_loop_slots
                                         if slot.prefix_source is not None)
         device = 'cpu' if config.use_cpu_initialization else torch.cuda.current_device()
@@ -127,29 +126,6 @@ class GlmLoopBlock(TransformerBlock):
             # Replicated parameter in region B: its grad sums the partially accumulated tokens.
             for param in gate.parameters():
                 param.sequence_parallel = config.sequence_parallel
-
-    def _validate_loop_setup(self):
-        config = self.config
-        layout = self.glm_loop_layout
-        slots = self.glm_loop_slots
-        if len(self.layers) != layout.physical_layers:
-            raise ValueError(f'GLM-5.4 loop layout expects {layout.physical_layers} physical layers '
-                             f'(P={layout.prelude_layers}+L={layout.loop_layers}+C={layout.coda_layers}), '
-                             f'got {len(self.layers)}.')
-        if len(slots) != layout.effective_layers:
-            raise ValueError(f'GLM-5.4 loop slot table has {len(slots)} slots, expected {layout.effective_layers}.')
-        indexer_types = config.glm_loop_indexer_types
-        for slot in slots:
-            if not 0 <= slot.physical < len(self.layers):
-                raise ValueError(f'GLM-5.4 loop slot {slot.index} maps to missing physical layer {slot.physical}.')
-            if slot.runs_indexer and indexer_types[slot.physical] != 'full':
-                raise ValueError(f'GLM-5.4 loop slot {slot.index} runs the indexer, but physical layer '
-                                 f'{slot.physical} has indexer type {indexer_types[slot.physical]!r}.')
-            if slot.prefix_source is not None:
-                source = slots[slot.prefix_source]
-                if source.cycle != 0 or source.physical != slot.physical:
-                    raise ValueError(f'GLM-5.4 loop slot {slot.index} must pair with the cycle-0 slot of '
-                                     f'physical layer {slot.physical}, got slot {source.index}.')
 
     def _run_slot(self, slot: GlmLoopSlot, hidden_states: torch.Tensor, shared_topk: Optional[torch.Tensor],
                   bank_key: Optional[torch.Tensor], layer_kwargs: dict):

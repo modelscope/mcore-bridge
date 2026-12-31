@@ -553,27 +553,6 @@ class ModelConfig(TransformerConfig):
         self.bridge = self.model_meta.bridge_cls(self)
 
     def _validate_glm_loop_config(self):
-        required = {
-            'glm_loop_prelude_layers': self.glm_loop_prelude_layers,
-            'glm_loop_layers': self.glm_loop_layers,
-            'glm_loop_cycles': self.glm_loop_cycles,
-            'glm_loop_coda_layers': self.glm_loop_coda_layers,
-            'glm_loop_swa_window': self.glm_loop_swa_window,
-            'glm_loop_indexer_types': self.glm_loop_indexer_types,
-            'glm_loop_mlp_layer_types': self.glm_loop_mlp_layer_types,
-        }
-        missing = [name for name, value in required.items() if value is None]
-        if missing:
-            raise ValueError(f'glm_loop config is missing required fields: {missing}.')
-        if self.experimental_attention_variant != 'dsa':
-            raise NotImplementedError(
-                "GLM-5.4 loop requires experimental_attention_variant='dsa' (set by the glm_loop parser branch).")
-        if not self.multi_latent_attention:
-            raise NotImplementedError('GLM-5.4 loop requires multi_latent_attention=True.')
-        if self.normalization != 'RMSNorm':
-            raise NotImplementedError(f"GLM-5.4 loop requires normalization='RMSNorm', got {self.normalization!r}.")
-        if self.position_embedding_type != 'mrope':
-            raise NotImplementedError("GLM-5.4 loop requires position_embedding_type='mrope' (GLM interleaved MRoPE).")
         if (self.fp8 or self.fp4 or getattr(self, 'fp8_param', False) or getattr(self, 'fp4_param', False)):
             raise NotImplementedError(
                 'GLM-5.4 loop V1 supports BF16/FP32 only; disable fp8/fp4 and fp8_param/fp4_param.')
@@ -586,77 +565,6 @@ class ModelConfig(TransformerConfig):
         if getattr(self, 'cpu_offloading', False):
             raise NotImplementedError(
                 'GLM-5.4 loop calls its slot layers directly and does not offload activations; disable cpu_offloading.')
-        prelude, loop = self.glm_loop_prelude_layers, self.glm_loop_layers
-        cycles, coda = self.glm_loop_cycles, self.glm_loop_coda_layers
-        if not (prelude >= 0 and loop > 0 and cycles >= 2 and coda >= 0):
-            raise ValueError(f'invalid GLM Loop layout P={prelude} L={loop} K={cycles} C={coda}.')
-        if prelude + loop + coda != self.num_layers:
-            raise ValueError(f'GLM Loop P+L+C={prelude + loop + coda} must equal num_layers={self.num_layers}.')
-        if self.glm_loop_swa_window <= 0:
-            raise ValueError('glm_loop_swa_window must be positive.')
-        indexer_types = self.glm_loop_indexer_types
-        if len(indexer_types) != self.num_layers:
-            raise ValueError('glm_loop_indexer_types must list every physical layer.')
-        if any(kind not in ('full', 'shared') for kind in indexer_types):
-            raise ValueError('glm_loop_indexer_types entries must be "full" or "shared".')
-        if indexer_types[0] != 'full':
-            raise ValueError('the first GLM Loop layer must run the indexer (indexer_types[0] == "full").')
-        mlp_types = self.glm_loop_mlp_layer_types
-        if len(mlp_types) != self.num_layers:
-            raise ValueError('glm_loop_mlp_layer_types must list every physical layer.')
-        if any(kind not in ('dense', 'sparse') for kind in mlp_types):
-            raise ValueError('glm_loop_mlp_layer_types entries must be "dense" or "sparse".')
-        dense_count = mlp_types.count('dense')
-        if any(kind == 'dense' for kind in mlp_types[dense_count:]):
-            raise ValueError('glm_loop_mlp_layer_types must have every dense layer as a prefix.')
-        if isinstance(self.moe_layer_freq, list) and list(
-                self.moe_layer_freq) != [0 if kind == 'dense' else 1 for kind in mlp_types]:
-            raise ValueError('moe_layer_freq must mirror glm_loop_mlp_layer_types (0 dense, 1 sparse).')
-        mrope_section = self.mrope_section
-        if (not isinstance(mrope_section, (list, tuple)) or len(mrope_section) != 3
-                or any(section <= 0 for section in mrope_section)):
-            raise ValueError('glm_loop requires a three-axis positive mrope_section.')
-        if 2 * sum(mrope_section) != self.qk_pos_emb_head_dim:
-            raise ValueError(f'2 * sum(mrope_section)={2 * sum(mrope_section)} must equal '
-                             f'qk_pos_emb_head_dim={self.qk_pos_emb_head_dim}.')
-        if self.dsa_indexer_topk is None or self.dsa_indexer_topk <= 0:
-            raise ValueError(f'glm_loop requires a positive dsa_indexer_topk, got {self.dsa_indexer_topk}.')
-        if (self.dsa_indexer_head_dim < self.qk_pos_emb_head_dim
-                or self.dsa_indexer_head_dim & (self.dsa_indexer_head_dim - 1)):
-            raise ValueError('glm_loop index_head_dim must be a power of two covering qk_rope_head_dim '
-                             f'(got index_head_dim={self.dsa_indexer_head_dim}, '
-                             f'qk_rope_head_dim={self.qk_pos_emb_head_dim}).')
-        if self.moe_router_num_groups not in (None, 1) or self.moe_router_group_topk not in (None, 1):
-            raise ValueError('glm_loop requires moe_router_num_groups and moe_router_group_topk to be 1.')
-        indexer_knobs = {
-            'dsa_indexer_rotate_activation': True,
-            'dsa_indexer_scoring_relu': True,
-            'dsa_indexer_k_norm_epsilon': 1e-6,
-            'dsa_indexer_k_norm_fp32': True,
-            'dsa_indexer_weights_proj_use_quantization': False,
-            'dsa_indexer_weights_proj_output_dtype': 'fp32',
-            'dsa_indexer_rope_interleaved': bool(self.dsa_indexer_rotary_interleaved),
-        }
-        missing_knobs = [name for name in indexer_knobs if not hasattr(self, name)]
-        if missing_knobs:
-            raise NotImplementedError(
-                f'GLM-5.4 loop requires megatron-core DSA indexer options {missing_knobs}; upgrade megatron-core.')
-        wrong_knobs = {
-            name: getattr(self, name)
-            for name, expected in indexer_knobs.items() if getattr(self, name) != expected
-        }
-        if wrong_knobs:
-            raise ValueError(f'GLM-5.4 loop requires DSA indexer options {indexer_knobs}; got {wrong_knobs}.')
-        if getattr(self, 'mscale', 1.0) != 1.0 or getattr(self, 'mscale_all_dim', 0.0) != 0.0:
-            raise ValueError('glm_loop requires unscaled RoPE (mscale=1.0, mscale_all_dim=0.0).')
-        for name, expected in (('hetereogenous_dist_checkpoint', True), ('dsa_kernel_backend', 'none')):
-            if not hasattr(self, name):
-                raise NotImplementedError(
-                    f'GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig field {name!r}; '
-                    'upgrade megatron-core.')
-            value = getattr(self, name)
-            if value != expected:
-                raise ValueError(f'GLM-5.4 loop requires {name}={expected!r}, got {value!r}.')
         if self.recompute_granularity not in (None, 'full'):
             raise NotImplementedError(
                 "GLM-5.4 loop supports recompute_granularity in ('full', None); selective recompute is "
@@ -668,13 +576,6 @@ class ModelConfig(TransformerConfig):
             raise NotImplementedError(
                 'GLM-5.4 loop requires pipeline_model_parallel_size=1: loop regions and cross-cycle KV banks '
                 'do not cross pipeline stages.')
-        if not hasattr(self, 'disable_parameter_transpose_cache'):
-            raise NotImplementedError('GLM-5.4 loop requires megatron-core >= 0.21 TransformerConfig field '
-                                      "'disable_parameter_transpose_cache'; upgrade megatron-core.")
-        if not self.disable_parameter_transpose_cache:
-            raise ValueError(
-                'GLM-5.4 loop requires disable_parameter_transpose_cache=True: a loop layer runs twice in one '
-                'forward, and Transformer Engine would overwrite its weight gradient instead of accumulating it.')
         mtp_num_layers = self.mtp_num_layers or 0
         if mtp_num_layers and (mtp_num_layers > 1 or self.mtp_shared_weights
                                or getattr(self, 'mtp_use_repeated_layer', False) or

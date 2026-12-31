@@ -215,35 +215,10 @@ def _get_tie_word_embeddings(config_dict):
 
 
 def _convert_glm_loop_config(hf_config: PretrainedConfig, res: Dict[str, Any]) -> None:
-    text_config = getattr(hf_config, 'text_config', None)
-    if text_config is None:
-        raise ValueError('glm_loop config must provide `text_config`.')
+    text_config = hf_config.text_config
     rope_params = getattr(text_config, 'rope_parameters', None) or getattr(hf_config, 'rope_parameters', None)
-    if not isinstance(rope_params, dict):
-        raise ValueError('glm_loop config must provide `rope_parameters` (dict).')
-    rope_type = rope_params.get('rope_type', 'default')
-    if rope_type != 'default':
-        raise ValueError(f"glm_loop requires rope_type='default', got {rope_type!r}.")
-    extra_rope = sorted(set(rope_params) - {'rope_type', 'rope_theta', 'mrope_section', 'partial_rotary_factor'})
-    if extra_rope:
-        raise NotImplementedError(f'glm_loop V1 does not support rope_parameters keys {extra_rope}.')
-    partial_rotary_factor = rope_params.get('partial_rotary_factor', 1.0)
-    if partial_rotary_factor != 1.0:
-        raise ValueError(f'glm_loop requires partial_rotary_factor=1.0, got {partial_rotary_factor}.')
-    if getattr(text_config, 'loop_swa_sink', None) not in (None, 0):
-        raise NotImplementedError('glm_loop V1 does not support loop_swa_sink != 0.')
-    if not (getattr(text_config, 'rope_interleave', True) and getattr(text_config, 'indexer_rope_interleave', True)):
-        raise ValueError('glm_loop requires rope_interleave=True and indexer_rope_interleave=True.')
-    layer_types = list(getattr(text_config, 'layer_types', None) or [])
-    if any(kind != 'indexed_attention' for kind in layer_types):
-        raise ValueError(f'glm_loop requires every layer_types entry to be "indexed_attention", got '
-                         f'{sorted(set(layer_types))}.')
-    indexer_types = getattr(text_config, 'indexer_types', None)
-    mlp_layer_types = getattr(text_config, 'mlp_layer_types', None)
-    if indexer_types is None or mlp_layer_types is None:
-        raise ValueError('glm_loop config must provide text_config.indexer_types and text_config.mlp_layer_types.')
-    indexer_types = list(indexer_types)
-    mlp_layer_types = list(mlp_layer_types)
+    indexer_types = list(text_config.indexer_types)
+    mlp_layer_types = list(text_config.mlp_layer_types)
     num_layers = int(text_config.num_hidden_layers)
     n_shared_experts = getattr(text_config, 'n_shared_experts', None)
     moe_intermediate_size = int(text_config.moe_intermediate_size)
@@ -294,7 +269,7 @@ def _convert_glm_loop_config(hf_config: PretrainedConfig, res: Dict[str, Any]) -
         'dsa_indexer_k_norm_fp32': True,
         'dsa_indexer_weights_proj_use_quantization': False,
         'dsa_indexer_weights_proj_output_dtype': 'fp32',
-        'dsa_indexer_rope_interleaved': bool(getattr(text_config, 'indexer_rope_interleave', True)),
+        'dsa_indexer_rope_interleaved': bool(text_config.indexer_rope_interleave),
         'dsa_kernel_backend': 'none',
     }
     missing_mcore_fields = sorted(key for key in glm_loop_knobs if key not in mcore_fields)

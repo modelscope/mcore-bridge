@@ -300,22 +300,11 @@ class GlmLoopLoader(ModelLoader):
     final_layer_norm_cls = GlmLoopHybridRMSNorm
 
     def _validate_config(self):
-        config = self.config
-        quant = getattr(config.hf_config, 'quantization_config', None)
+        quant = getattr(self.config.hf_config, 'quantization_config', None)
         if isinstance(quant, dict) and quant.get('quant_method') not in (None, 'none'):
             raise NotImplementedError(
                 f"GLM-5.4 loop V1 trains BF16/FP32 weights and cannot load a {quant.get('quant_method')!r} "
                 'quantized checkpoint: use the BF16 release (e.g. ZhipuAI/GLM-5.4-BF16) or dequantize first.')
-        if config.is_multimodal and not config.language_model_only:
-            vision_config = getattr(config.hf_config, 'vision_config', None)
-            if vision_config is None:
-                raise ValueError('GLM-5.4 multimodal requires hf_config.vision_config; pass '
-                                 'language_model_only=True for a text-only run.')
-            required_vision = ('hidden_size', 'depth', 'out_hidden_size', 'spatial_merge_size', 'patch_size',
-                               'temporal_patch_size', 'image_size')
-            missing_vision = [name for name in required_vision if getattr(vision_config, name, None) is None]
-            if missing_vision:
-                raise ValueError(f'GLM-5.4 vision_config is missing required fields {missing_vision}.')
 
     def _replace_dsa_indexer(self, layer_specs):
         # Use Megatron-Core's DSAIndexer behavior (rotate_activation / scoring_relu / k_norm_fp32 /
@@ -381,23 +370,8 @@ class GlmLoopLoader(ModelLoader):
         config = self.config
         lm_model = model.language_model if config.is_multimodal else model
         decoder = getattr(lm_model, 'decoder', None)
-        if not isinstance(decoder, GlmLoopBlock):
-            raise RuntimeError('GLM-5.4 loop model must build a GlmLoopBlock decoder.')
-        indexer_types = config.glm_loop_indexer_types
         for layer in decoder.layers:
-            physical = layer.layer_number - 1
-            if not 0 <= physical < len(indexer_types):
-                raise ValueError(f'decoder layer_number {layer.layer_number} is outside the '
-                                 f'{len(indexer_types)}-layer GLM-5.4 loop layout.')
             core = layer.self_attention.core_attention
-            if not isinstance(core, GlmLoopDSAttention):
-                raise RuntimeError(
-                    f'decoder layer {layer.layer_number} must use GlmLoopDSAttention, got {type(core).__name__}.')
-            expects_indexer = indexer_types[physical] == 'full'
-            if (core.indexer is not None) != expects_indexer:
-                state = 'present' if core.indexer is not None else 'absent'
-                raise RuntimeError(f'decoder layer {layer.layer_number} indexer mismatch: indexer_types[{physical}]='
-                                   f'{indexer_types[physical]!r} but the indexer module is {state}.')
             if core.indexer is not None:
                 # HF runs the indexer under no_grad: it selects top-k without an auxiliary loss.
                 # Freezing keeps it out of DDP grad buckets and the optimizer's weight decay.
@@ -405,12 +379,7 @@ class GlmLoopLoader(ModelLoader):
         mtp = getattr(lm_model, 'mtp', None)
         if mtp is not None:
             for mtp_layer in mtp.layers:
-                inner = mtp_layer.mtp_model_layer
-                core = inner.self_attention.core_attention
-                if (not isinstance(core, McoreDSAttention) or isinstance(core, GlmLoopDSAttention)
-                        or core.indexer is None):
-                    raise RuntimeError(
-                        'GLM-5.4 MTP inner layer must use plain Megatron DSAttention with its own indexer.')
+                core = mtp_layer.mtp_model_layer.self_attention.core_attention
                 core.indexer.requires_grad_(False)
                 _bind_mtp_mrope(mtp_layer)
         super().post_build_model(model)

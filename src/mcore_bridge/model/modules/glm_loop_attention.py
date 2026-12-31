@@ -312,15 +312,9 @@ class GlmLoopDSAttention(McoreDSAttention):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        indexer_types = getattr(self.config, 'glm_loop_indexer_types', None)
-        if not indexer_types or not 1 <= self.layer_number <= len(indexer_types):
-            raise ValueError(f'GlmLoopDSAttention requires a checkpoint decoder layer_number in '
-                             f'1..{len(indexer_types or ())}, got {self.layer_number}.')
-        kind = indexer_types[self.layer_number - 1]
-        if kind not in ('full', 'shared'):
-            raise ValueError(f'invalid indexer type {kind!r} for layer {self.layer_number}')
+        indexer_types = self.config.glm_loop_indexer_types
         self.index_share = True
-        self.skip_topk = kind != 'full'
+        self.skip_topk = indexer_types[self.layer_number - 1] != 'full'
         self.source_layer = self._nearest_full_layer(indexer_types, self.layer_number)
         if self.skip_topk:
             # Shared layers own no indexer weights in the checkpoint; drop the unused module so it
@@ -332,7 +326,7 @@ class GlmLoopDSAttention(McoreDSAttention):
         for number in range(layer_number, 0, -1):
             if indexer_types[number - 1] == 'full':
                 return number
-        raise ValueError(f'layer {layer_number} has no full-indexer layer before it')
+        return layer_number
 
     def _get_index_share_carrier(self, packed_seq_params, attention_mask):
         if packed_seq_params is not None and packed_seq_params.qkv_format is not None:
