@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from mcore_bridge.model.modules import qsa_indexer as qi
+from mcore_bridge.model.modules.kernels.qsa_kernels import _cp_query_global_positions_thd
 
 
 def _global_reference(q, keys, boundaries, ratio, topk):
@@ -56,3 +57,42 @@ def test_packed_scoring_skips_cross_document_pairs(monkeypatch):
     qi._score_packed_blocks(q, keys, boundaries, 4, 5)
     assert sum(pairs) == 4 * 32 * 8
     assert sum(pairs) < q.shape[0] * keys.shape[0]
+
+
+@pytest.mark.parametrize('cp_size', [2, 8])
+@pytest.mark.parametrize('ties', [True, False])
+@pytest.mark.parametrize('chunk_bytes', [4096, 1 << 30])
+def test_cp_scoring_matches_attention_rows(monkeypatch, cp_size, ties, chunk_bytes):
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    torch.manual_seed(42)
+    boundaries = torch.tensor([0, 16, 16, 176, 224], device=device)
+    queries = torch.randn(224, 3, 16, device=device)
+    keys = torch.randn(56, 16, device=device)
+    if ties:
+        keys.zero_()
+    monkeypatch.setattr(qi, '_QSA_INDEX_SCORE_CHUNK_BYTES', chunk_bytes)
+    expected, valid = qi._score_packed_blocks(queries, keys, boundaries, 4, 5)
+    original_sort = qi._stable_topk_indices
+    original_einsum = torch.einsum
+    sorted_rows, scored_rows = [], []
+
+    def record_sort(scores, count):
+        sorted_rows.append(len(scores))
+        return original_sort(scores, count)
+
+    def record_score(equation, tile, blocks):
+        scored_rows.append(len(tile))
+        return original_einsum(equation, tile, blocks)
+
+    monkeypatch.setattr(qi, '_stable_topk_indices', record_sort)
+    monkeypatch.setattr(torch, 'einsum', record_score)
+    for rank in range(cp_size):
+        rows = _cp_query_global_positions_thd(boundaries, cp_size, rank, device)
+        selected, keep = qi._score_packed_blocks(queries, keys, boundaries, 4, 5, cp_size=cp_size, cp_rank=rank)
+        assert torch.equal(selected[rows], expected[rows])
+        assert torch.equal(keep[rows], valid[rows])
+        assert sum(sorted_rows) == len(rows)
+        if chunk_bytes == 4096:
+            assert sum(scored_rows) < len(queries)
+        sorted_rows.clear()
+        scored_rows.clear()
