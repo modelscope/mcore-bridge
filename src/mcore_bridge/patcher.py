@@ -1,5 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import importlib
+import importlib.util
 import inspect
 import peft
 import sys
@@ -22,6 +24,10 @@ from mcore_bridge.utils import get_logger, is_flash_attn_3_available
 
 logger = get_logger()
 
+# transformer_engine is Megatron-only; importing this package for its pure utils must not need it.
+# megatron-core substitutes mock/None TE classes when it is absent, so probe the package itself.
+_HAVE_TE = importlib.util.find_spec('transformer_engine') is not None
+
 
 def _patch_flash_attn():
     # flash_attention_3
@@ -30,7 +36,43 @@ def _patch_flash_attn():
         sys.modules['flash_attn_3.flash_attn_interface'] = flash_attn_interface
 
 
+def _patch_fla():
+    """Alias the fla 0.5.x module paths megatron-core still imports onto the installed fla.
+
+    fla 0.6 moved ``causal_conv1d`` out of ``fla.modules.convolution`` and ``l2norm`` out of
+    ``fla.modules.l2norm`` while keeping the kernel signatures. megatron-core's gated_delta_net
+    imports those two old paths and sets ``HAVE_FLA=False`` when they fail, which aborts every GDN
+    model at construction. Only the paths upstream is known to import are aliased, each to the
+    kernel fla_compat resolved; nothing is invented for paths no consumer uses. No-op when fla is
+    absent, already exposes the old paths (0.5.x), or the kernel itself could not be resolved.
+    """
+    try:
+        import fla.modules
+    except ImportError:
+        return
+    import types
+
+    from mcore_bridge.utils import fla_compat
+
+    for mod_name, attr in (('fla.modules.convolution', 'causal_conv1d'), ('fla.modules.l2norm', 'l2norm')):
+        fn = getattr(fla_compat, attr)
+        if fn is None or mod_name in sys.modules:
+            continue
+        try:
+            importlib.import_module(mod_name)
+            continue  # real module present (fla 0.5.x): leave it untouched
+        except ImportError:
+            pass
+        shim = types.ModuleType(mod_name)
+        setattr(shim, attr, fn)
+        sys.modules[mod_name] = shim
+        setattr(fla.modules, mod_name.rsplit('.', 1)[-1], shim)
+
+
 def _patch_transformer_engine():
+    if not _HAVE_TE:
+        logger.warning('transformer_engine is absent; skipping the transformer_engine patches.')
+        return
     import transformer_engine
     try:
         from transformer_engine.pytorch.attention import apply_rotary_pos_emb
@@ -67,6 +109,8 @@ def _patch_peft_BaseTuner():
 
 
 def _patch_TEGroupedLinear():
+    if not _HAVE_TE:
+        return
 
     def sharded_state_dict(
             self,
@@ -120,6 +164,8 @@ def _patch_peft_ModulesToSaveWrapper():
 
 
 def _patch_TELinear():
+    if not _HAVE_TE:
+        return
 
     def __repr__(self):
         if is_torch_npu_available():
@@ -394,6 +440,7 @@ def _patch_mamba_mixer_lora():
 
 def apply_patch():
     _patch_flash_attn()
+    _patch_fla()
     _patch_transformer_engine()
     # patch peft
     try:
@@ -408,4 +455,6 @@ def apply_patch():
     _patch_moe_expert_bias_padding_mask()
     _patch_absorbed_mla_lora()
     _patch_mamba_mixer_lora()
-    from mcore_bridge import tuners  # apply patch
+    if _HAVE_TE:
+        # tuners/lora.py imports transformer_engine at module scope, so it cannot load without TE.
+        from mcore_bridge import tuners  # apply patch

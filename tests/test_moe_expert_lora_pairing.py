@@ -127,3 +127,23 @@ def test_every_expert_has_a_but_one_lacks_b_is_refused():
     }
     with pytest.raises(ValueError, match='lora_B'):
         fn(_bridge([]), _mg_mlp(), state, '', 0, True, ep_rank=0)
+
+
+@pytest.mark.parametrize('declared, expected', [
+    ({'gate_proj', 'linear_fc1', 'up_proj'}, 'gate_up_proj'),
+    ({'model.layers.25.mlp.experts.gate_proj'}, 'gate_up_proj'),
+    ({'gate_up_proj'}, 'gate_up_proj'),
+    ({'down_proj'}, 'down_proj'),
+])
+def test_lone_fused_pair_resolves_from_the_declaration(declared, expected):
+    """The exporter declares the fc1 HALF while _fold_split_gate_up writes the folded gate_up_proj
+    key, so a gate_proj declaration must resolve the lone fused pair instead of refusing the save."""
+    from mcore_bridge.utils.moe_lora_layout import _resolve_projection
+    prefix = 'base_model.model.model.layers.25.mlp.experts'
+    assert _resolve_projection(prefix, '', {''}, declared) == expected
+
+
+def test_lone_fused_pair_without_any_projection_declaration_is_refused():
+    from mcore_bridge.utils.moe_lora_layout import _resolve_projection
+    with pytest.raises(ValueError, match='declare target_parameters'):
+        _resolve_projection('base_model.model.model.layers.25.mlp.experts', '', {''}, {'linear_fc1'})

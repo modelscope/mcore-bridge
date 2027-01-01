@@ -16,15 +16,11 @@ from torch import Tensor, nn
 from typing import Optional, Tuple
 
 from mcore_bridge.tuners import LoraParallelLinear
+from mcore_bridge.utils.fla_compat import fused_recurrent_simple_gla
 
 from ..constant import ModelType
 from ..register import ModelLoader, ModelMeta, register_model
 from .bailing_moe import BailingMoeBridge
-
-try:
-    from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
-except ImportError:
-    fused_recurrent_simple_gla = None
 
 try:
     from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules

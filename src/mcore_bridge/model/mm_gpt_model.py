@@ -6,10 +6,10 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import VocabParallelEmbedding, scatter_to_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
-from typing import Optional
+from typing import Any, Optional
 
 from mcore_bridge.config import ModelConfig
-from mcore_bridge.utils import reconstruct_tensor_cp, split_cp_inputs
+from mcore_bridge.utils import cp_partition_mode_of, reconstruct_tensor_cp, split_cp_inputs
 
 from .gpt_model import GPTModel
 
@@ -92,7 +92,7 @@ class MultimodalGPTModel(MegatronModule):
                     res,
                     getattr(packed_seq_params, 'cu_seqlens_q', None),
                     1,
-                    cp_partition_mode=getattr(self.config, 'cp_partition_mode', 'zigzag'))
+                    cp_partition_mode=cp_partition_mode_of(self.config))
             if reduce_scatter_embeddings:
                 res = res.transpose(0, 1).contiguous()
                 res = scatter_to_sequence_parallel_region(res, group=_self.tp_group)
@@ -118,13 +118,15 @@ class MultimodalGPTModel(MegatronModule):
         # Name runtime_gather_output explicitly: left to **kwargs it would be dropped into
         # extra_block_kwargs and a TP caller would get the local vocab shard back.
         runtime_gather_output: Optional[bool] = None,
+        output_processor: Optional[Any] = None,
+        output_processor_context: Optional[Any] = None,
         **kwargs,
     ) -> torch.Tensor:
         inference_context = kwargs.pop('inference_context', None)
         extra_kwargs = {k: kwargs[k] for k in self.language_model.extra_forward_keys if k in kwargs}
         # Compatible with legacy mcore-bridge behavior.
         cp_size = self.config.context_parallel_size
-        cp_partition_mode = getattr(self.config, 'cp_partition_mode', 'zigzag')
+        cp_partition_mode = cp_partition_mode_of(self.config)
         needs_split = cp_size > 1 and input_ids is not None and position_ids.shape[-1] * cp_size == input_ids.shape[-1]
         if decoder_input is not None:
             pass
@@ -163,6 +165,8 @@ class MultimodalGPTModel(MegatronModule):
             packed_seq_params=packed_seq_params,
             runtime_gather_output=runtime_gather_output,
             extra_block_kwargs=kwargs,
+            output_processor=output_processor,
+            output_processor_context=output_processor_context,
             **controls,
         )
 

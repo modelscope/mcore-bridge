@@ -12,7 +12,7 @@ from transformers.utils import is_torch_npu_available
 from mcore_bridge.bridge import GPTBridge
 from mcore_bridge.model.v41_fake_quant import (store_mxfp4_in_nvfp4_param, v41_fake_qat_enabled, v41_grouped_wo_a_fp32,
                                                v41_mxfp8_activation_qdq, v41_mxfp8_kv_qdq)
-from mcore_bridge.utils import Fp8Dequantizer, fp4_to_fp8
+from mcore_bridge.utils import Fp8Dequantizer, cp_partition_mode_of, fp4_to_fp8
 
 from ..constant import ModelType
 from ..gpt_model import GPTModel
@@ -349,7 +349,7 @@ class DSv4HybridSelfAttention(McoreDSv4HybridSelfAttention):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("DSv4 Hybrid with CP requires qkv_format='thd'.")
         use_thd_cp = cp_size > 1 and qkv_format == 'thd'
-        if use_thd_cp and getattr(packed_seq_params, 'cp_partition_mode', 'zigzag') != 'contiguous':
+        if use_thd_cp and cp_partition_mode_of(self.config) != 'contiguous':
             raise ValueError('DSv4 THD CP requires a contiguous CP partition.')
 
         boundary_hidden = None

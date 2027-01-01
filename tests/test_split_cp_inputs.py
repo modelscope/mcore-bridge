@@ -1,13 +1,18 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Zigzag CP slicing must keep its index on the activation device."""
+"""CP slicing: the zigzag chunk index stays on the activation device, and each layout splits and
+restores a packed batch."""
+import functools
 import importlib.util
+import pytest
 import sys
 import torch
 import types
 from pathlib import Path
 
 
+@functools.lru_cache(maxsize=None)
 def _load_megatron_utils():
+    # Loaded once per process: re-executing torch's import graph after a sys.modules wipe breaks it.
     root = Path(__file__).resolve().parents[1] / 'src' / 'mcore_bridge'
     pkg = types.ModuleType('mcore_bridge')
     pkg.__path__ = [str(root)]
@@ -77,3 +82,53 @@ def test_zigzag_split_keeps_index_on_cpu():
         sys.modules.update(saved)
     assert local.device.type == 'cpu'
     assert local.tolist() == [0, 1, 6, 7]
+
+
+def test_layouts_split_and_restore_packed_segments():
+    """For each layout the ranks tile the packed batch (40 + 24 tokens) exactly once, and what
+    ``split`` took is what ``assemble`` puts back, on the sequence dim and on another one.
+
+    zigzag: rank r holds chunks [r, 2*cp-1-r] of each segment; contiguous: rank r holds block r.
+    """
+    saved = sys.modules.copy()
+    try:
+        utils = _load_megatron_utils()
+        full = torch.arange(64, dtype=torch.float32).view(1, 64, 1)
+        segments = utils.cp_segments(torch.tensor([0, 40, 64]), 64)
+        # zigzag, cp=2: chunk 10 of the 40-token segment and chunk 6 of the 24-token one; rank 0
+        # keeps chunks 0 and 3, rank 1 chunks 1 and 2, each in segment order (front, back).
+        expected = {
+            'zigzag': [
+                list(range(0, 10)) + list(range(30, 40)) + list(range(40, 46)) + list(range(58, 64)),
+                list(range(10, 30)) + list(range(46, 58))
+            ],
+            'contiguous': [list(range(0, 32)), list(range(32, 64))],
+        }
+        for mode, rows in expected.items():
+            partition = utils.ContextParallelPartition.of(mode)
+            for dim, tensor in ((1, full), (0, full[0])):
+                shards = [partition.split(tensor, dim, segments, 64, 2, rank) for rank in range(2)]
+                assert [row for shard in shards
+                        for row in shard.reshape(-1).tolist()] == [row for rank_rows in rows for row in rank_rows]
+                assert torch.equal(partition.assemble(torch.cat(shards, dim=dim), dim, segments, 64, 2), tensor)
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved)
+
+
+def test_layouts_reject_what_they_cannot_split():
+    """An unknown name and a length the layout cannot cut evenly fail loudly, never a silent reorder."""
+    saved = sys.modules.copy()
+    try:
+        utils = _load_megatron_utils()
+        with pytest.raises(ValueError, match='expected one of'):
+            utils.ContextParallelPartition.of('balanced')
+        # zigzag cuts every sequence into 2*cp chunks: 6 tokens cannot be split over cp=4.
+        with pytest.raises(ValueError, match=r'divisible by 2\*cp_size=8'):
+            utils.ContextParallelPartition.of('zigzag').split(torch.arange(6), 0, [(0, 6)], 6, 4, 0)
+        # contiguous cuts the whole batch: cp=4 needs a multiple of 4 tokens.
+        with pytest.raises(ValueError, match='divisible by cp_size=4'):
+            utils.ContextParallelPartition.of('contiguous').split(torch.arange(6), 0, [(0, 6)], 6, 4, 0)
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved)

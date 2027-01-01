@@ -873,7 +873,7 @@ if _HYBRID_MODEL_AVAILABLE:
         # text batch the vision path is a numeric no-op.
         _visual_forward_keys = ('pixel_values', 'image_grid_thw', 'image_token_types', 'token_types')
 
-        def forward(self, *args, **kwargs):
+        def forward(self, *args, output_processor=None, output_processor_context=None, **kwargs):
             # Unpack extra_block_kwargs (the mcore-bridge GPTModel convention): upstream
             # HybridModel.forward has no such parameter.
             extra_block_kwargs = kwargs.pop('extra_block_kwargs', None)
@@ -891,7 +891,11 @@ if _HYBRID_MODEL_AVAILABLE:
                 position_ids = args[1]
             self._dsv4_position_ids = position_ids
             try:
-                return super().forward(*args, **kwargs)
+                return super().forward(
+                    *args,
+                    output_processor=output_processor,
+                    output_processor_context=output_processor_context,
+                    **kwargs)
             finally:
                 self._dsv4_position_ids = None
 
